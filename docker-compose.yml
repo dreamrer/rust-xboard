@@ -1,0 +1,72 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: xboard-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-xboard}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-xboard}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-xboard} -d $${POSTGRES_DB:-xboard}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - xboard-net
+
+  redis:
+    image: redis:7-alpine
+    container_name: xboard-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - xboard-net
+
+  xboard-rust:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: xboard-rust:latest
+    container_name: xboard-rust
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "${APP_PORT:-7001}:7001"
+    environment:
+      APP_HOST: 0.0.0.0
+      APP_PORT: 7001
+      DATABASE_URL: postgresql://${POSTGRES_USER:-xboard}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-xboard}
+      DATABASE_MAX_CONNECTIONS: ${DATABASE_MAX_CONNECTIONS:-32}
+      DATABASE_MIN_CONNECTIONS: ${DATABASE_MIN_CONNECTIONS:-4}
+      REDIS_URL: redis://redis:6379/0
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set to a random >=32-byte secret (e.g. openssl rand -hex 32)}
+      JWT_TTL_SECONDS: ${JWT_TTL_SECONDS:-604800}
+      WEB_USER_DIST: /app/web-user/dist
+      WEB_ADMIN_DIST: /app/web-admin/dist
+      RUST_LOG: ${RUST_LOG:-info,xboard_core=info,xboard_api=info}
+    networks:
+      - xboard-net
+
+volumes:
+  postgres_data:
+  redis_data:
+
+networks:
+  xboard-net:
+    driver: bridge

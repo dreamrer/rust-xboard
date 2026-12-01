@@ -1,0 +1,753 @@
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Instant;
+
+use chrono::{DateTime, Duration, Utc};
+use serde_json::json;
+use sqlx::{FromRow, PgPool};
+use tracing::{error, info, warn};
+use uuid::Uuid;
+use xboard_core::error::AppResult;
+use xboard_core::redis_pool::RedisPool;
+use xboard_core::services::admin_ops::{
+    AdminOpsService, CommissionSettlementReport, OrderCheckReport,
+};
+use xboard_core::services::cache_keys;
+use xboard_core::services::mail::{MailService, SendMailRequest};
+use xboard_core::services::node_registry::NodeRegistry;
+use xboard_core::services::statistical::StatisticalService;
+use xboard_core::services::telegram::TelegramService;
+use xboard_core::services::traffic_reset_admin::{
+    BatchResetReport, TrafficResetService as AdminTrafficResetService, format_traffic_bytes,
+};
+use xboard_core::settings::SettingService;
+
+use crate::lock::{DistributedLock, run_with_lock};
+use crate::metrics::JobMetricsRegistry;
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// User whose traffic exceeded quota and must be removed from active proxy nodes.
+#[derive(Debug, Clone, FromRow)]
+pub struct TrafficExceededUser {
+    pub id: i64,
+    pub uuid: Uuid,
+    pub group_id: Option<i64>,
+}
+
+/// User eligible for expiring or high-traffic reminder notification.
+#[derive(Debug, Clone, FromRow)]
+pub struct RemindUser {
+    pub id: i64,
+    pub email: String,
+    pub telegram_id: Option<i64>,
+    pub u: i64,
+    pub d: i64,
+    pub transfer_enable: i64,
+    pub expired_at: Option<DateTime<Utc>>,
+}
+
+/// Summary of deleted historical rows & expired gift cards from `run_reset_log`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LogCleanupSummary {
+    pub stat_user_deleted: u64,
+    pub stat_server_deleted: u64,
+    pub audit_log_deleted: u64,
+    pub mail_log_deleted: u64,
+    pub machine_load_deleted: u64,
+    pub expired_gift_cards_marked: u64,
+}
+
+/// Summary of expiring & high-traffic notifications dispatched in `run_send_remind`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemindDispatchSummary {
+    pub expire_emails_sent: u64,
+    pub expire_telegram_sent: u64,
+    pub traffic_emails_sent: u64,
+    pub traffic_telegram_sent: u64,
+}
+
+/// Offline node candidate detected during `run_check_server`.
+#[derive(Debug, Clone, FromRow)]
+pub struct OfflineServerInfo {
+    pub id: i64,
+    pub server_type: String,
+    pub name: String,
+    pub host: String,
+}
+
+/// Storage abstraction used by periodic background jobs (allows in-memory unit testing).
+pub trait JobMaintenanceStore: Send + Sync {
+    fn pop_pending_traffic_exceeded_users(&self, limit: usize) -> BoxFuture<'_, AppResult<Vec<i64>>>;
+    fn find_traffic_exceeded_users(
+        &self,
+        user_ids: &[i64],
+    ) -> BoxFuture<'_, AppResult<Vec<TrafficExceededUser>>>;
+    fn find_servers_for_group(&self, group_id: i64) -> BoxFuture<'_, AppResult<Vec<i64>>>;
+    fn cleanup_stale_online_status(
+        &self,
+        stale_before: DateTime<Utc>,
+    ) -> BoxFuture<'_, AppResult<u64>>;
+    fn list_expiring_remind_users(
+        &self,
+        now: DateTime<Utc>,
+        within_hours: i64,
+    ) -> BoxFuture<'_, AppResult<Vec<RemindUser>>>;
+    fn list_traffic_remind_users(&self) -> BoxFuture<'_, AppResult<Vec<RemindUser>>>;
+    fn check_and_mark_traffic_reminded(
+        &self,
+        user_id: i64,
+        ttl_secs: u64,
+    ) -> BoxFuture<'_, AppResult<bool>>;
+    fn cleanup_historical_logs(
+        &self,
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'_, AppResult<LogCleanupSummary>>;
+    fn list_offline_servers(
+        &self,
+        offline_before_ts: i64,
+    ) -> BoxFuture<'_, AppResult<Vec<OfflineServerInfo>>>;
+    fn set_schedule_heartbeat(&self, unix_ts: i64) -> BoxFuture<'_, AppResult<()>>;
+}
+
+/// Production PostgreSQL + Redis store for periodic maintenance tasks.
+#[derive(Clone)]
+pub struct PgRedisJobMaintenanceStore {
+    db: PgPool,
+    redis: RedisPool,
+}
+
+impl PgRedisJobMaintenanceStore {
+    pub fn new(db: PgPool, redis: RedisPool) -> Self {
+        Self { db, redis }
+    }
+}
+
+impl JobMaintenanceStore for PgRedisJobMaintenanceStore {
+    fn pop_pending_traffic_exceeded_users(
+        &self,
+        limit: usize,
+    ) -> BoxFuture<'_, AppResult<Vec<i64>>> {
+        Box::pin(async move {
+            let mut conn = self.redis.connection();
+            let raw: Vec<String> = redis::cmd("SPOP")
+                .arg("traffic:pending_check")
+                .arg(limit.max(1))
+                .query_async(&mut conn)
+                .await
+                .unwrap_or_default();
+            Ok(raw
+                .into_iter()
+                .filter_map(|s| s.parse::<i64>().ok())
+                .collect())
+        })
+    }
+
+    fn find_traffic_exceeded_users(
+        &self,
+        user_ids: &[i64],
+    ) -> BoxFuture<'_, AppResult<Vec<TrafficExceededUser>>> {
+        let ids = user_ids.to_vec();
+        Box::pin(async move {
+            if ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let rows: Vec<TrafficExceededUser> = sqlx::query_as(
+                "SELECT id, uuid, group_id \
+                 FROM v2_user \
+                 WHERE id = ANY($1) \
+                   AND transfer_enable > 0 \
+                   AND (u + d) >= transfer_enable",
+            )
+            .bind(&ids)
+            .fetch_all(&self.db)
+            .await?;
+            Ok(rows)
+        })
+    }
+
+    fn find_servers_for_group(&self, group_id: i64) -> BoxFuture<'_, AppResult<Vec<i64>>> {
+        Box::pin(async move {
+            let ids: Vec<i64> = sqlx::query_scalar(
+                "SELECT id FROM v2_server \
+                 WHERE COALESCE(enabled, TRUE) = TRUE \
+                   AND (group_ids @> to_jsonb($1::bigint) OR group_ids @> to_jsonb($1::text))",
+            )
+            .bind(group_id)
+            .fetch_all(&self.db)
+            .await?;
+            Ok(ids)
+        })
+    }
+
+    fn cleanup_stale_online_status(
+        &self,
+        stale_before: DateTime<Utc>,
+    ) -> BoxFuture<'_, AppResult<u64>> {
+        Box::pin(async move {
+            let res = sqlx::query(
+                "UPDATE v2_user \
+                 SET online_count = 0, last_online_at = NULL, updated_at = NOW() \
+                 WHERE online_count > 0 \
+                   AND (last_online_at IS NULL OR last_online_at < $1)",
+            )
+            .bind(stale_before)
+            .execute(&self.db)
+            .await?;
+            Ok(res.rows_affected())
+        })
+    }
+
+    fn list_expiring_remind_users(
+        &self,
+        now: DateTime<Utc>,
+        within_hours: i64,
+    ) -> BoxFuture<'_, AppResult<Vec<RemindUser>>> {
+        let horizon = now + Duration::hours(within_hours.max(1));
+        Box::pin(async move {
+            let rows: Vec<RemindUser> = sqlx::query_as(
+                "SELECT id, email, telegram_id, u, d, transfer_enable, expired_at \
+                 FROM v2_user \
+                 WHERE remind_expire = TRUE \
+                   AND banned = FALSE \
+                   AND expired_at IS NOT NULL \
+                   AND expired_at > $1 \
+                   AND expired_at <= $2",
+            )
+            .bind(now)
+            .bind(horizon)
+            .fetch_all(&self.db)
+            .await?;
+            Ok(rows)
+        })
+    }
+
+    fn list_traffic_remind_users(&self) -> BoxFuture<'_, AppResult<Vec<RemindUser>>> {
+        Box::pin(async move {
+            let rows: Vec<RemindUser> = sqlx::query_as(
+                "SELECT id, email, telegram_id, u, d, transfer_enable, expired_at \
+                 FROM v2_user \
+                 WHERE remind_traffic = TRUE \
+                   AND banned = FALSE \
+                   AND transfer_enable > 0 \
+                   AND (u + d) < transfer_enable \
+                   AND (u + d) * 100 >= transfer_enable * 80",
+            )
+            .fetch_all(&self.db)
+            .await?;
+            Ok(rows)
+        })
+    }
+
+    fn check_and_mark_traffic_reminded(
+        &self,
+        user_id: i64,
+        ttl_secs: u64,
+    ) -> BoxFuture<'_, AppResult<bool>> {
+        let key = cache_keys::last_send_email_remind_traffic(user_id);
+        let ttl = ttl_secs.max(60);
+        Box::pin(async move {
+            let mut conn = self.redis.connection();
+            let res: Option<String> = redis::cmd("SET")
+                .arg(&key)
+                .arg("1")
+                .arg("NX")
+                .arg("EX")
+                .arg(ttl)
+                .query_async(&mut conn)
+                .await?;
+            Ok(res.as_deref() == Some("OK"))
+        })
+    }
+
+    fn cleanup_historical_logs(
+        &self,
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'_, AppResult<LogCleanupSummary>> {
+        let two_months_ago = now - Duration::days(60);
+        let three_months_ago = now - Duration::days(90);
+        let thirty_days_ago = now - Duration::days(30);
+        Box::pin(async move {
+            let stat_user_deleted =
+                sqlx::query("DELETE FROM v2_stat_user WHERE record_at < $1")
+                    .bind(two_months_ago)
+                    .execute(&self.db)
+                    .await?
+                    .rows_affected();
+            let stat_server_deleted =
+                sqlx::query("DELETE FROM v2_stat_server WHERE record_at < $1")
+                    .bind(two_months_ago)
+                    .execute(&self.db)
+                    .await?
+                    .rows_affected();
+            let audit_log_deleted =
+                sqlx::query("DELETE FROM v2_admin_audit_log WHERE created_at < $1")
+                    .bind(three_months_ago)
+                    .execute(&self.db)
+                    .await?
+                    .rows_affected();
+            let mail_log_deleted =
+                sqlx::query("DELETE FROM v2_mail_log WHERE created_at < $1")
+                    .bind(three_months_ago)
+                    .execute(&self.db)
+                    .await?
+                    .rows_affected();
+            let machine_load_deleted = sqlx::query(
+                "DELETE FROM v2_server_machine_load_history WHERE recorded_at < $1",
+            )
+            .bind(thirty_days_ago)
+            .execute(&self.db)
+            .await?
+            .rows_affected();
+            let expired_gift_cards_marked = sqlx::query(
+                "UPDATE v2_gift_card_code \
+                 SET status = 2, updated_at = NOW() \
+                 WHERE status = 0 AND expires_at IS NOT NULL AND expires_at < $1",
+            )
+            .bind(now)
+            .execute(&self.db)
+            .await?
+            .rows_affected();
+
+            Ok(LogCleanupSummary {
+                stat_user_deleted,
+                stat_server_deleted,
+                audit_log_deleted,
+                mail_log_deleted,
+                machine_load_deleted,
+                expired_gift_cards_marked,
+            })
+        })
+    }
+
+    fn list_offline_servers(
+        &self,
+        offline_before_ts: i64,
+    ) -> BoxFuture<'_, AppResult<Vec<OfflineServerInfo>>> {
+        Box::pin(async move {
+            let servers: Vec<OfflineServerInfo> = sqlx::query_as(
+                "SELECT id, type AS server_type, name, host \
+                 FROM v2_server \
+                 WHERE show = TRUE AND COALESCE(enabled, TRUE) = TRUE",
+            )
+            .fetch_all(&self.db)
+            .await?;
+
+            let mut conn = self.redis.connection();
+            let mut offline = Vec::new();
+            for srv in servers {
+                let check_key = cache_keys::server_last_check_at(&srv.server_type, srv.id);
+                let last_check: Option<i64> = redis::cmd("GET")
+                    .arg(&check_key)
+                    .query_async(&mut conn)
+                    .await
+                    .unwrap_or(None);
+
+                if let Some(last_ts) = last_check
+                    && last_ts < offline_before_ts
+                {
+                    let alert_key = format!("SERVER_OFFLINE_ALERTED_{}", srv.id);
+                    let newly_alerted: Option<String> = redis::cmd("SET")
+                        .arg(&alert_key)
+                        .arg("1")
+                        .arg("NX")
+                        .arg("EX")
+                        .arg(1800_u64)
+                        .query_async(&mut conn)
+                        .await
+                        .unwrap_or(None);
+                    if newly_alerted.as_deref() == Some("OK") {
+                        offline.push(srv);
+                    }
+                }
+            }
+            Ok(offline)
+        })
+    }
+
+    fn set_schedule_heartbeat(&self, unix_ts: i64) -> BoxFuture<'_, AppResult<()>> {
+        Box::pin(async move {
+            let mut conn = self.redis.connection();
+            let _: () = redis::cmd("SET")
+                .arg(cache_keys::schedule_last_check_at())
+                .arg(unix_ts)
+                .arg("EX")
+                .arg(300_u64)
+                .query_async(&mut conn)
+                .await?;
+            Ok(())
+        })
+    }
+}
+
+/// Orchestrator for all 10 scheduled jobs mirroring `app/Console/Kernel.php` + `CheckServer.php`.
+#[derive(Clone)]
+pub struct ScheduledTasks {
+    lock: Arc<dyn DistributedLock>,
+    store: Arc<dyn JobMaintenanceStore>,
+    settings: SettingService,
+    mail: MailService,
+    telegram: TelegramService,
+    admin_ops: AdminOpsService,
+    stats: StatisticalService,
+    traffic_reset: AdminTrafficResetService,
+    node_registry: NodeRegistry,
+    metrics: Arc<JobMetricsRegistry>,
+}
+
+impl ScheduledTasks {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        lock: Arc<dyn DistributedLock>,
+        store: Arc<dyn JobMaintenanceStore>,
+        settings: SettingService,
+        mail: MailService,
+        telegram: TelegramService,
+        admin_ops: AdminOpsService,
+        stats: StatisticalService,
+        traffic_reset: AdminTrafficResetService,
+        node_registry: NodeRegistry,
+        metrics: Arc<JobMetricsRegistry>,
+    ) -> Self {
+        Self {
+            lock,
+            store,
+            settings,
+            mail,
+            telegram,
+            admin_ops,
+            stats,
+            traffic_reset,
+            node_registry,
+            metrics,
+        }
+    }
+
+    pub async fn touch_heartbeat(&self, now: DateTime<Utc>) {
+        let ts = now.timestamp();
+        self.metrics.touch_schedule_heartbeat(ts);
+        if let Err(err) = self.store.set_schedule_heartbeat(ts).await {
+            warn!(error = %err, "Failed to persist SCHEDULE_LAST_CHECK_AT heartbeat");
+        }
+    }
+
+    /// 1. `check:order` (every minute) — cancel pending >2h orders & open processing orders.
+    pub async fn run_check_order(&self, now: DateTime<Utc>) -> AppResult<Option<OrderCheckReport>> {
+        let started = Instant::now();
+        let res = run_with_lock(&self.lock, "lock:job:check_order", 55, || async {
+            self.admin_ops.process_pending_and_processing_orders(now).await
+        })
+        .await;
+        self.record_outcome("schedule:check_order", "check:order", started, &res);
+        res
+    }
+
+    /// 2. `check:commission` (every minute) — auto-check (>3d) & settle 1/3-level commissions.
+    pub async fn run_check_commission(
+        &self,
+        now: DateTime<Utc>,
+    ) -> AppResult<Option<CommissionSettlementReport>> {
+        let started = Instant::now();
+        let res = run_with_lock(&self.lock, "lock:job:check_commission", 55, || async {
+            self.admin_ops.settle_commissions(now).await
+        })
+        .await;
+        self.record_outcome(
+            "schedule:check_commission",
+            "check:commission",
+            started,
+            &res,
+        );
+        res
+    }
+
+    /// 3. `check:ticket` (every minute) — auto-close replied tickets idle >24h.
+    pub async fn run_check_ticket(&self, now: DateTime<Utc>) -> AppResult<Option<u64>> {
+        let started = Instant::now();
+        let res = run_with_lock(&self.lock, "lock:job:check_ticket", 55, || async {
+            self.admin_ops.close_stale_tickets(now).await
+        })
+        .await;
+        self.record_outcome("schedule:check_ticket", "check:ticket", started, &res);
+        res
+    }
+
+    /// 4. `check:traffic-exceeded` (every minute) — remove quota-exhausted users from live WS nodes.
+    pub async fn run_check_traffic_exceeded(&self) -> AppResult<Option<u64>> {
+        let started = Instant::now();
+        let res = run_with_lock(&self.lock, "lock:job:check_traffic_exceeded", 55, || async {
+            let pending_ids = self.store.pop_pending_traffic_exceeded_users(500).await?;
+            if pending_ids.is_empty() {
+                return Ok(0_u64);
+            }
+            let exceeded = self.store.find_traffic_exceeded_users(&pending_ids).await?;
+            if exceeded.is_empty() {
+                return Ok(0_u64);
+            }
+
+            let mut by_group: HashMap<i64, Vec<TrafficExceededUser>> = HashMap::new();
+            for u in exceeded {
+                if let Some(gid) = u.group_id {
+                    by_group.entry(gid).or_default().push(u);
+                }
+            }
+
+            let mut removed_count: u64 = 0;
+            for (group_id, users) in by_group {
+                let server_ids = self.store.find_servers_for_group(group_id).await?;
+                let payload_users: Vec<_> = users
+                    .iter()
+                    .map(|u| json!({ "id": u.id, "uuid": u.uuid.to_string() }))
+                    .collect();
+                let delta = json!({
+                    "action": "remove",
+                    "users": payload_users,
+                });
+                let mut sent_any = false;
+                for server_id in server_ids {
+                    if self
+                        .node_registry
+                        .send_to_node(server_id, "sync.user.delta", delta.clone())
+                    {
+                        sent_any = true;
+                    }
+                }
+                if sent_any {
+                    removed_count = removed_count.saturating_add(users.len() as u64);
+                }
+            }
+            Ok(removed_count)
+        })
+        .await;
+        self.record_outcome(
+            "schedule:check_traffic_exceeded",
+            "check:traffic-exceeded",
+            started,
+            &res,
+        );
+        res
+    }
+
+    /// 5. `reset:traffic` (every minute) — batch traffic reset across monthly/daily/plan-cycle rules.
+    pub async fn run_reset_traffic(
+        &self,
+        now: DateTime<Utc>,
+    ) -> AppResult<Option<BatchResetReport>> {
+        let started = Instant::now();
+        let res = run_with_lock(&self.lock, "lock:job:reset_traffic", 55, || async {
+            self.traffic_reset.batch_check_reset(200, now).await
+        })
+        .await;
+        self.record_outcome("schedule:reset_traffic", "reset:traffic", started, &res);
+        res
+    }
+
+    /// 6. `cleanup:online-status` (every 5 minutes) — clear stale `online_count` >10m old.
+    pub async fn run_cleanup_online_status(&self, now: DateTime<Utc>) -> AppResult<Option<u64>> {
+        let started = Instant::now();
+        let res = run_with_lock(&self.lock, "lock:job:cleanup_online_status", 240, || async {
+            self.store
+                .cleanup_stale_online_status(now - Duration::minutes(10))
+                .await
+        })
+        .await;
+        self.record_outcome(
+            "schedule:cleanup_online_status",
+            "cleanup:online-status",
+            started,
+            &res,
+        );
+        res
+    }
+
+    /// 7. `xboard:statistics` (daily 00:10) — aggregate yesterday's metrics into `v2_stat`.
+    pub async fn run_daily_statistics(&self, now: DateTime<Utc>) -> AppResult<Option<bool>> {
+        let started = Instant::now();
+        let res = run_with_lock(&self.lock, "lock:job:daily_statistics", 600, || async {
+            let yesterday = now - Duration::days(1);
+            self.stats.generate_and_upsert_daily_stat(yesterday).await?;
+            Ok(true)
+        })
+        .await;
+        self.record_outcome(
+            "schedule:daily_statistics",
+            "xboard:statistics",
+            started,
+            &res,
+        );
+        res
+    }
+
+    /// 8. `send:remindMail` (daily 11:30) — expiring (<24h) & traffic (>=80%) email + Telegram alerts.
+    pub async fn run_send_remind(
+        &self,
+        now: DateTime<Utc>,
+    ) -> AppResult<Option<RemindDispatchSummary>> {
+        let started = Instant::now();
+        let res = run_with_lock(&self.lock, "lock:job:send_remind", 600, || async {
+            let mail_enabled = self.settings.get_bool("remind_mail_enable", true).await?;
+            let tg_enabled = self.settings.get_bool("telegram_bot_enable", false).await?;
+            let app_name = self.settings.get_string("app_name", "XBoard").await?;
+            let app_url = self.settings.get_string("app_url", "").await?;
+
+            let mut summary = RemindDispatchSummary::default();
+            if !mail_enabled && !tg_enabled {
+                return Ok(summary);
+            }
+
+            let expiring = self.store.list_expiring_remind_users(now, 24).await?;
+            for user in expiring {
+                if mail_enabled {
+                    let mut vars = HashMap::new();
+                    vars.insert("name".to_string(), app_name.clone());
+                    vars.insert("url".to_string(), app_url.clone());
+                    let req = SendMailRequest {
+                        email: user.email.clone(),
+                        subject: format!("{app_name} - 服务即将到期"),
+                        template_name: "remindExpire".to_string(),
+                        template_vars: vars,
+                    };
+                    match self.mail.send_email(req).await {
+                        Ok(_) => summary.expire_emails_sent += 1,
+                        Err(err) => {
+                            warn!(user_id = user.id, error = %err, "Failed to send expire reminder email");
+                        }
+                    }
+                }
+                if tg_enabled
+                    && let Some(tg_id) = user.telegram_id
+                {
+                    let msg = format!(
+                        "⏰ *到期提醒*\n您的 {app_name} 订阅将在 24 小时内到期，如需继续使用请及时续费。"
+                    );
+                    match self
+                        .telegram
+                        .send_message(tg_id, &msg, Some("markdown"))
+                        .await
+                    {
+                        Ok(_) => summary.expire_telegram_sent += 1,
+                        Err(err) => {
+                            warn!(user_id = user.id, error = %err, "Failed to send expire Telegram reminder");
+                        }
+                    }
+                }
+            }
+
+            let high_traffic = self.store.list_traffic_remind_users().await?;
+            for user in high_traffic {
+                if !self
+                    .store
+                    .check_and_mark_traffic_reminded(user.id, 86_400)
+                    .await?
+                {
+                    continue;
+                }
+                if mail_enabled {
+                    let mut vars = HashMap::new();
+                    vars.insert("name".to_string(), app_name.clone());
+                    vars.insert("url".to_string(), app_url.clone());
+                    let req = SendMailRequest {
+                        email: user.email.clone(),
+                        subject: format!("{app_name} - 流量使用提醒"),
+                        template_name: "remindTraffic".to_string(),
+                        template_vars: vars,
+                    };
+                    match self.mail.send_email(req).await {
+                        Ok(_) => summary.traffic_emails_sent += 1,
+                        Err(err) => {
+                            warn!(user_id = user.id, error = %err, "Failed to send traffic reminder email");
+                        }
+                    }
+                }
+                if tg_enabled
+                    && let Some(tg_id) = user.telegram_id
+                {
+                    let used = format_traffic_bytes(user.u.saturating_add(user.d));
+                    let total = format_traffic_bytes(user.transfer_enable);
+                    let msg = format!(
+                        "📊 *流量预警*\n您的 {app_name} 订阅流量使用已超过 80%（已用 {used} / 总计 {total}），请注意流量余量。"
+                    );
+                    match self
+                        .telegram
+                        .send_message(tg_id, &msg, Some("markdown"))
+                        .await
+                    {
+                        Ok(_) => summary.traffic_telegram_sent += 1,
+                        Err(err) => {
+                            warn!(user_id = user.id, error = %err, "Failed to send traffic Telegram reminder");
+                        }
+                    }
+                }
+            }
+
+            Ok(summary)
+        })
+        .await;
+        self.record_outcome("schedule:send_remind", "send:remindMail", started, &res);
+        res
+    }
+
+    /// 9. `reset:log` (daily 00:00) — prune old stats/audit/mail/machine-load logs & expire gift cards.
+    pub async fn run_reset_log(&self, now: DateTime<Utc>) -> AppResult<Option<LogCleanupSummary>> {
+        let started = Instant::now();
+        let res = run_with_lock(&self.lock, "lock:job:reset_log", 600, || async {
+            self.store.cleanup_historical_logs(now).await
+        })
+        .await;
+        self.record_outcome("schedule:reset_log", "reset:log", started, &res);
+        res
+    }
+
+    /// 10. `check:server` (every 5 minutes) — detect nodes offline >30m & notify Telegram admins.
+    pub async fn run_check_server(&self, now: DateTime<Utc>) -> AppResult<Option<u64>> {
+        let started = Instant::now();
+        let res = run_with_lock(&self.lock, "lock:job:check_server", 240, || async {
+            let offline_before_ts = (now - Duration::minutes(30)).timestamp();
+            let candidates = self.store.list_offline_servers(offline_before_ts).await?;
+            let mut alerted: u64 = 0;
+            for srv in candidates {
+                if self.node_registry.is_node_online(srv.id) {
+                    continue;
+                }
+                match self
+                    .telegram
+                    .send_node_offline_notify(&srv.name, &srv.host)
+                    .await
+                {
+                    Ok(_) => alerted += 1,
+                    Err(err) => {
+                        warn!(server_id = srv.id, error = %err, "Failed to send node offline Telegram alert");
+                    }
+                }
+            }
+            Ok(alerted)
+        })
+        .await;
+        self.record_outcome("schedule:check_server", "check:server", started, &res);
+        res
+    }
+
+    fn record_outcome<T>(
+        &self,
+        queue_name: &str,
+        job_name: &str,
+        started: Instant,
+        result: &AppResult<Option<T>>,
+    ) {
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        match result {
+            Ok(Some(_)) => {
+                self.metrics.record_scheduled_run(queue_name, elapsed_ms);
+                info!(job = job_name, elapsed_ms, "Scheduled task completed");
+            }
+            Ok(None) => {}
+            Err(err) => {
+                self.metrics
+                    .record_failed(queue_name, job_name, &err.to_string(), false);
+                error!(job = job_name, error = %err, "Scheduled task failed");
+            }
+        }
+    }
+}

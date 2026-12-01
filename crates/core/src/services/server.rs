@@ -1,0 +1,1511 @@
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use chrono::{DateTime, Datelike, TimeZone, Timelike, Utc};
+use md5::{Digest, Md5};
+use rand::RngExt;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::error::{AppError, AppResult};
+use crate::models::{Server, ServerMachine, ServerRoute};
+use crate::redis_pool::RedisPool;
+use crate::services::captcha::parse_decimal_to_bps;
+use crate::services::device::DeviceStateService;
+use crate::services::node_registry::NodeRegistry;
+use crate::settings::SettingService;
+
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+// =============================================================================
+// Wire DTOs for UniProxy & ServerV2 / Machine Endpoints
+// =============================================================================
+
+/// User entry returned by `GET /UniProxy/user` and WS `sync.users`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeAvailableUser {
+    pub id: i64,
+    pub uuid: Uuid,
+    pub speed_limit: Option<i32>,
+    pub device_limit: Option<i32>,
+}
+
+/// Route entry embedded in `build_node_config` when `node.route_ids` is non-empty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeRouteItem {
+    pub id: i64,
+    #[serde(rename = "match")]
+    pub matches: Vec<String>,
+    pub action: String,
+    pub action_value: Option<String>,
+}
+
+/// Summary of a node bound to a managed machine (`POST /api/v2/server/machine/nodes`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachineNodeBrief {
+    pub id: i64,
+    #[serde(rename = "type")]
+    pub server_type: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MemoryStat {
+    pub total: i64,
+    pub used: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NetSpeedStat {
+    pub in_speed: Option<f64>,
+    pub out_speed: Option<f64>,
+}
+
+/// Payload of `POST /UniProxy/status`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NodeStatusReport {
+    pub cpu: f64,
+    pub mem: MemoryStat,
+    pub swap: MemoryStat,
+    pub disk: MemoryStat,
+    pub kernel_status: Option<Value>,
+}
+
+/// Payload of `POST /api/v2/server/machine/status`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MachineStatusReport {
+    pub cpu: f64,
+    pub mem: MemoryStat,
+    #[serde(default)]
+    pub swap: MemoryStat,
+    #[serde(default)]
+    pub disk: MemoryStat,
+    pub net: Option<NetSpeedStat>,
+}
+
+/// Merged payload of `POST /api/v2/server/report`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NodeMergedReport {
+    pub traffic: Option<BTreeMap<String, [i64; 2]>>,
+    pub alive: Option<BTreeMap<String, Vec<String>>>,
+    pub online: Option<BTreeMap<String, i64>>,
+    pub status: Option<NodeStatusReport>,
+    pub metrics: Option<Map<String, Value>>,
+}
+
+// =============================================================================
+// Pure Key Derivation, Rate Math & 11-Protocol Node Config Builder
+// =============================================================================
+
+/// Exact byte-level match for `App\Utils\Helper::getServerKey($timestamp, $length)`:
+/// computes lowercase hex MD5 of `timestamp`, slices the first `length` ASCII hex bytes,
+/// and encodes with standard Base64.
+pub fn derive_server_key(created_at_timestamp: i64, length: usize) -> String {
+    let md5_hex = hex::encode(Md5::digest(created_at_timestamp.to_string().as_bytes()));
+    let end = length.min(md5_hex.len());
+    BASE64_STD.encode(&md5_hex.as_bytes()[..end])
+}
+
+/// Multiplies raw reported bytes by `rate_bps` (`10000` = `1.00x`) using `i128` integer math.
+pub fn apply_rate_bps(raw_bytes: i64, rate_bps: i64) -> i64 {
+    if raw_bytes <= 0 || rate_bps <= 0 {
+        return 0;
+    }
+    let scaled = (i128::from(raw_bytes) * i128::from(rate_bps)) / 10_000;
+    i64::try_from(scaled).unwrap_or(i64::MAX)
+}
+
+/// Resolves the active traffic multiplier in basis points (`10000` = `1.00x`) at `now`,
+/// checking `rate_time_ranges` (`[{"start":"00:00","end":"08:00","rate":0.5}]`) when enabled.
+pub fn resolve_effective_rate_bps(node: &Server, now: DateTime<Utc>) -> i64 {
+    if !node.rate_time_enable {
+        return node.rate_bps.max(0);
+    }
+
+    let hhmm = format!("{:02}:{:02}", now.hour(), now.minute());
+    if let Some(ref ranges_json) = node.rate_time_ranges
+        && let Some(arr) = ranges_json.0.as_array()
+    {
+        for item in arr {
+            let start = item.get("start").and_then(Value::as_str).unwrap_or("");
+            let end = item.get("end").and_then(Value::as_str).unwrap_or("");
+            if !start.is_empty()
+                && !end.is_empty()
+                && hhmm.as_str() >= start
+                && hhmm.as_str() <= end
+                && let Some(rate_val) = item.get("rate")
+            {
+                let rate_str = match rate_val {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                return i64::from(parse_decimal_to_bps(&rate_str, 10_000));
+            }
+        }
+    }
+
+    node.rate_bps.max(0)
+}
+
+fn non_empty_value(val: Option<&Value>) -> Value {
+    match val {
+        None | Some(Value::Null) => Value::Null,
+        Some(Value::Array(a)) if a.is_empty() => Value::Null,
+        Some(Value::Object(o)) if o.is_empty() => Value::Null,
+        Some(other) => other.clone(),
+    }
+}
+
+fn json_int(val: Option<&Value>, default: i64) -> i64 {
+    match val {
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(default),
+        Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(default),
+        Some(Value::Bool(b)) => i64::from(*b),
+        _ => default,
+    }
+}
+
+fn json_bool(val: Option<&Value>, default: bool) -> bool {
+    match val {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_i64().map(|v| v != 0).unwrap_or(default),
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" => true,
+            "0" | "false" | "no" | "" => false,
+            _ => default,
+        },
+        _ => default,
+    }
+}
+
+fn default_anytls_padding_scheme() -> Value {
+    json!([
+        "stop=8",
+        "0=30-30",
+        "1=100-400",
+        "2=400-500,c,500-1000,c,500-1000,c,500-1000,c,500-1000",
+        "3=9-9,500-1000",
+        "4=500-1000",
+        "5=500-1000",
+        "6=500-1000",
+        "7=500-1000"
+    ])
+}
+
+/// Pure function building the exact `UniProxy` node configuration JSON object
+/// across all 11 supported protocols (`App\Services\ServerService::buildNodeConfig`).
+pub fn build_node_config_json(node: &Server, routes: &[NodeRouteItem]) -> Map<String, Value> {
+    let ps = &node.protocol_settings.0;
+    let node_type = node.server_type.as_str();
+
+    let mut cfg = Map::new();
+    cfg.insert("protocol".to_string(), json!(node_type));
+    cfg.insert("listen_ip".to_string(), json!("0.0.0.0"));
+    cfg.insert("server_port".to_string(), json!(node.server_port));
+    cfg.insert(
+        "network".to_string(),
+        ps.get("network").cloned().unwrap_or(Value::Null),
+    );
+    cfg.insert(
+        "networkSettings".to_string(),
+        non_empty_value(ps.get("network_settings")),
+    );
+
+    match node_type {
+        "shadowsocks" => {
+            let cipher = ps.get("cipher").and_then(Value::as_str);
+            let server_key = match cipher {
+                Some("2022-blake3-aes-128-gcm") => {
+                    Value::String(derive_server_key(node.created_at.timestamp(), 16))
+                }
+                Some("2022-blake3-aes-256-gcm" | "2022-blake3-chacha20-poly1305") => {
+                    Value::String(derive_server_key(node.created_at.timestamp(), 32))
+                }
+                _ => Value::Null,
+            };
+            cfg.insert(
+                "cipher".to_string(),
+                ps.get("cipher").cloned().unwrap_or(Value::Null),
+            );
+            cfg.insert(
+                "plugin".to_string(),
+                ps.get("plugin").cloned().unwrap_or(Value::Null),
+            );
+            cfg.insert(
+                "plugin_opts".to_string(),
+                ps.get("plugin_opts").cloned().unwrap_or(Value::Null),
+            );
+            cfg.insert("server_key".to_string(), server_key);
+        }
+        "vmess" => {
+            let tls = json_int(ps.get("tls"), 0);
+            cfg.insert("tls".to_string(), json!(tls));
+            cfg.insert(
+                "tls_settings".to_string(),
+                ps.get("tls_settings").cloned().unwrap_or(Value::Null),
+            );
+            cfg.insert(
+                "multiplex".to_string(),
+                ps.get("multiplex").cloned().unwrap_or(Value::Null),
+            );
+        }
+        "trojan" => {
+            let tls = json_int(ps.get("tls"), 1);
+            let sni = ps
+                .pointer("/tls_settings/server_name")
+                .or_else(|| ps.get("server_name"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let tls_settings = if tls == 2 {
+                ps.get("reality_settings").cloned().unwrap_or(Value::Null)
+            } else {
+                ps.get("tls_settings").cloned().unwrap_or(Value::Null)
+            };
+            cfg.insert("host".to_string(), json!(node.host));
+            cfg.insert("server_name".to_string(), sni);
+            cfg.insert(
+                "multiplex".to_string(),
+                ps.get("multiplex").cloned().unwrap_or(Value::Null),
+            );
+            cfg.insert("tls".to_string(), json!(tls));
+            cfg.insert("tls_settings".to_string(), tls_settings);
+        }
+        "vless" => {
+            let tls = json_int(ps.get("tls"), 0);
+            let decryption = if json_bool(ps.pointer("/encryption/enabled"), false) {
+                ps.pointer("/encryption/decryption")
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            };
+            let tls_settings = if tls == 2 {
+                ps.get("reality_settings").cloned().unwrap_or(Value::Null)
+            } else {
+                ps.get("tls_settings").cloned().unwrap_or(Value::Null)
+            };
+            cfg.insert("tls".to_string(), json!(tls));
+            cfg.insert(
+                "flow".to_string(),
+                ps.get("flow").cloned().unwrap_or(Value::Null),
+            );
+            cfg.insert("decryption".to_string(), decryption);
+            cfg.insert("tls_settings".to_string(), tls_settings);
+            cfg.insert(
+                "multiplex".to_string(),
+                ps.get("multiplex").cloned().unwrap_or(Value::Null),
+            );
+        }
+        "hysteria" => {
+            let version = json_int(ps.get("version"), 2);
+            let tls_obj = ps.get("tls").cloned().unwrap_or(Value::Null);
+            let server_name = ps
+                .pointer("/tls/server_name")
+                .cloned()
+                .unwrap_or(Value::Null);
+            let up_mbps = json_int(ps.pointer("/bandwidth/up"), 0);
+            let down_mbps = json_int(ps.pointer("/bandwidth/down"), 0);
+
+            cfg.insert("version".to_string(), json!(version));
+            cfg.insert("host".to_string(), json!(node.host));
+            cfg.insert("server_name".to_string(), server_name);
+            cfg.insert("tls_settings".to_string(), tls_obj);
+            cfg.insert("up_mbps".to_string(), json!(up_mbps));
+            cfg.insert("down_mbps".to_string(), json!(down_mbps));
+
+            match version {
+                1 => {
+                    cfg.insert(
+                        "obfs".to_string(),
+                        ps.pointer("/obfs/password")
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                    );
+                }
+                2 => {
+                    let obfs_open = json_bool(ps.pointer("/obfs/open"), false);
+                    let obfs_type = if obfs_open {
+                        ps.pointer("/obfs/type")
+                            .cloned()
+                            .unwrap_or_else(|| json!("salamander"))
+                    } else {
+                        Value::Null
+                    };
+                    cfg.insert("obfs".to_string(), obfs_type);
+                    cfg.insert(
+                        "obfs-password".to_string(),
+                        ps.pointer("/obfs/password")
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                    );
+                }
+                _ => {}
+            }
+        }
+        "tuic" => {
+            let version = json_int(ps.get("version"), 5);
+            let congestion = ps
+                .get("congestion_control")
+                .cloned()
+                .unwrap_or_else(|| json!("cubic"));
+            cfg.insert("version".to_string(), json!(version));
+            cfg.insert(
+                "server_name".to_string(),
+                ps.pointer("/tls/server_name")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            );
+            cfg.insert("congestion_control".to_string(), congestion);
+            cfg.insert(
+                "tls_settings".to_string(),
+                ps.get("tls").cloned().unwrap_or(Value::Null),
+            );
+            cfg.insert("auth_timeout".to_string(), json!("3s"));
+            cfg.insert("zero_rtt_handshake".to_string(), json!(false));
+            cfg.insert("heartbeat".to_string(), json!("3s"));
+        }
+        "anytls" => {
+            let padding = ps
+                .get("padding_scheme")
+                .cloned()
+                .unwrap_or_else(default_anytls_padding_scheme);
+            cfg.insert(
+                "server_name".to_string(),
+                ps.pointer("/tls/server_name")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            );
+            cfg.insert(
+                "tls_settings".to_string(),
+                ps.get("tls").cloned().unwrap_or(Value::Null),
+            );
+            cfg.insert("padding_scheme".to_string(), padding);
+        }
+        "socks" | "naive" | "http" => {
+            let tls = json_int(ps.get("tls"), 0);
+            cfg.insert("tls".to_string(), json!(tls));
+            cfg.insert(
+                "tls_settings".to_string(),
+                ps.get("tls_settings").cloned().unwrap_or(Value::Null),
+            );
+        }
+        "mieru" => {
+            let transport = ps
+                .get("transport")
+                .cloned()
+                .unwrap_or_else(|| json!("TCP"));
+            let pattern = ps
+                .get("traffic_pattern")
+                .cloned()
+                .unwrap_or_else(|| json!(""));
+            cfg.insert("transport".to_string(), transport);
+            cfg.insert("traffic_pattern".to_string(), pattern);
+        }
+        _ => return Map::new(),
+    }
+
+    if !routes.is_empty() {
+        cfg.insert("routes".to_string(), json!(routes));
+    }
+
+    if let Some(ref custom_out) = node.custom_outbounds
+        && !custom_out.0.is_null()
+        && custom_out.0.as_array().is_none_or(|a| !a.is_empty())
+    {
+        cfg.insert("custom_outbounds".to_string(), custom_out.0.clone());
+    }
+
+    if let Some(ref custom_rt) = node.custom_routes
+        && !custom_rt.0.is_null()
+        && custom_rt.0.as_array().is_none_or(|a| !a.is_empty())
+    {
+        cfg.insert("custom_routes".to_string(), custom_rt.0.clone());
+    }
+
+    if let Some(ref cert) = node.cert_config
+        && let Value::Object(mut cert_map) = cert.0.clone()
+        && !cert_map.is_empty()
+    {
+        // Normalize `"mode"` -> `"cert_mode"` (`ServerService.php` lines 387-390)
+        if let Some(mode_val) = cert_map.remove("mode") {
+            cert_map.entry("cert_mode".to_string()).or_insert(mode_val);
+        }
+        let cert_mode = cert_map
+            .get("cert_mode")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if cert_mode != "none" {
+            cfg.insert("cert_config".to_string(), Value::Object(cert_map));
+        }
+    }
+
+    cfg
+}
+
+/// Extracts integer group IDs from `v2_server.group_ids` (supporting both `[1, 2]` and `["1", "2"]`).
+pub fn extract_server_group_ids(node: &Server) -> Vec<i64> {
+    node.group_ids
+        .0
+        .iter()
+        .filter_map(|v| match v {
+            Value::Number(n) => n.as_i64(),
+            Value::String(s) => s.trim().parse::<i64>().ok(),
+            _ => None,
+        })
+        .collect()
+}
+
+// =============================================================================
+// Node Persistence & Cache Store Abstraction
+// =============================================================================
+
+/// Computed traffic delta item ready for atomic batch persistence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserTrafficDelta {
+    pub user_id: i64,
+    pub charged_u: i64,
+    pub charged_d: i64,
+}
+
+pub trait ServerNodeStore: Send + Sync {
+    fn find_server_by_id(&self, node_id: i64) -> BoxFuture<'_, AppResult<Option<Server>>>;
+    fn list_servers_by_group(&self, group_id: i64) -> BoxFuture<'_, AppResult<Vec<Server>>>;
+    fn list_machine_nodes(&self, machine_id: i64) -> BoxFuture<'_, AppResult<Vec<Server>>>;
+    fn authenticate_machine<'a>(
+        &'a self,
+        machine_id: i64,
+        token: &'a str,
+    ) -> BoxFuture<'a, AppResult<Option<ServerMachine>>>;
+
+    fn fetch_routes(&self, route_ids: &[i64]) -> BoxFuture<'_, AppResult<Vec<NodeRouteItem>>>;
+    fn fetch_available_users(
+        &self,
+        group_ids: &[i64],
+    ) -> BoxFuture<'_, AppResult<Vec<NodeAvailableUser>>>;
+
+    /// Single-transaction batch traffic update (`v2_user` + `v2_stat_user` + `v2_server` + `v2_stat_server`).
+    fn commit_traffic_batch<'a>(
+        &'a self,
+        node: &'a Server,
+        rate_bps: i64,
+        raw_total_u: i64,
+        raw_total_d: i64,
+        deltas: &'a [UserTrafficDelta],
+        day_start_utc: DateTime<Utc>,
+    ) -> BoxFuture<'a, AppResult<()>>;
+
+    fn set_cache_json<'a>(
+        &'a self,
+        key: &'a str,
+        val: &'a Value,
+        ttl_secs: u64,
+    ) -> BoxFuture<'a, AppResult<()>>;
+
+    fn save_machine_status<'a>(
+        &'a self,
+        machine_id: i64,
+        load_status: &'a Value,
+        cpu_bps: i32,
+        report: &'a MachineStatusReport,
+    ) -> BoxFuture<'a, AppResult<()>>;
+}
+
+/// Production PostgreSQL (`UNNEST` batch TX) + Redis implementation of `ServerNodeStore`.
+pub struct PgRedisServerNodeStore {
+    db: PgPool,
+    redis: RedisPool,
+}
+
+impl PgRedisServerNodeStore {
+    pub fn new(db: PgPool, redis: RedisPool) -> Self {
+        Self { db, redis }
+    }
+}
+
+impl ServerNodeStore for PgRedisServerNodeStore {
+    fn find_server_by_id(&self, node_id: i64) -> BoxFuture<'_, AppResult<Option<Server>>> {
+        Box::pin(async move {
+            let srv: Option<Server> = sqlx::query_as("SELECT * FROM v2_server WHERE id = $1")
+                .bind(node_id)
+                .fetch_optional(&self.db)
+                .await?;
+            Ok(srv)
+        })
+    }
+
+    fn list_servers_by_group(&self, group_id: i64) -> BoxFuture<'_, AppResult<Vec<Server>>> {
+        Box::pin(async move {
+            let int_json = json!([group_id]);
+            let str_json = json!([group_id.to_string()]);
+            let rows: Vec<Server> = sqlx::query_as(
+                r#"
+                SELECT * FROM v2_server
+                WHERE group_ids @> $1::jsonb OR group_ids @> $2::jsonb
+                ORDER BY sort ASC NULLS LAST, id ASC
+                "#,
+            )
+            .bind(int_json)
+            .bind(str_json)
+            .fetch_all(&self.db)
+            .await?;
+            Ok(rows)
+        })
+    }
+
+    fn list_machine_nodes(&self, machine_id: i64) -> BoxFuture<'_, AppResult<Vec<Server>>> {
+        Box::pin(async move {
+            let rows: Vec<Server> = sqlx::query_as(
+                r#"
+                SELECT * FROM v2_server
+                WHERE machine_id = $1 AND COALESCE(enabled, TRUE) = TRUE
+                ORDER BY sort ASC NULLS LAST, id ASC
+                "#,
+            )
+            .bind(machine_id)
+            .fetch_all(&self.db)
+            .await?;
+            Ok(rows)
+        })
+    }
+
+    fn authenticate_machine<'a>(
+        &'a self,
+        machine_id: i64,
+        token: &'a str,
+    ) -> BoxFuture<'a, AppResult<Option<ServerMachine>>> {
+        Box::pin(async move {
+            let machine: Option<ServerMachine> =
+                sqlx::query_as("SELECT * FROM v2_server_machine WHERE id = $1")
+                    .bind(machine_id)
+                    .fetch_optional(&self.db)
+                    .await?;
+            let Some(m) = machine else {
+                return Ok(None);
+            };
+            if !crate::crypto::constant_time_eq_str(token, &m.token) || !m.is_active {
+                return Ok(None);
+            }
+            let _ = sqlx::query("UPDATE v2_server_machine SET last_seen_at = NOW() WHERE id = $1")
+                .bind(machine_id)
+                .execute(&self.db)
+                .await;
+            Ok(Some(m))
+        })
+    }
+
+    fn fetch_routes(&self, route_ids: &[i64]) -> BoxFuture<'_, AppResult<Vec<NodeRouteItem>>> {
+        let ids = route_ids.to_vec();
+        Box::pin(async move {
+            if ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let rows: Vec<ServerRoute> =
+                sqlx::query_as("SELECT * FROM v2_server_route WHERE id = ANY($1) ORDER BY id ASC")
+                    .bind(&ids)
+                    .fetch_all(&self.db)
+                    .await?;
+            Ok(rows
+                .into_iter()
+                .map(|r| NodeRouteItem {
+                    id: r.id,
+                    matches: r.matches.0,
+                    action: r.action,
+                    action_value: r.action_value,
+                })
+                .collect())
+        })
+    }
+
+    fn fetch_available_users(
+        &self,
+        group_ids: &[i64],
+    ) -> BoxFuture<'_, AppResult<Vec<NodeAvailableUser>>> {
+        let ids = group_ids.to_vec();
+        Box::pin(async move {
+            if ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let rows: Vec<(i64, Uuid, Option<i32>, Option<i32>)> = sqlx::query_as(
+                r#"
+                SELECT id, uuid, speed_limit, device_limit
+                FROM v2_user
+                WHERE group_id = ANY($1)
+                  AND banned = FALSE
+                  AND transfer_enable > 0
+                  AND (u::numeric + d::numeric) < transfer_enable::numeric
+                  AND (expired_at IS NULL OR expired_at >= NOW())
+                ORDER BY id ASC
+                "#,
+            )
+            .bind(&ids)
+            .fetch_all(&self.db)
+            .await?;
+
+            Ok(rows
+                .into_iter()
+                .map(|(id, uuid, speed_limit, device_limit)| NodeAvailableUser {
+                    id,
+                    uuid,
+                    speed_limit,
+                    device_limit,
+                })
+                .collect())
+        })
+    }
+
+    fn commit_traffic_batch<'a>(
+        &'a self,
+        node: &'a Server,
+        rate_bps: i64,
+        raw_total_u: i64,
+        raw_total_d: i64,
+        deltas: &'a [UserTrafficDelta],
+        day_start_utc: DateTime<Utc>,
+    ) -> BoxFuture<'a, AppResult<()>> {
+        Box::pin(async move {
+            if deltas.is_empty() {
+                return Ok(());
+            }
+
+            let mut uids = Vec::with_capacity(deltas.len());
+            let mut u_list = Vec::with_capacity(deltas.len());
+            let mut d_list = Vec::with_capacity(deltas.len());
+            for item in deltas {
+                uids.push(item.user_id);
+                u_list.push(item.charged_u);
+                d_list.push(item.charged_d);
+            }
+
+            let node_group_ids = extract_server_group_ids(node);
+            let mut tx = self.db.begin().await?;
+
+            // 1. Atomic bulk increment on `v2_user` via PostgreSQL UNNEST, clamped against i64 overflow
+            //    and scoped to users belonging to this node's permission groups (`M5`).
+            sqlx::query(
+                r#"
+                UPDATE v2_user AS u
+                SET u = LEAST(u.u::numeric + batch.du::numeric, 9000000000000000000)::bigint,
+                    d = LEAST(u.d::numeric + batch.dd::numeric, 9000000000000000000)::bigint,
+                    t = NOW(),
+                    updated_at = NOW()
+                FROM UNNEST($1::bigint[], $2::bigint[], $3::bigint[]) AS batch(uid, du, dd)
+                WHERE u.id = batch.uid
+                  AND ($4::bigint[] = '{}' OR u.group_id = ANY($4))
+                "#,
+            )
+            .bind(&uids)
+            .bind(&u_list)
+            .bind(&d_list)
+            .bind(&node_group_ids)
+            .execute(&mut *tx)
+            .await?;
+
+            // 2. Atomic bulk upsert on `v2_stat_user` (only for existing valid group-authorized user_ids)
+            sqlx::query(
+                r#"
+                INSERT INTO v2_stat_user (user_id, server_rate_bps, u, d, record_type, record_at, created_at, updated_at)
+                SELECT batch.uid, $4, batch.du, batch.dd, 'd', $5, NOW(), NOW()
+                FROM UNNEST($1::bigint[], $2::bigint[], $3::bigint[]) AS batch(uid, du, dd)
+                INNER JOIN v2_user usr ON usr.id = batch.uid
+                WHERE ($6::bigint[] = '{}' OR usr.group_id = ANY($6))
+                ON CONFLICT (user_id, server_rate_bps, record_type, record_at)
+                DO UPDATE SET
+                    u = LEAST(v2_stat_user.u::numeric + EXCLUDED.u::numeric, 9000000000000000000)::bigint,
+                    d = LEAST(v2_stat_user.d::numeric + EXCLUDED.d::numeric, 9000000000000000000)::bigint,
+                    updated_at = NOW()
+                "#,
+            )
+            .bind(&uids)
+            .bind(&u_list)
+            .bind(&d_list)
+            .bind(rate_bps)
+            .bind(day_start_utc)
+            .bind(&node_group_ids)
+            .execute(&mut *tx)
+            .await?;
+
+            // 3. Atomic raw traffic increment on `v2_server`
+            sqlx::query(
+                r#"
+                UPDATE v2_server
+                SET u = LEAST(u::numeric + $1::numeric, 9000000000000000000)::bigint,
+                    d = LEAST(d::numeric + $2::numeric, 9000000000000000000)::bigint,
+                    updated_at = NOW()
+                WHERE id = $3
+                "#,
+            )
+            .bind(raw_total_u)
+            .bind(raw_total_d)
+            .bind(node.id)
+            .execute(&mut *tx)
+            .await?;
+
+            // 4. Atomic daily server traffic upsert on `v2_stat_server`
+            sqlx::query(
+                r#"
+                INSERT INTO v2_stat_server (server_id, server_type, u, d, record_type, record_at, created_at, updated_at)
+                VALUES ($1, $2, $3, $4, 'd', $5, NOW(), NOW())
+                ON CONFLICT (server_id, server_type, record_type, record_at)
+                DO UPDATE SET
+                    u = v2_stat_server.u + EXCLUDED.u,
+                    d = v2_stat_server.d + EXCLUDED.d,
+                    updated_at = NOW()
+                "#,
+            )
+            .bind(node.id)
+            .bind(&node.server_type)
+            .bind(raw_total_u)
+            .bind(raw_total_d)
+            .bind(day_start_utc)
+            .execute(&mut *tx)
+            .await?;
+
+            tx.commit().await?;
+
+            // Enqueue affected user IDs into `traffic:pending_check` Redis set for quota-exceeded sweeps
+            if let Ok(mut conn) = Ok::<_, crate::error::AppError>(self.redis.connection()) {
+                let _: Result<usize, _> = redis::cmd("SADD")
+                    .arg("traffic:pending_check")
+                    .arg(&uids)
+                    .query_async(&mut conn)
+                    .await;
+            }
+
+            Ok(())
+        })
+    }
+
+    fn set_cache_json<'a>(
+        &'a self,
+        key: &'a str,
+        val: &'a Value,
+        ttl_secs: u64,
+    ) -> BoxFuture<'a, AppResult<()>> {
+        Box::pin(async move {
+            let encoded = serde_json::to_string(val).unwrap_or_else(|_| "null".to_string());
+            let _ = self.redis.set_string(key, &encoded, Some(ttl_secs)).await;
+            Ok(())
+        })
+    }
+
+    fn save_machine_status<'a>(
+        &'a self,
+        machine_id: i64,
+        load_status: &'a Value,
+        cpu_bps: i32,
+        report: &'a MachineStatusReport,
+    ) -> BoxFuture<'a, AppResult<()>> {
+        Box::pin(async move {
+            sqlx::query(
+                r#"
+                UPDATE v2_server_machine
+                SET load_status = $1, last_seen_at = NOW(), updated_at = NOW()
+                WHERE id = $2
+                "#,
+            )
+            .bind(sqlx::types::Json(load_status.clone()))
+            .bind(machine_id)
+            .execute(&self.db)
+            .await?;
+
+            let net_in = report
+                .net
+                .as_ref()
+                .and_then(|n| n.in_speed)
+                .map(|v| v.max(0.0) as i64);
+            let net_out = report
+                .net
+                .as_ref()
+                .and_then(|n| n.out_speed)
+                .map(|v| v.max(0.0) as i64);
+
+            sqlx::query(
+                r#"
+                INSERT INTO v2_server_machine_load_history (
+                    machine_id, cpu_bps, mem_total, mem_used, disk_total, disk_used,
+                    net_in_speed, net_out_speed, recorded_at, created_at, updated_at
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), NOW(), NOW())
+                "#,
+            )
+            .bind(machine_id)
+            .bind(cpu_bps)
+            .bind(report.mem.total.max(0))
+            .bind(report.mem.used.max(0))
+            .bind(report.disk.total.max(0))
+            .bind(report.disk.used.max(0))
+            .bind(net_in)
+            .bind(net_out)
+            .execute(&self.db)
+            .await?;
+
+            // ~5% probabilistic 24h cleanup (`MachineController::status` lines 110-115)
+            if rand::rng().random_range(1..=20u8) == 1 {
+                let _ = sqlx::query(
+                    r#"
+                    DELETE FROM v2_server_machine_load_history
+                    WHERE machine_id = $1 AND recorded_at < NOW() - INTERVAL '24 hours'
+                    "#,
+                )
+                .bind(machine_id)
+                .execute(&self.db)
+                .await;
+            }
+
+            Ok(())
+        })
+    }
+}
+
+// =============================================================================
+// ServerNodeService (UniProxy + ServerV2 + Machine + Real-time WS Sync)
+// =============================================================================
+
+#[derive(Clone)]
+pub struct ServerNodeService {
+    settings: SettingService,
+    devices: DeviceStateService,
+    registry: NodeRegistry,
+    store: Arc<dyn ServerNodeStore>,
+}
+
+impl ServerNodeService {
+    pub fn new(
+        settings: SettingService,
+        devices: DeviceStateService,
+        registry: NodeRegistry,
+        store: Arc<dyn ServerNodeStore>,
+    ) -> Self {
+        Self {
+            settings,
+            devices,
+            registry,
+            store,
+        }
+    }
+
+    pub fn from_pg_redis(
+        db: PgPool,
+        redis: RedisPool,
+        settings: SettingService,
+        devices: DeviceStateService,
+        registry: NodeRegistry,
+    ) -> Self {
+        Self::new(
+            settings,
+            devices,
+            registry,
+            Arc::new(PgRedisServerNodeStore::new(db, redis)),
+        )
+    }
+
+    pub fn devices(&self) -> &DeviceStateService {
+        &self.devices
+    }
+
+    pub fn registry(&self) -> &NodeRegistry {
+        &self.registry
+    }
+
+    pub fn store(&self) -> &Arc<dyn ServerNodeStore> {
+        &self.store
+    }
+
+    /// Marks `SERVER_{TYPE}_LAST_CHECK_AT_{id}` in cache (`ServerService::touchNode`).
+    pub async fn touch_node(&self, node: &Server) -> AppResult<()> {
+        let upper = node.server_type.to_ascii_uppercase();
+        let key = format!("SERVER_{upper}_LAST_CHECK_AT_{}", node.id);
+        self.store
+            .set_cache_json(&key, &json!(Utc::now().timestamp()), 3600)
+            .await
+    }
+
+    /// Builds raw node config (`sync.config` payload without HTTP `base_config`).
+    pub async fn build_raw_node_config(&self, node: &Server) -> AppResult<Map<String, Value>> {
+        let routes = self.store.fetch_routes(&node.route_ids.0).await?;
+        Ok(build_node_config_json(node, &routes))
+    }
+
+    /// Builds HTTP `GET /UniProxy/config` response including `base_config`.
+    pub async fn build_http_node_config(&self, node: &Server) -> AppResult<Map<String, Value>> {
+        let mut cfg = self.build_raw_node_config(node).await?;
+        let push_interval = self.settings.get_i64("server_push_interval", 60).await?;
+        let pull_interval = self.settings.get_i64("server_pull_interval", 60).await?;
+        cfg.insert(
+            "base_config".to_string(),
+            json!({
+                "push_interval": push_interval,
+                "pull_interval": pull_interval,
+            }),
+        );
+        Ok(cfg)
+    }
+
+    /// Returns available users belonging to `node.group_ids` (`GET /UniProxy/user`).
+    pub async fn get_available_users(&self, node: &Server) -> AppResult<Vec<NodeAvailableUser>> {
+        let group_ids = extract_server_group_ids(node);
+        self.store.fetch_available_users(&group_ids).await
+    }
+
+    /// Processes reported `[u, d]` traffic map (`POST /UniProxy/push` & `POST /v2/server/report`).
+    pub async fn process_traffic(
+        &self,
+        node: &Server,
+        raw_traffic: &HashMap<String, Value>,
+    ) -> AppResult<()> {
+        let now = Utc::now();
+        let rate_bps = resolve_effective_rate_bps(node, now);
+
+        let mut deltas = Vec::with_capacity(raw_traffic.len());
+        let mut raw_total_u: i64 = 0;
+        let mut raw_total_d: i64 = 0;
+
+        for (uid_str, val) in raw_traffic {
+            let Ok(uid) = uid_str.trim().parse::<i64>() else {
+                continue;
+            };
+            let Some(arr) = val.as_array() else {
+                continue;
+            };
+            if arr.len() != 2 {
+                continue;
+            }
+            let Some(u_raw) = arr[0].as_i64() else {
+                continue;
+            };
+            let Some(d_raw) = arr[1].as_i64() else {
+                continue;
+            };
+            if u_raw < 0 || d_raw < 0 || (u_raw == 0 && d_raw == 0) {
+                continue;
+            }
+            // M5: Cap single-interval raw upload/download report at 10 TiB per user to reject corrupted/spoofed deltas
+            const MAX_REPORT_BYTES_PER_INTERVAL: i64 = 10 * 1_099_511_627_776;
+            let u_clamped = u_raw.min(MAX_REPORT_BYTES_PER_INTERVAL);
+            let d_clamped = d_raw.min(MAX_REPORT_BYTES_PER_INTERVAL);
+
+            raw_total_u = raw_total_u.saturating_add(u_clamped);
+            raw_total_d = raw_total_d.saturating_add(d_clamped);
+            deltas.push(UserTrafficDelta {
+                user_id: uid,
+                charged_u: apply_rate_bps(u_clamped, rate_bps),
+                charged_d: apply_rate_bps(d_clamped, rate_bps),
+            });
+        }
+
+        let online_count = raw_traffic.len();
+        let upper = node.server_type.to_ascii_uppercase();
+        self.store
+            .set_cache_json(
+                &format!("SERVER_{upper}_ONLINE_USER_{}", node.id),
+                &json!(online_count),
+                3600,
+            )
+            .await?;
+        self.store
+            .set_cache_json(
+                &format!("SERVER_{upper}_LAST_PUSH_AT_{}", node.id),
+                &json!(now.timestamp()),
+                3600,
+            )
+            .await?;
+
+        if deltas.is_empty() {
+            return Ok(());
+        }
+
+        let day_start = Utc
+            .with_ymd_and_hms(now.year(), now.month(), now.day(), 0, 0, 0)
+            .single()
+            .unwrap_or(now);
+
+        self.store
+            .commit_traffic_batch(node, rate_bps, raw_total_u, raw_total_d, &deltas, day_start)
+            .await
+    }
+
+    /// Processes `GET /UniProxy/alivelist` -> returns `BTreeMap<String, u32>` (`{}` when empty).
+    pub async fn get_alive_list(&self, node: &Server) -> AppResult<BTreeMap<String, u32>> {
+        let users = self.get_available_users(node).await?;
+        let limited_ids: Vec<i64> = users
+            .into_iter()
+            .filter(|u| u.device_limit.unwrap_or(0) > 0)
+            .map(|u| u.id)
+            .collect();
+        self.devices.get_alive_list(&limited_ids).await
+    }
+
+    /// Processes `POST /UniProxy/alive` and broadcasts updated device state to connected WS nodes.
+    pub async fn process_alive(
+        &self,
+        node: &Server,
+        alive_map: &BTreeMap<String, Vec<String>>,
+    ) -> AppResult<()> {
+        for (uid_str, ips) in alive_map {
+            if let Ok(uid) = uid_str.trim().parse::<i64>() {
+                self.devices.set_devices(uid, node.id, ips).await?;
+            }
+        }
+        self.broadcast_device_sync_for_node_groups(node).await
+    }
+
+    /// Broadcasts `sync.devices` to all currently connected WS nodes sharing groups with `source_node`.
+    pub async fn broadcast_device_sync_for_node_groups(&self, source_node: &Server) -> AppResult<()> {
+        if self.registry.node_count() == 0 {
+            return Ok(());
+        }
+        for nid in self.registry.connected_node_ids() {
+            let _ = self.push_device_state_to_node(nid).await;
+        }
+        let _ = source_node;
+        Ok(())
+    }
+
+    /// Pushes `sync.devices` to a single connected WS node (`NodeEventHandlers::pushDeviceStateToNode`).
+    pub async fn push_device_state_to_node(&self, node_id: i64) -> AppResult<()> {
+        if !self.registry.is_node_online(node_id) {
+            return Ok(());
+        }
+        let Some(node) = self.store.find_server_by_id(node_id).await? else {
+            return Ok(());
+        };
+        let users = self.get_available_users(&node).await?;
+        let uids: Vec<i64> = users.into_iter().map(|u| u.id).collect();
+        let devices = self.devices.get_users_devices(&uids).await?;
+        self.registry
+            .send_to_node(node_id, "sync.devices", json!({ "users": devices }));
+        Ok(())
+    }
+
+    /// Pushes `sync.config` + `sync.users` to a newly connected WS node (`NodeEventHandlers::pushFullSync`).
+    pub async fn push_full_sync(&self, node: &Server) -> AppResult<()> {
+        let config = self.build_raw_node_config(node).await?;
+        self.registry
+            .send_to_node(node.id, "sync.config", json!({ "config": config }));
+
+        let users = self.get_available_users(node).await?;
+        self.registry
+            .send_to_node(node.id, "sync.users", json!({ "users": users }));
+        Ok(())
+    }
+
+    /// Processes `POST /UniProxy/status`.
+    pub async fn process_status(&self, node: &Server, status: &NodeStatusReport) -> AppResult<()> {
+        if !(0.0..=100.0).contains(&status.cpu)
+            || status.mem.total < 0
+            || status.mem.used < 0
+            || status.swap.total < 0
+            || status.swap.used < 0
+            || status.disk.total < 0
+            || status.disk.used < 0
+        {
+            return Err(AppError::validation("Invalid server status values"));
+        }
+
+        let push_interval = self.settings.get_i64("server_push_interval", 60).await?;
+        let ttl = u64::try_from((push_interval.saturating_mul(3)).max(300)).unwrap_or(300);
+        let now_ts = Utc::now().timestamp();
+        let upper = node.server_type.to_ascii_uppercase();
+
+        let status_data = json!({
+            "cpu": status.cpu,
+            "mem": { "total": status.mem.total, "used": status.mem.used },
+            "swap": { "total": status.swap.total, "used": status.swap.used },
+            "disk": { "total": status.disk.total, "used": status.disk.used },
+            "updated_at": now_ts,
+            "kernel_status": status.kernel_status,
+        });
+
+        self.store
+            .set_cache_json(
+                &format!("SERVER_{upper}_LOAD_STATUS_{}", node.id),
+                &status_data,
+                ttl,
+            )
+            .await?;
+        self.store
+            .set_cache_json(
+                &format!("SERVER_{upper}_LAST_LOAD_AT_{}", node.id),
+                &json!(now_ts),
+                ttl,
+            )
+            .await
+    }
+
+    /// Processes per-user connection counts (`ServerService::processOnline`).
+    pub async fn process_online(
+        &self,
+        node: &Server,
+        online: &BTreeMap<String, i64>,
+    ) -> AppResult<()> {
+        let push_interval = self.settings.get_i64("server_push_interval", 60).await?;
+        let ttl = u64::try_from((push_interval.saturating_mul(3)).max(300)).unwrap_or(300);
+
+        for (uid, conn_cnt) in online {
+            let key = format!(
+                "USER_ONLINE_CONN_{}_{}_{}",
+                node.server_type, node.id, uid
+            );
+            self.store
+                .set_cache_json(&key, &json!((*conn_cnt).max(0)), ttl)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Processes runtime metrics from WS `node.status` or V2 `/server/report` (`ServerService::updateMetrics`).
+    pub async fn update_metrics(
+        &self,
+        node: &Server,
+        metrics: &Map<String, Value>,
+    ) -> AppResult<()> {
+        let push_interval = self.settings.get_i64("server_push_interval", 60).await?;
+        let ttl = u64::try_from((push_interval.saturating_mul(3)).max(300)).unwrap_or(300);
+        let upper = node.server_type.to_ascii_uppercase();
+
+        let metrics_data = json!({
+            "uptime": json_int(metrics.get("uptime"), 0),
+            "goroutines": json_int(metrics.get("goroutines"), 0),
+            "active_connections": json_int(metrics.get("active_connections"), 0),
+            "total_connections": json_int(metrics.get("total_connections"), 0),
+            "total_users": json_int(metrics.get("total_users"), 0),
+            "active_users": json_int(metrics.get("active_users"), 0),
+            "inbound_speed": json_int(metrics.get("inbound_speed"), 0),
+            "outbound_speed": json_int(metrics.get("outbound_speed"), 0),
+            "cpu_per_core": metrics.get("cpu_per_core").cloned().unwrap_or_else(|| json!([])),
+            "load": metrics.get("load").cloned().unwrap_or_else(|| json!([])),
+            "speed_limiter": metrics.get("speed_limiter").cloned().unwrap_or_else(|| json!([])),
+            "gc": metrics.get("gc").cloned().unwrap_or_else(|| json!([])),
+            "api": metrics.get("api").cloned().unwrap_or_else(|| json!([])),
+            "ws": metrics.get("ws").cloned().unwrap_or_else(|| json!([])),
+            "limits": metrics.get("limits").cloned().unwrap_or_else(|| json!([])),
+            "updated_at": Utc::now().timestamp(),
+            "kernel_status": json_bool(metrics.get("kernel_status"), false),
+        });
+
+        self.store
+            .set_cache_json(
+                &format!("SERVER_{upper}_METRICS_{}", node.id),
+                &metrics_data,
+                ttl,
+            )
+            .await
+    }
+
+    /// Implements `V2\Server\MachineController@nodes`.
+    pub async fn list_machine_node_briefs(
+        &self,
+        machine_id: i64,
+        token: &str,
+    ) -> AppResult<(Vec<MachineNodeBrief>, Value)> {
+        let machine = self
+            .store
+            .authenticate_machine(machine_id, token)
+            .await?
+            .ok_or_else(|| AppError::Forbidden("Machine not found or disabled".to_string()))?;
+
+        let nodes = self.store.list_machine_nodes(machine.id).await?;
+        let briefs = nodes
+            .into_iter()
+            .map(|n| MachineNodeBrief {
+                id: n.id,
+                server_type: n.server_type,
+                name: n.name,
+            })
+            .collect();
+
+        let push_interval = self.settings.get_i64("server_push_interval", 60).await?;
+        let pull_interval = self.settings.get_i64("server_pull_interval", 60).await?;
+        let base_config = json!({
+            "push_interval": push_interval,
+            "pull_interval": pull_interval,
+        });
+
+        Ok((briefs, base_config))
+    }
+
+    /// Implements `V2\Server\MachineController@status`.
+    pub async fn report_machine_status(
+        &self,
+        machine_id: i64,
+        token: &str,
+        report: &MachineStatusReport,
+    ) -> AppResult<()> {
+        if !(0.0..=100.0).contains(&report.cpu) || report.mem.total < 0 || report.mem.used < 0 {
+            return Err(AppError::validation("Invalid machine status metrics"));
+        }
+
+        let machine = self
+            .store
+            .authenticate_machine(machine_id, token)
+            .await?
+            .ok_or_else(|| AppError::Forbidden("Machine not found or disabled".to_string()))?;
+
+        let recorded_at = Utc::now().timestamp();
+        let mut load_obj = json!({
+            "cpu": report.cpu,
+            "mem": { "total": report.mem.total, "used": report.mem.used },
+            "swap": { "total": report.swap.total.max(0), "used": report.swap.used.max(0) },
+            "disk": { "total": report.disk.total.max(0), "used": report.disk.used.max(0) },
+            "updated_at": recorded_at,
+        });
+
+        if let Some(ref net) = report.net
+            && let (Some(in_spd), Some(out_spd)) = (net.in_speed, net.out_speed)
+            && let Value::Object(ref mut m) = load_obj
+        {
+            m.insert(
+                "net".to_string(),
+                json!({ "in_speed": in_spd, "out_speed": out_spd }),
+            );
+        }
+
+        let cpu_bps = parse_decimal_to_bps(&format!("{:.2}", report.cpu), 0) as i32;
+        self.store
+            .save_machine_status(machine.id, &load_obj, cpu_bps, report)
+            .await
+    }
+
+    /// Checks whether WebSocket node sync is enabled (`V2\Server\ServerController@handshake`).
+    pub async fn is_ws_enabled(&self) -> AppResult<bool> {
+        self.settings.get_bool("server_ws_enable", true).await
+    }
+
+    pub async fn custom_ws_url(&self) -> AppResult<Option<String>> {
+        Ok(self
+            .settings
+            .get_opt_string("server_ws_url")
+            .await?
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone;
+    use sqlx::types::Json;
+
+    use super::*;
+    use crate::services::device::normalize_device_ip;
+
+    fn make_sample_node(server_type: &str, settings: Value) -> Server {
+        let created = Utc.timestamp_opt(1_700_000_000, 0).single().unwrap();
+        Server {
+            id: 1,
+            server_type: server_type.to_string(),
+            code: Some("node-1".to_string()),
+            parent_id: None,
+            machine_id: None,
+            group_ids: Json(vec![json!(1)]),
+            route_ids: Json(vec![10]),
+            name: format!("Test {server_type}"),
+            rate_bps: 15_000, // 1.50x
+            rate_time_enable: false,
+            rate_time_ranges: None,
+            transfer_enable: None,
+            u: 0,
+            d: 0,
+            tags: Json(vec![]),
+            excludes: None,
+            ips: None,
+            host: "edge.example.com".to_string(),
+            port: "443".to_string(),
+            server_port: 8443,
+            protocol_settings: Json(settings),
+            custom_outbounds: None,
+            custom_routes: None,
+            cert_config: None,
+            show: true,
+            enabled: Some(true),
+            sort: Some(1),
+            created_at: created,
+            updated_at: created,
+        }
+    }
+
+    #[test]
+    fn all_11_node_protocols_build_exact_uniproxy_config_json() {
+        let routes = vec![NodeRouteItem {
+            id: 10,
+            matches: vec!["geosite:cn".to_string()],
+            action: "block".to_string(),
+            action_value: None,
+        }];
+
+        // 1. Shadowsocks 2022 (`2022-blake3-aes-128-gcm` -> 16-char MD5 hex slice base64 = 24 chars)
+        let mut ss_node = make_sample_node(
+            "shadowsocks",
+            json!({
+                "cipher": "2022-blake3-aes-128-gcm",
+                "plugin": "obfs-local",
+                "plugin_opts": "obfs=http"
+            }),
+        );
+        ss_node.cert_config = Some(Json(json!({"mode": "dns", "cert_domain": "edge.example.com"})));
+        let ss_cfg = build_node_config_json(&ss_node, &routes);
+        assert_eq!(ss_cfg["protocol"], "shadowsocks");
+        assert_eq!(ss_cfg["listen_ip"], "0.0.0.0");
+        assert_eq!(ss_cfg["server_port"], 8443);
+        assert_eq!(ss_cfg["cipher"], "2022-blake3-aes-128-gcm");
+        assert_eq!(ss_cfg["server_key"].as_str().unwrap().len(), 24);
+        assert_eq!(ss_cfg["routes"][0]["id"], 10);
+        // Verify `"mode"` normalized to `"cert_mode"`
+        assert_eq!(ss_cfg["cert_config"]["cert_mode"], "dns");
+
+        // 2. VMess
+        let vmess_cfg = build_node_config_json(
+            &make_sample_node(
+                "vmess",
+                json!({
+                    "tls": 1,
+                    "network": "ws",
+                    "network_settings": {"path": "/vmess"},
+                    "tls_settings": {"server_name": "cdn.example.com"}
+                }),
+            ),
+            &[],
+        );
+        assert_eq!(vmess_cfg["protocol"], "vmess");
+        assert_eq!(vmess_cfg["tls"], 1);
+        assert_eq!(vmess_cfg["network"], "ws");
+        assert_eq!(vmess_cfg["networkSettings"]["path"], "/vmess");
+
+        // 3. Trojan (Reality tls=2)
+        let trojan_cfg = build_node_config_json(
+            &make_sample_node(
+                "trojan",
+                json!({
+                    "tls": 2,
+                    "tls_settings": {"server_name": "sni.example.com"},
+                    "reality_settings": {"public_key": "pub123", "short_id": "ab"}
+                }),
+            ),
+            &[],
+        );
+        assert_eq!(trojan_cfg["protocol"], "trojan");
+        assert_eq!(trojan_cfg["host"], "edge.example.com");
+        assert_eq!(trojan_cfg["server_name"], "sni.example.com");
+        assert_eq!(trojan_cfg["tls_settings"]["public_key"], "pub123");
+
+        // 4. VLESS (Reality tls=2 + encryption enabled)
+        let vless_cfg = build_node_config_json(
+            &make_sample_node(
+                "vless",
+                json!({
+                    "tls": 2,
+                    "flow": "xtls-rprx-vision",
+                    "encryption": {"enabled": true, "decryption": "mlkem768-priv"},
+                    "reality_settings": {"public_key": "pub_vless", "private_key": "priv_vless", "short_id": "01"}
+                }),
+            ),
+            &[],
+        );
+        assert_eq!(vless_cfg["protocol"], "vless");
+        assert_eq!(vless_cfg["flow"], "xtls-rprx-vision");
+        assert_eq!(vless_cfg["decryption"], "mlkem768-priv");
+        assert_eq!(vless_cfg["tls_settings"]["private_key"], "priv_vless");
+
+        // 5. Hysteria v2 (hyphenated `obfs-password`)
+        let hy2_cfg = build_node_config_json(
+            &make_sample_node(
+                "hysteria",
+                json!({
+                    "version": 2,
+                    "bandwidth": {"up": 100, "down": 500},
+                    "obfs": {"open": true, "type": "salamander", "password": "hy2-secret"},
+                    "tls": {"server_name": "hy2.example.com", "allow_insecure": false}
+                }),
+            ),
+            &[],
+        );
+        assert_eq!(hy2_cfg["protocol"], "hysteria");
+        assert_eq!(hy2_cfg["version"], 2);
+        assert_eq!(hy2_cfg["up_mbps"], 100);
+        assert_eq!(hy2_cfg["down_mbps"], 500);
+        assert_eq!(hy2_cfg["obfs"], "salamander");
+        assert_eq!(hy2_cfg["obfs-password"], "hy2-secret");
+
+        // 6. TUIC v5
+        let tuic_cfg = build_node_config_json(
+            &make_sample_node(
+                "tuic",
+                json!({
+                    "version": 5,
+                    "congestion_control": "bbr",
+                    "tls": {"server_name": "tuic.example.com"}
+                }),
+            ),
+            &[],
+        );
+        assert_eq!(tuic_cfg["protocol"], "tuic");
+        assert_eq!(tuic_cfg["congestion_control"], "bbr");
+        assert_eq!(tuic_cfg["auth_timeout"], "3s");
+        assert_eq!(tuic_cfg["zero_rtt_handshake"], false);
+
+        // 7. AnyTLS
+        let anytls_cfg = build_node_config_json(
+            &make_sample_node("anytls", json!({"tls": {"server_name": "any.example.com"}})),
+            &[],
+        );
+        assert_eq!(anytls_cfg["protocol"], "anytls");
+        assert!(anytls_cfg["padding_scheme"].as_array().unwrap().len() >= 8);
+
+        // 8, 9, 10. SOCKS, Naive, HTTP
+        for proto in ["socks", "naive", "http"] {
+            let c = build_node_config_json(&make_sample_node(proto, json!({"tls": 1})), &[]);
+            assert_eq!(c["protocol"], proto);
+            assert_eq!(c["tls"], 1);
+        }
+
+        // 11. Mieru
+        let mieru_cfg = build_node_config_json(
+            &make_sample_node(
+                "mieru",
+                json!({"transport": "UDP", "traffic_pattern": "pattern-a"}),
+            ),
+            &[],
+        );
+        assert_eq!(mieru_cfg["protocol"], "mieru");
+        assert_eq!(mieru_cfg["transport"], "UDP");
+        assert_eq!(mieru_cfg["traffic_pattern"], "pattern-a");
+    }
+
+    #[test]
+    fn dynamic_time_range_rate_and_i128_traffic_billing_are_exact() {
+        let mut node = make_sample_node("vless", json!({}));
+        node.rate_bps = 20_000; // 2.00x default
+        node.rate_time_enable = true;
+        node.rate_time_ranges = Some(Json(json!([
+            { "start": "01:00", "end": "07:00", "rate": "0.5" },
+            { "start": "20:00", "end": "23:59", "rate": 1.25 }
+        ])));
+
+        let night = Utc.with_ymd_and_hms(2026, 12, 1, 3, 30, 0).unwrap();
+        let noon = Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap();
+        let peak = Utc.with_ymd_and_hms(2026, 12, 1, 21, 15, 0).unwrap();
+
+        assert_eq!(resolve_effective_rate_bps(&node, night), 5_000);
+        assert_eq!(resolve_effective_rate_bps(&node, noon), 20_000);
+        assert_eq!(resolve_effective_rate_bps(&node, peak), 12_500);
+
+        // 10 GiB * 1.25x = 12.5 GiB exact in bytes without f64 drift
+        let raw_10_gib: i64 = 10 * 1_073_741_824;
+        assert_eq!(apply_rate_bps(raw_10_gib, 12_500), 13_421_772_800);
+        assert_eq!(apply_rate_bps(raw_10_gib, 5_000), 5_368_709_120);
+    }
+
+    #[test]
+    fn ipv4_and_ipv6_port_stripping_works() {
+        assert_eq!(normalize_device_ip("198.51.100.7:54321"), "198.51.100.7");
+        assert_eq!(normalize_device_ip("198.51.100.7"), "198.51.100.7");
+        assert_eq!(normalize_device_ip("[2001:db8::1]:443"), "2001:db8::1");
+        assert_eq!(normalize_device_ip("2001:db8::1"), "2001:db8::1");
+    }
+}

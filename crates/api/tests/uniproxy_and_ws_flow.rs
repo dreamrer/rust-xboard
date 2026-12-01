@@ -1,0 +1,665 @@
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode};
+use chrono::{DateTime, Utc};
+use dashmap::DashMap;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use sqlx::types::Json;
+use tokio::net::TcpListener;
+use tokio::sync::Mutex;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message as TungsteniteMsg;
+use tower::ServiceExt;
+use uuid::Uuid;
+use xboard_api::build_router;
+use xboard_api::state::AppState;
+use xboard_core::auth::{AuthRepository, AuthService, AuthenticatedUser, JwtManager};
+use xboard_core::crypto::constant_time_eq_str;
+use xboard_core::error::AppResult;
+use xboard_core::models::{Server, ServerMachine, ServerType};
+use xboard_core::services::device::{DeviceStateService, InMemoryDeviceStore};
+use xboard_core::services::node_registry::NodeRegistry;
+use xboard_core::services::server::{
+    MachineStatusReport, NodeAvailableUser, NodeRouteItem, ServerNodeService, ServerNodeStore,
+    UserTrafficDelta,
+};
+use xboard_core::settings::{SettingService, SettingStore};
+
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+// =============================================================================
+// In-Memory Server Node & Auth Test Backend
+// =============================================================================
+
+struct NodeTestBackend {
+    settings_db: Mutex<HashMap<String, Option<String>>>,
+    settings_cache: Mutex<Option<HashMap<String, String>>>,
+    kv_cache: DashMap<String, Value>,
+    servers: Vec<Server>,
+    machines: Vec<ServerMachine>,
+    routes: Vec<NodeRouteItem>,
+    users: Mutex<Vec<(NodeAvailableUser, i64, i64, i64)>>, // (user, u, d, transfer_enable)
+    server_traffic: DashMap<i64, (i64, i64)>,
+}
+
+impl SettingStore for NodeTestBackend {
+    fn load_from_cache(&self) -> BoxFuture<'_, AppResult<Option<HashMap<String, String>>>> {
+        Box::pin(async move { Ok(self.settings_cache.lock().await.clone()) })
+    }
+
+    fn save_to_cache(&self, raw: &HashMap<String, String>) -> BoxFuture<'_, AppResult<()>> {
+        let cloned = raw.clone();
+        Box::pin(async move {
+            *self.settings_cache.lock().await = Some(cloned);
+            Ok(())
+        })
+    }
+
+    fn invalidate_cache(&self) -> BoxFuture<'_, AppResult<()>> {
+        Box::pin(async move {
+            *self.settings_cache.lock().await = None;
+            Ok(())
+        })
+    }
+
+    fn load_all_from_db(&self) -> BoxFuture<'_, AppResult<HashMap<String, Option<String>>>> {
+        Box::pin(async move { Ok(self.settings_db.lock().await.clone()) })
+    }
+
+    fn upsert_entries(&self, entries: &[(String, Option<String>)]) -> BoxFuture<'_, AppResult<()>> {
+        let owned = entries.to_vec();
+        Box::pin(async move {
+            let mut db = self.settings_db.lock().await;
+            for (k, v) in owned {
+                db.insert(k, v);
+            }
+            Ok(())
+        })
+    }
+
+    fn delete_entry(&self, name: &str) -> BoxFuture<'_, AppResult<()>> {
+        let key = name.to_ascii_lowercase();
+        Box::pin(async move {
+            self.settings_db.lock().await.remove(&key);
+            Ok(())
+        })
+    }
+}
+
+impl AuthRepository for NodeTestBackend {
+    fn find_user_by_id(&self, _user_id: i64) -> BoxFuture<'_, AppResult<Option<AuthenticatedUser>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn find_user_by_sanctum_hash(
+        &self,
+        _token_sha256_hex: &str,
+    ) -> BoxFuture<'_, AppResult<Option<AuthenticatedUser>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn get_server_token(&self) -> BoxFuture<'_, AppResult<Option<String>>> {
+        Box::pin(async { Ok(Some("secret-node-token-2026".to_string())) })
+    }
+
+    fn find_server(
+        &self,
+        node_id_or_code: &str,
+        node_type: Option<ServerType>,
+    ) -> BoxFuture<'_, AppResult<Option<Server>>> {
+        let parsed_id = node_id_or_code.parse::<i64>().ok();
+        let found = self
+            .servers
+            .iter()
+            .filter(|s| node_type.is_none_or(|nt| s.server_type == nt.as_str()))
+            .find(|s| s.code.as_deref() == Some(node_id_or_code) || parsed_id == Some(s.id))
+            .cloned();
+        Box::pin(async move { Ok(found) })
+    }
+
+    fn find_machine(&self, machine_id: i64) -> BoxFuture<'_, AppResult<Option<ServerMachine>>> {
+        let found = self.machines.iter().find(|m| m.id == machine_id).cloned();
+        Box::pin(async move { Ok(found) })
+    }
+
+    fn find_machine_node(
+        &self,
+        machine_id: i64,
+        node_id: i64,
+    ) -> BoxFuture<'_, AppResult<Option<Server>>> {
+        let found = self
+            .servers
+            .iter()
+            .find(|s| s.id == node_id && s.machine_id == Some(machine_id))
+            .cloned();
+        Box::pin(async move { Ok(found) })
+    }
+
+    fn touch_machine_seen(&self, _machine_id: i64) -> BoxFuture<'_, AppResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl ServerNodeStore for NodeTestBackend {
+    fn find_server_by_id(&self, node_id: i64) -> BoxFuture<'_, AppResult<Option<Server>>> {
+        let found = self.servers.iter().find(|s| s.id == node_id).cloned();
+        Box::pin(async move { Ok(found) })
+    }
+
+    fn list_servers_by_group(&self, _group_id: i64) -> BoxFuture<'_, AppResult<Vec<Server>>> {
+        let all = self.servers.clone();
+        Box::pin(async move { Ok(all) })
+    }
+
+    fn list_machine_nodes(&self, machine_id: i64) -> BoxFuture<'_, AppResult<Vec<Server>>> {
+        let list = self
+            .servers
+            .iter()
+            .filter(|s| s.machine_id == Some(machine_id) && s.enabled.unwrap_or(true))
+            .cloned()
+            .collect();
+        Box::pin(async move { Ok(list) })
+    }
+
+    fn authenticate_machine<'a>(
+        &'a self,
+        machine_id: i64,
+        token: &'a str,
+    ) -> BoxFuture<'a, AppResult<Option<ServerMachine>>> {
+        let found = self
+            .machines
+            .iter()
+            .find(|m| m.id == machine_id && m.is_active && constant_time_eq_str(token, &m.token))
+            .cloned();
+        Box::pin(async move { Ok(found) })
+    }
+
+    fn fetch_routes(&self, route_ids: &[i64]) -> BoxFuture<'_, AppResult<Vec<NodeRouteItem>>> {
+        let list = self
+            .routes
+            .iter()
+            .filter(|r| route_ids.contains(&r.id))
+            .cloned()
+            .collect();
+        Box::pin(async move { Ok(list) })
+    }
+
+    fn fetch_available_users(
+        &self,
+        _group_ids: &[i64],
+    ) -> BoxFuture<'_, AppResult<Vec<NodeAvailableUser>>> {
+        Box::pin(async move {
+            let guard = self.users.lock().await;
+            Ok(guard
+                .iter()
+                .filter(|(_, u, d, quota)| u + d < *quota)
+                .map(|(usr, _, _, _)| usr.clone())
+                .collect())
+        })
+    }
+
+    fn commit_traffic_batch<'a>(
+        &'a self,
+        node: &'a Server,
+        _rate_bps: i64,
+        raw_total_u: i64,
+        raw_total_d: i64,
+        deltas: &'a [UserTrafficDelta],
+        _day_start_utc: DateTime<Utc>,
+    ) -> BoxFuture<'a, AppResult<()>> {
+        Box::pin(async move {
+            let mut guard = self.users.lock().await;
+            for delta in deltas {
+                if let Some((_, u, d, _)) = guard
+                    .iter_mut()
+                    .find(|(usr, _, _, _)| usr.id == delta.user_id)
+                {
+                    *u += delta.charged_u;
+                    *d += delta.charged_d;
+                }
+            }
+            let mut srv_entry = self.server_traffic.entry(node.id).or_insert((0, 0));
+            srv_entry.0 += raw_total_u;
+            srv_entry.1 += raw_total_d;
+            Ok(())
+        })
+    }
+
+    fn set_cache_json<'a>(
+        &'a self,
+        key: &'a str,
+        val: &'a Value,
+        _ttl_secs: u64,
+    ) -> BoxFuture<'a, AppResult<()>> {
+        self.kv_cache.insert(key.to_string(), val.clone());
+        Box::pin(async { Ok(()) })
+    }
+
+    fn save_machine_status<'a>(
+        &'a self,
+        machine_id: i64,
+        load_status: &'a Value,
+        _cpu_bps: i32,
+        _report: &'a MachineStatusReport,
+    ) -> BoxFuture<'a, AppResult<()>> {
+        self.kv_cache
+            .insert(format!("machine_load:{machine_id}"), load_status.clone());
+        Box::pin(async { Ok(()) })
+    }
+}
+
+fn setup_node_router() -> (Router, Arc<NodeTestBackend>) {
+    let now = Utc::now();
+    let node_1 = Server {
+        id: 1,
+        server_type: "vless".to_string(),
+        code: Some("hk-vless".to_string()),
+        parent_id: None,
+        machine_id: None,
+        group_ids: Json(vec![json!(1)]),
+        route_ids: Json(vec![5]),
+        name: "HK VLESS Reality".to_string(),
+        rate_bps: 15_000, // 1.50x multiplier
+        rate_time_enable: false,
+        rate_time_ranges: None,
+        transfer_enable: None,
+        u: 0,
+        d: 0,
+        tags: Json(vec!["HK".to_string()]),
+        excludes: None,
+        ips: None,
+        host: "hk.example.com".to_string(),
+        port: "443".to_string(),
+        server_port: 443,
+        protocol_settings: Json(json!({
+            "tls": 2,
+            "flow": "xtls-rprx-vision",
+            "reality_settings": {
+                "server_name": "www.microsoft.com",
+                "public_key": "pub_key_demo",
+                "private_key": "priv_key_demo",
+                "short_id": "a1b2"
+            }
+        })),
+        custom_outbounds: None,
+        custom_routes: None,
+        cert_config: None,
+        show: true,
+        enabled: Some(true),
+        sort: Some(1),
+        created_at: now,
+        updated_at: now,
+    };
+
+    let node_2 = Server {
+        id: 2,
+        server_type: "hysteria".to_string(),
+        code: Some("jp-hy2".to_string()),
+        parent_id: None,
+        machine_id: Some(3),
+        group_ids: Json(vec![json!("1")]),
+        route_ids: Json(vec![]),
+        name: "JP Hysteria2".to_string(),
+        rate_bps: 10_000,
+        rate_time_enable: false,
+        rate_time_ranges: None,
+        transfer_enable: None,
+        u: 0,
+        d: 0,
+        tags: Json(vec!["JP".to_string()]),
+        excludes: None,
+        ips: None,
+        host: "jp.example.com".to_string(),
+        port: "20000-30000".to_string(),
+        server_port: 20443,
+        protocol_settings: Json(json!({
+            "version": 2,
+            "bandwidth": { "up": 200, "down": 1000 },
+            "obfs": { "open": true, "type": "salamander", "password": "salamander-pass" },
+            "tls": { "server_name": "jp.example.com", "allow_insecure": false }
+        })),
+        custom_outbounds: None,
+        custom_routes: None,
+        cert_config: None,
+        show: true,
+        enabled: Some(true),
+        sort: Some(2),
+        created_at: now,
+        updated_at: now,
+    };
+
+    let machine_3 = ServerMachine {
+        id: 3,
+        name: "Tokyo Baremetal".to_string(),
+        token: "machine-3-secret-token".to_string(),
+        notes: None,
+        is_active: true,
+        last_seen_at: None,
+        load_status: None,
+        created_at: now,
+        updated_at: now,
+    };
+
+    let user_101 = NodeAvailableUser {
+        id: 101,
+        uuid: Uuid::new_v4(),
+        speed_limit: Some(500),
+        device_limit: Some(3),
+    };
+
+    let backend = Arc::new(NodeTestBackend {
+        settings_db: Mutex::new(HashMap::new()),
+        settings_cache: Mutex::new(None),
+        kv_cache: DashMap::new(),
+        servers: vec![node_1, node_2],
+        machines: vec![machine_3],
+        routes: vec![NodeRouteItem {
+            id: 5,
+            matches: vec!["geosite:category-ads-all".to_string()],
+            action: "block".to_string(),
+            action_value: None,
+        }],
+        users: Mutex::new(vec![(user_101, 0, 0, 100 * 1_073_741_824)]),
+        server_traffic: DashMap::new(),
+    });
+
+    let settings = SettingService::with_store(backend.clone(), Duration::from_secs(60));
+    let jwt = JwtManager::new("node-integration-jwt-secret-key!", 3600).unwrap();
+    let auth = AuthService::new(backend.clone(), jwt);
+    let devices = DeviceStateService::new(Arc::new(InMemoryDeviceStore::default()));
+    let registry = NodeRegistry::new();
+    let server_node = ServerNodeService::new(settings, devices, registry, backend.clone());
+
+    let state = AppState::from_auth_only(auth).with_server_node(server_node);
+    (build_router(state), backend)
+}
+
+#[tokio::test]
+async fn uniproxy_etag_304_rate_push_and_alivelist_contracts_match_v2bx_and_xrayr() {
+    let (app, backend) = setup_node_router();
+
+    // 1. GET config -> raw top-level JSON (no `status`/`data` wrapper) + ETag -> 304 on If-None-Match
+    let cfg_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/server/UniProxy/config?token=secret-node-token-2026&node_id=1&node_type=vless")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cfg_res.status(), StatusCode::OK);
+    let etag = cfg_res
+        .headers()
+        .get("etag")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(etag.starts_with('"') && etag.ends_with('"'));
+
+    let cfg_json: Value =
+        serde_json::from_slice(&to_bytes(cfg_res.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(cfg_json["protocol"], "vless");
+    assert_eq!(cfg_json["server_port"], 443);
+    assert_eq!(cfg_json["base_config"]["push_interval"], 60);
+    assert_eq!(cfg_json["routes"][0]["id"], 5);
+    assert!(cfg_json.get("status").is_none()); // Must NOT be wrapped in ApiEnvelope!
+
+    let cfg_304 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/server/UniProxy/config?token=secret-node-token-2026&node_id=1")
+                .header("if-none-match", &etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cfg_304.status(), StatusCode::NOT_MODIFIED);
+    assert!(
+        to_bytes(cfg_304.into_body(), 65536)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // 2. GET user -> raw `{"users": [...]}` + ETag 304
+    let usr_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/server/UniProxy/user?token=secret-node-token-2026&node_id=1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(usr_res.status(), StatusCode::OK);
+    let usr_etag = usr_res
+        .headers()
+        .get("etag")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let usr_json: Value =
+        serde_json::from_slice(&to_bytes(usr_res.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(usr_json["users"].as_array().unwrap().len(), 1);
+    assert_eq!(usr_json["users"][0]["id"], 101);
+
+    let usr_304 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/server/UniProxy/user?token=secret-node-token-2026&node_id=1")
+                .header("if-none-match", &usr_etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(usr_304.status(), StatusCode::NOT_MODIFIED);
+
+    // 3. GET alivelist when empty MUST return `{"alive":{}}` (JSON object, never `[]`)
+    let empty_alive_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/server/UniProxy/alivelist?token=secret-node-token-2026&node_id=1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let empty_alive_bytes = to_bytes(empty_alive_res.into_body(), 65536).await.unwrap();
+    assert_eq!(
+        std::str::from_utf8(&empty_alive_bytes).unwrap(),
+        r#"{"alive":{}}"#
+    );
+
+    // 4. POST push with 1.50x rate: raw [1000, 2000] -> user charged [1500, 3000], server raw [1000, 2000]
+    let push_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/server/UniProxy/push?token=secret-node-token-2026&node_id=1")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"101": [1000, 2000]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(push_res.status(), StatusCode::OK);
+    {
+        let users = backend.users.lock().await;
+        assert_eq!(users[0].1, 1500);
+        assert_eq!(users[0].2, 3000);
+        let srv_tot = *backend.server_traffic.get(&1).unwrap();
+        assert_eq!(srv_tot, (1000, 2000));
+    }
+
+    // 5. POST alive deduplicates same IP with different source ports -> alivelist reports 2 unique IPs
+    let alive_post = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/server/UniProxy/alive?token=secret-node-token-2026&node_id=1")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"101": ["203.0.113.9:51000", "203.0.113.9:51001", "[2001:db8::8]:443"]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(alive_post.status(), StatusCode::OK);
+
+    let populated_alive_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/server/UniProxy/alivelist?token=secret-node-token-2026&node_id=1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let populated_alive: Value = serde_json::from_slice(
+        &to_bytes(populated_alive_res.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(populated_alive["alive"]["101"], 2);
+
+    // 6. V2 handshake & machine nodes list
+    let hs_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v2/server/handshake?token=secret-node-token-2026")
+                .header("host", "panel.example.com")
+                .header("x-forwarded-proto", "https")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let hs_json: Value =
+        serde_json::from_slice(&to_bytes(hs_res.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(hs_json["websocket"]["enabled"], true);
+    assert_eq!(hs_json["websocket"]["ws_url"], "wss://panel.example.com/ws");
+
+    let machine_nodes_res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v2/server/machine/nodes")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"machine_id": 3, "token": "machine-3-secret-token"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(machine_nodes_res.status(), StatusCode::OK);
+    let m_json: Value = serde_json::from_slice(
+        &to_bytes(machine_nodes_res.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(m_json["nodes"][0]["id"], 2);
+    assert_eq!(m_json["nodes"][0]["type"], "hysteria");
+}
+
+#[tokio::test]
+async fn live_axum_websocket_auth_full_sync_and_cross_node_device_broadcast_work() {
+    let (app, _) = setup_node_router();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // 1. Connect Node #1 (single-node mode)
+    let url_node1 = format!("ws://{addr}/ws?token=secret-node-token-2026&node_id=1");
+    let (mut ws_node1, _) = connect_async(&url_node1).await.unwrap();
+
+    // Expect `auth.success`, `sync.config`, `sync.users`
+    let f1: Value = serde_json::from_str(&ws_node1.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+    let f2: Value = serde_json::from_str(&ws_node1.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+    let f3: Value = serde_json::from_str(&ws_node1.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+    assert_eq!(f1["event"], "auth.success");
+    assert_eq!(f1["data"]["node_id"], 1);
+    assert_eq!(f2["event"], "sync.config");
+    assert_eq!(f2["data"]["config"]["protocol"], "vless");
+    assert_eq!(f3["event"], "sync.users");
+    assert_eq!(f3["data"]["users"][0]["id"], 101);
+
+    // 2. Connect Machine #3 (multiplexing Node #2)
+    let url_machine3 = format!("ws://{addr}/ws?machine_id=3&token=machine-3-secret-token");
+    let (mut ws_machine3, _) = connect_async(&url_machine3).await.unwrap();
+
+    let mf1: Value = serde_json::from_str(&ws_machine3.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+    let mf2: Value = serde_json::from_str(&ws_machine3.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+    let mf3: Value = serde_json::from_str(&ws_machine3.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+    assert_eq!(mf1["event"], "auth.success");
+    assert_eq!(mf1["data"]["machine_id"], 3);
+    assert_eq!(mf1["data"]["node_ids"], json!([2]));
+    assert_eq!(mf2["event"], "sync.config");
+    assert_eq!(mf2["data"]["node_id"], 2); // Multiplexed machine socket carries `node_id`!
+    assert_eq!(mf2["data"]["config"]["protocol"], "hysteria");
+    assert_eq!(mf3["event"], "sync.users");
+
+    // 3. Node #1 reports active device IP -> Machine #3 receives real-time `sync.devices`!
+    ws_node1
+        .send(TungsteniteMsg::Text(
+            r#"{"event":"report.devices","data":{"101":["198.51.100.42:12345"]}}"#.into(),
+        ))
+        .await
+        .unwrap();
+
+    let sync_dev_frame: Value = serde_json::from_str(
+        &tokio::time::timeout(Duration::from_secs(3), ws_machine3.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sync_dev_frame["event"], "sync.devices");
+    assert_eq!(sync_dev_frame["data"]["node_id"], 2);
+    assert_eq!(
+        sync_dev_frame["data"]["users"]["101"],
+        json!(["198.51.100.42"])
+    );
+
+    // 4. Invalid WS token receives `{"event":"error","data":{"message":"invalid token"}}`
+    let (mut ws_bad, _) =
+        connect_async(format!("ws://{addr}/ws?token=bad-token&node_id=1")).await.unwrap();
+    let bad_frame: Value = serde_json::from_str(
+        &ws_bad.next().await.unwrap().unwrap().into_text().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bad_frame["event"], "error");
+    assert_eq!(bad_frame["data"]["message"], "invalid token");
+
+    server_handle.abort();
+}

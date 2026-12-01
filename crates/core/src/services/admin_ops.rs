@@ -1,0 +1,1169 @@
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use chrono::{DateTime, Datelike, Duration, TimeZone, Timelike, Utc};
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+use tracing::{error, info, warn};
+use utoipa::ToSchema;
+
+use crate::error::{AppError, AppResult};
+use crate::models::{Order, Plan, PlanPeriod, Ticket, TicketMessage, User};
+use crate::redis_pool::RedisPool;
+use crate::services::mail::{MailService, SendMailRequest};
+use crate::services::random_hex_32;
+use crate::services::telegram::TelegramTicketReplier;
+use crate::services::traffic_reset_admin::{
+    SOURCE_ORDER, TrafficResetService, calculate_next_reset_at, days_in_month,
+};
+use crate::settings::SettingService;
+
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+pub const COMMISSION_STATUS_PENDING: i16 = 0;
+pub const COMMISSION_STATUS_ISSUING: i16 = 1;
+pub const COMMISSION_STATUS_VALID: i16 = 2;
+pub const COMMISSION_STATUS_INVALID: i16 = 3;
+
+pub const TICKET_STATUS_OPEN: i16 = 0;
+pub const TICKET_STATUS_CLOSED: i16 = 1;
+pub const TICKET_REPLY_WAITING: i16 = 0;
+pub const TICKET_REPLY_REPLIED: i16 = 1;
+
+pub fn period_months(period: PlanPeriod) -> Option<u32> {
+    match period {
+        PlanPeriod::Monthly => Some(1),
+        PlanPeriod::Quarterly => Some(3),
+        PlanPeriod::HalfYearly => Some(6),
+        PlanPeriod::Yearly => Some(12),
+        PlanPeriod::TwoYearly => Some(24),
+        PlanPeriod::ThreeYearly => Some(36),
+        PlanPeriod::Onetime | PlanPeriod::ResetTraffic => None,
+    }
+}
+
+pub fn add_calendar_months(base: DateTime<Utc>, months: u32) -> DateTime<Utc> {
+    let total_m = (base.month() - 1) + months;
+    let target_y = base.year() + i32::try_from(total_m / 12).unwrap_or(0);
+    let target_m = (total_m % 12) + 1;
+    let max_d = days_in_month(target_y, target_m);
+    let target_d = base.day().min(max_d);
+    Utc.with_ymd_and_hms(
+        target_y,
+        target_m,
+        target_d,
+        base.hour(),
+        base.minute(),
+        base.second(),
+    )
+    .single()
+    .unwrap_or(base + Duration::days(i64::from(months) * 30))
+}
+
+pub fn compute_percentage_cents(amount_cents: i64, percent: i64) -> i64 {
+    if amount_cents <= 0 || percent <= 0 {
+        return 0;
+    }
+    let scaled = (i128::from(amount_cents) * i128::from(percent)) / 100;
+    i64::try_from(scaled).unwrap_or(i64::MAX)
+}
+
+pub fn to_legacy_period(period: &str) -> &'static str {
+    match PlanPeriod::parse_flexible(period) {
+        Some(PlanPeriod::Monthly) => "month_price",
+        Some(PlanPeriod::Quarterly) => "quarter_price",
+        Some(PlanPeriod::HalfYearly) => "half_year_price",
+        Some(PlanPeriod::Yearly) => "year_price",
+        Some(PlanPeriod::TwoYearly) => "two_year_price",
+        Some(PlanPeriod::ThreeYearly) => "three_year_price",
+        Some(PlanPeriod::Onetime) => "onetime_price",
+        Some(PlanPeriod::ResetTraffic) => "reset_price",
+        None => "month_price",
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct AdminOrderAssignRequest {
+    pub email: String,
+    pub plan_id: i64,
+    pub period: String,
+    pub total_amount: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewAssignedOrder {
+    pub invite_user_id: Option<i64>,
+    pub user_id: i64,
+    pub plan_id: i64,
+    pub order_type: i16,
+    pub period: String,
+    pub trade_no: String,
+    pub total_amount: i64,
+    pub commission_balance: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OrderCheckReport {
+    pub cancelled_timeout: usize,
+    pub opened_processing: usize,
+    pub errors: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CommissionSettlementReport {
+    pub auto_checked_orders: u64,
+    pub settled_orders: usize,
+    pub total_payout_cents: i64,
+    pub errors: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct CommissionPayoutEntry {
+    pub inviter_id: i64,
+    pub amount_cents: i64,
+}
+
+pub trait AdminOpsStore: Send + Sync {
+    // --- Orders & Commissions ---
+    fn find_order_by_trade_no(&self, trade_no: &str) -> BoxFuture<'_, AppResult<Option<Order>>>;
+    fn find_user_by_email(&self, normalized_email: &str) -> BoxFuture<'_, AppResult<Option<User>>>;
+    fn find_user_by_id(&self, user_id: i64) -> BoxFuture<'_, AppResult<Option<User>>>;
+    fn find_plan_by_id(&self, plan_id: i64) -> BoxFuture<'_, AppResult<Option<Plan>>>;
+    fn has_incomplete_order(&self, user_id: i64) -> BoxFuture<'_, AppResult<bool>>;
+    fn has_valid_paid_order(&self, user_id: i64) -> BoxFuture<'_, AppResult<bool>>;
+    fn insert_assigned_order(&self, spec: &NewAssignedOrder) -> BoxFuture<'_, AppResult<Order>>;
+
+    fn mark_order_processing_tx(
+        &self,
+        trade_no: &str,
+        callback_no: &str,
+        paid_at: DateTime<Utc>,
+    ) -> BoxFuture<'_, AppResult<Option<Order>>>;
+
+    #[allow(clippy::type_complexity)]
+    fn open_order_tx(
+        &self,
+        trade_no: &str,
+        now: DateTime<Utc>,
+        sys_reset_method: i16,
+    ) -> BoxFuture<'_, AppResult<Option<(Order, User, Plan, bool)>>>;
+
+    fn cancel_order_tx(&self, trade_no: &str) -> BoxFuture<'_, AppResult<bool>>;
+    fn list_open_or_pending_orders(&self, limit: i64) -> BoxFuture<'_, AppResult<Vec<Order>>>;
+    fn promote_due_commissions(&self, cutoff: DateTime<Utc>) -> BoxFuture<'_, AppResult<u64>>;
+    fn list_issuing_commission_orders(&self, limit: i64) -> BoxFuture<'_, AppResult<Vec<Order>>>;
+
+    fn settle_single_order_commission_tx(
+        &self,
+        order_id: i64,
+        payouts: &[CommissionPayoutEntry],
+        credit_to_balance: bool,
+    ) -> BoxFuture<'_, AppResult<i64>>;
+
+    // --- Admin Tickets ---
+    fn find_ticket(&self, ticket_id: i64) -> BoxFuture<'_, AppResult<Option<Ticket>>>;
+    fn add_ticket_reply_tx(
+        &self,
+        ticket_id: i64,
+        replier_user_id: i64,
+        message: &str,
+        is_admin_reply: bool,
+    ) -> BoxFuture<'_, AppResult<(Ticket, TicketMessage)>>;
+    fn close_ticket_admin(&self, ticket_id: i64) -> BoxFuture<'_, AppResult<bool>>;
+    fn close_stale_replied_tickets(&self, cutoff: DateTime<Utc>) -> BoxFuture<'_, AppResult<u64>>;
+    fn acquire_ticket_email_throttle(&self, user_id: i64) -> BoxFuture<'_, AppResult<bool>>;
+}
+
+pub struct PgRedisAdminOpsStore {
+    db: PgPool,
+    redis: RedisPool,
+}
+
+impl PgRedisAdminOpsStore {
+    pub fn new(db: PgPool, redis: RedisPool) -> Self {
+        Self { db, redis }
+    }
+}
+
+impl AdminOpsStore for PgRedisAdminOpsStore {
+    fn find_order_by_trade_no(&self, trade_no: &str) -> BoxFuture<'_, AppResult<Option<Order>>> {
+        let tno = trade_no.to_string();
+        Box::pin(async move {
+            let row: Option<Order> = sqlx::query_as("SELECT * FROM v2_order WHERE trade_no = $1")
+                .bind(&tno)
+                .fetch_optional(&self.db)
+                .await?;
+            Ok(row)
+        })
+    }
+
+    fn find_user_by_email(&self, normalized_email: &str) -> BoxFuture<'_, AppResult<Option<User>>> {
+        let email = normalized_email.to_string();
+        Box::pin(async move {
+            let row: Option<User> = sqlx::query_as("SELECT * FROM v2_user WHERE email = $1")
+                .bind(&email)
+                .fetch_optional(&self.db)
+                .await?;
+            Ok(row)
+        })
+    }
+
+    fn find_user_by_id(&self, user_id: i64) -> BoxFuture<'_, AppResult<Option<User>>> {
+        Box::pin(async move {
+            let row: Option<User> = sqlx::query_as("SELECT * FROM v2_user WHERE id = $1")
+                .bind(user_id)
+                .fetch_optional(&self.db)
+                .await?;
+            Ok(row)
+        })
+    }
+
+    fn find_plan_by_id(&self, plan_id: i64) -> BoxFuture<'_, AppResult<Option<Plan>>> {
+        Box::pin(async move {
+            let row: Option<Plan> = sqlx::query_as("SELECT * FROM v2_plan WHERE id = $1")
+                .bind(plan_id)
+                .fetch_optional(&self.db)
+                .await?;
+            Ok(row)
+        })
+    }
+
+    fn has_incomplete_order(&self, user_id: i64) -> BoxFuture<'_, AppResult<bool>> {
+        Box::pin(async move {
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM v2_order WHERE user_id = $1 AND status IN (0, 1))",
+            )
+            .bind(user_id)
+            .fetch_one(&self.db)
+            .await?;
+            Ok(exists)
+        })
+    }
+
+    fn has_valid_paid_order(&self, user_id: i64) -> BoxFuture<'_, AppResult<bool>> {
+        Box::pin(async move {
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM v2_order WHERE user_id = $1 AND status NOT IN (0, 2))",
+            )
+            .bind(user_id)
+            .fetch_one(&self.db)
+            .await?;
+            Ok(exists)
+        })
+    }
+
+    fn insert_assigned_order(&self, spec: &NewAssignedOrder) -> BoxFuture<'_, AppResult<Order>> {
+        let s = spec.clone();
+        Box::pin(async move {
+            let row: Order = sqlx::query_as(
+                r#"
+                INSERT INTO v2_order (
+                    invite_user_id, user_id, plan_id, "type", period, trade_no,
+                    total_amount, status, commission_status, commission_balance,
+                    created_at, updated_at
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 0, $8, NOW(), NOW())
+                RETURNING *
+                "#,
+            )
+            .bind(s.invite_user_id)
+            .bind(s.user_id)
+            .bind(s.plan_id)
+            .bind(s.order_type)
+            .bind(&s.period)
+            .bind(&s.trade_no)
+            .bind(s.total_amount)
+            .bind(s.commission_balance)
+            .fetch_one(&self.db)
+            .await?;
+            Ok(row)
+        })
+    }
+
+    fn mark_order_processing_tx(
+        &self,
+        trade_no: &str,
+        callback_no: &str,
+        paid_at: DateTime<Utc>,
+    ) -> BoxFuture<'_, AppResult<Option<Order>>> {
+        let tno = trade_no.to_string();
+        let cb = callback_no.to_string();
+        Box::pin(async move {
+            let mut tx = self.db.begin().await?;
+            let order: Option<Order> =
+                sqlx::query_as("SELECT * FROM v2_order WHERE trade_no = $1 FOR UPDATE")
+                    .bind(&tno)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let Some(order) = order else {
+                return Err(AppError::business(404, 400202, "订单不存在"));
+            };
+            if order.status != Order::STATUS_PENDING {
+                tx.rollback().await?;
+                return Ok(None);
+            }
+            let updated: Order = sqlx::query_as(
+                r#"
+                UPDATE v2_order
+                SET status = $1, paid_at = $2, callback_no = $3, updated_at = NOW()
+                WHERE id = $4
+                RETURNING *
+                "#,
+            )
+            .bind(Order::STATUS_PROCESSING)
+            .bind(paid_at)
+            .bind(&cb)
+            .bind(order.id)
+            .fetch_one(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok(Some(updated))
+        })
+    }
+
+    fn open_order_tx(
+        &self,
+        trade_no: &str,
+        now: DateTime<Utc>,
+        sys_reset_method: i16,
+    ) -> BoxFuture<'_, AppResult<Option<(Order, User, Plan, bool)>>> {
+        let tno = trade_no.to_string();
+        Box::pin(async move {
+            let mut tx = self.db.begin().await?;
+            let order: Option<Order> = sqlx::query_as(
+                "SELECT * FROM v2_order WHERE trade_no = $1 AND status = $2 FOR UPDATE",
+            )
+            .bind(&tno)
+            .bind(Order::STATUS_PROCESSING)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+            let Some(order) = order else {
+                tx.rollback().await?;
+                return Ok(None);
+            };
+
+            let plan: Plan = sqlx::query_as("SELECT * FROM v2_plan WHERE id = $1")
+                .bind(order.plan_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| AppError::business(400, 400202, "订阅不存在"))?;
+
+            let mut user: User =
+                sqlx::query_as("SELECT * FROM v2_user WHERE id = $1 FOR UPDATE")
+                    .bind(order.user_id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or_else(|| AppError::NotFound("用户不存在".to_string()))?;
+
+            if let Some(credit) = order.surplus_credit
+                && credit > 0
+            {
+                user.balance = user.balance.saturating_add(credit);
+            }
+
+            if let Some(ref surplus_ids) = order.surplus_order_ids
+                && !surplus_ids.0.is_empty()
+            {
+                sqlx::query("UPDATE v2_order SET status = $1, updated_at = NOW() WHERE id = ANY($2)")
+                    .bind(Order::STATUS_DISCOUNTED)
+                    .bind(&surplus_ids.0)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+
+            let period = PlanPeriod::parse_flexible(&order.period)
+                .ok_or_else(|| AppError::validation("无效的套餐周期"))?;
+
+            let mut needs_traffic_reset = false;
+            match period {
+                PlanPeriod::Onetime => {
+                    needs_traffic_reset = true;
+                    user.transfer_enable =
+                        crate::services::guest::plan_transfer_to_bytes(plan.transfer_enable);
+                    user.plan_id = Some(plan.id);
+                    user.group_id = plan.group_id;
+                    user.expired_at = None;
+                }
+                PlanPeriod::ResetTraffic => {
+                    needs_traffic_reset = true;
+                }
+                recurring => {
+                    if order.order_type == Order::TYPE_UPGRADE {
+                        user.expired_at = Some(now);
+                    }
+                    if user.expired_at.is_none() || order.order_type == Order::TYPE_NEW_PURCHASE {
+                        needs_traffic_reset = true;
+                    }
+                    let base = match user.expired_at {
+                        Some(exp) if exp > now => exp,
+                        _ => now,
+                    };
+                    let months = period_months(recurring)
+                        .ok_or_else(|| AppError::validation("无效的套餐周期"))?;
+                    user.transfer_enable =
+                        crate::services::guest::plan_transfer_to_bytes(plan.transfer_enable);
+                    user.plan_id = Some(plan.id);
+                    user.group_id = plan.group_id;
+                    user.expired_at = Some(add_calendar_months(base, months));
+                }
+            }
+
+            user.speed_limit = plan.speed_limit;
+            user.device_limit = plan.device_limit;
+            let next_reset_at = calculate_next_reset_at(
+                plan.reset_traffic_method,
+                sys_reset_method,
+                user.expired_at,
+                now,
+            );
+
+            let updated_user: User = sqlx::query_as(
+                r#"
+                UPDATE v2_user
+                SET balance = $1, transfer_enable = $2, plan_id = $3, group_id = $4,
+                    expired_at = $5, speed_limit = $6, device_limit = $7, next_reset_at = $8,
+                    updated_at = NOW()
+                WHERE id = $9
+                RETURNING *
+                "#,
+            )
+            .bind(user.balance)
+            .bind(user.transfer_enable)
+            .bind(user.plan_id)
+            .bind(user.group_id)
+            .bind(user.expired_at)
+            .bind(user.speed_limit)
+            .bind(user.device_limit)
+            .bind(next_reset_at)
+            .bind(user.id)
+            .fetch_one(&mut *tx)
+            .await?;
+
+            let completed_order: Order = sqlx::query_as(
+                "UPDATE v2_order SET status = $1, updated_at = NOW() WHERE id = $2 RETURNING *",
+            )
+            .bind(Order::STATUS_COMPLETED)
+            .bind(order.id)
+            .fetch_one(&mut *tx)
+            .await?;
+
+            tx.commit().await?;
+            Ok(Some((completed_order, updated_user, plan, needs_traffic_reset)))
+        })
+    }
+
+    fn cancel_order_tx(&self, trade_no: &str) -> BoxFuture<'_, AppResult<bool>> {
+        let tno = trade_no.to_string();
+        Box::pin(async move {
+            let mut tx = self.db.begin().await?;
+            let order: Option<Order> = sqlx::query_as(
+                "SELECT * FROM v2_order WHERE trade_no = $1 AND status = $2 FOR UPDATE",
+            )
+            .bind(&tno)
+            .bind(Order::STATUS_PENDING)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+            let Some(order) = order else {
+                tx.rollback().await?;
+                return Ok(false);
+            };
+
+            sqlx::query("UPDATE v2_order SET status = $1, updated_at = NOW() WHERE id = $2")
+                .bind(Order::STATUS_CANCELLED)
+                .bind(order.id)
+                .execute(&mut *tx)
+                .await?;
+
+            if let Some(refund) = order.balance_amount
+                && refund > 0
+            {
+                // M3: Acquire row lock on `v2_user` following global lock order (`v2_order` -> `v2_user`)
+                let _locked_uid: i64 =
+                    sqlx::query_scalar("SELECT id FROM v2_user WHERE id = $1 FOR UPDATE")
+                        .bind(order.user_id)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                sqlx::query(
+                    "UPDATE v2_user SET balance = balance + $1, updated_at = NOW() WHERE id = $2",
+                )
+                .bind(refund)
+                .bind(order.user_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+
+            tx.commit().await?;
+            Ok(true)
+        })
+    }
+
+    fn list_open_or_pending_orders(&self, limit: i64) -> BoxFuture<'_, AppResult<Vec<Order>>> {
+        Box::pin(async move {
+            let rows: Vec<Order> = sqlx::query_as(
+                "SELECT * FROM v2_order WHERE status IN (0, 1) ORDER BY created_at ASC LIMIT $1",
+            )
+            .bind(limit)
+            .fetch_all(&self.db)
+            .await?;
+            Ok(rows)
+        })
+    }
+
+    fn promote_due_commissions(&self, cutoff: DateTime<Utc>) -> BoxFuture<'_, AppResult<u64>> {
+        Box::pin(async move {
+            let res = sqlx::query(
+                r#"
+                UPDATE v2_order
+                SET commission_status = $1, updated_at = NOW()
+                WHERE commission_status = $2
+                  AND invite_user_id IS NOT NULL
+                  AND status = $3
+                  AND updated_at <= $4
+                "#,
+            )
+            .bind(COMMISSION_STATUS_ISSUING)
+            .bind(COMMISSION_STATUS_PENDING)
+            .bind(Order::STATUS_COMPLETED)
+            .bind(cutoff)
+            .execute(&self.db)
+            .await?;
+            Ok(res.rows_affected())
+        })
+    }
+
+    fn list_issuing_commission_orders(&self, limit: i64) -> BoxFuture<'_, AppResult<Vec<Order>>> {
+        Box::pin(async move {
+            let rows: Vec<Order> = sqlx::query_as(
+                "SELECT * FROM v2_order WHERE commission_status = $1 AND invite_user_id IS NOT NULL ORDER BY id ASC LIMIT $2",
+            )
+            .bind(COMMISSION_STATUS_ISSUING)
+            .bind(limit)
+            .fetch_all(&self.db)
+            .await?;
+            Ok(rows)
+        })
+    }
+
+    fn settle_single_order_commission_tx(
+        &self,
+        order_id: i64,
+        payouts: &[CommissionPayoutEntry],
+        credit_to_balance: bool,
+    ) -> BoxFuture<'_, AppResult<i64>> {
+        let entries = payouts.to_vec();
+        Box::pin(async move {
+            let mut tx = self.db.begin().await?;
+            let order: Option<Order> = sqlx::query_as(
+                "SELECT * FROM v2_order WHERE id = $1 AND commission_status = $2 FOR UPDATE",
+            )
+            .bind(order_id)
+            .bind(COMMISSION_STATUS_ISSUING)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+            let Some(order) = order else {
+                tx.rollback().await?;
+                return Ok(0);
+            };
+
+            let mut total_paid: i64 = 0;
+            for entry in &entries {
+                if entry.amount_cents <= 0 {
+                    continue;
+                }
+                if credit_to_balance {
+                    sqlx::query(
+                        "UPDATE v2_user SET balance = balance + $1, updated_at = NOW() WHERE id = $2",
+                    )
+                    .bind(entry.amount_cents)
+                    .bind(entry.inviter_id)
+                    .execute(&mut *tx)
+                    .await?;
+                } else {
+                    sqlx::query(
+                        "UPDATE v2_user SET commission_balance = commission_balance + $1, updated_at = NOW() WHERE id = $2",
+                    )
+                    .bind(entry.amount_cents)
+                    .bind(entry.inviter_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+
+                sqlx::query(
+                    r#"
+                    INSERT INTO v2_commission_log (
+                        invite_user_id, user_id, trade_no, order_amount, get_amount, created_at, updated_at
+                    )
+                    VALUES ($1, $2, $3, $4, $5, NOW(), NOW())
+                    "#,
+                )
+                .bind(entry.inviter_id)
+                .bind(order.user_id)
+                .bind(&order.trade_no)
+                .bind(order.total_amount)
+                .bind(entry.amount_cents)
+                .execute(&mut *tx)
+                .await?;
+
+                total_paid = total_paid.saturating_add(entry.amount_cents);
+            }
+
+            sqlx::query(
+                r#"
+                UPDATE v2_order
+                SET commission_status = $1,
+                    actual_commission_balance = COALESCE(actual_commission_balance, 0) + $2,
+                    updated_at = NOW()
+                WHERE id = $3
+                "#,
+            )
+            .bind(COMMISSION_STATUS_VALID)
+            .bind(total_paid)
+            .bind(order.id)
+            .execute(&mut *tx)
+            .await?;
+
+            tx.commit().await?;
+            Ok(total_paid)
+        })
+    }
+
+    fn find_ticket(&self, ticket_id: i64) -> BoxFuture<'_, AppResult<Option<Ticket>>> {
+        Box::pin(async move {
+            let row: Option<Ticket> = sqlx::query_as("SELECT * FROM v2_ticket WHERE id = $1")
+                .bind(ticket_id)
+                .fetch_optional(&self.db)
+                .await?;
+            Ok(row)
+        })
+    }
+
+    fn add_ticket_reply_tx(
+        &self,
+        ticket_id: i64,
+        replier_user_id: i64,
+        message: &str,
+        is_admin_reply: bool,
+    ) -> BoxFuture<'_, AppResult<(Ticket, TicketMessage)>> {
+        let msg_text = message.to_string();
+        Box::pin(async move {
+            let mut tx = self.db.begin().await?;
+            let msg: TicketMessage = sqlx::query_as(
+                r#"
+                INSERT INTO v2_ticket_message (user_id, ticket_id, message, is_admin, created_at, updated_at)
+                VALUES ($1, $2, $3, $4, NOW(), NOW())
+                RETURNING *
+                "#,
+            )
+            .bind(replier_user_id)
+            .bind(ticket_id)
+            .bind(&msg_text)
+            .bind(is_admin_reply)
+            .fetch_one(&mut *tx)
+            .await?;
+
+            let reply_status = if is_admin_reply {
+                TICKET_REPLY_REPLIED
+            } else {
+                TICKET_REPLY_WAITING
+            };
+            let ticket: Ticket = sqlx::query_as(
+                r#"
+                UPDATE v2_ticket
+                SET reply_status = $1, last_reply_user_id = $2, updated_at = NOW()
+                WHERE id = $3
+                RETURNING *
+                "#,
+            )
+            .bind(reply_status)
+            .bind(replier_user_id)
+            .bind(ticket_id)
+            .fetch_one(&mut *tx)
+            .await?;
+
+            tx.commit().await?;
+            Ok((ticket, msg))
+        })
+    }
+
+    fn close_ticket_admin(&self, ticket_id: i64) -> BoxFuture<'_, AppResult<bool>> {
+        Box::pin(async move {
+            let res = sqlx::query(
+                "UPDATE v2_ticket SET status = $1, updated_at = NOW() WHERE id = $2",
+            )
+            .bind(TICKET_STATUS_CLOSED)
+            .bind(ticket_id)
+            .execute(&self.db)
+            .await?;
+            Ok(res.rows_affected() > 0)
+        })
+    }
+
+    fn close_stale_replied_tickets(&self, cutoff: DateTime<Utc>) -> BoxFuture<'_, AppResult<u64>> {
+        Box::pin(async move {
+            let res = sqlx::query(
+                r#"
+                UPDATE v2_ticket
+                SET status = $1, updated_at = NOW()
+                WHERE status = $2
+                  AND reply_status = $3
+                  AND updated_at <= $4
+                  AND (last_reply_user_id IS NULL OR last_reply_user_id <> user_id)
+                "#,
+            )
+            .bind(TICKET_STATUS_CLOSED)
+            .bind(TICKET_STATUS_OPEN)
+            .bind(TICKET_REPLY_REPLIED)
+            .bind(cutoff)
+            .execute(&self.db)
+            .await?;
+            Ok(res.rows_affected())
+        })
+    }
+
+    fn acquire_ticket_email_throttle(&self, user_id: i64) -> BoxFuture<'_, AppResult<bool>> {
+        Box::pin(async move {
+            let key = format!("ticket_sendEmailNotify_{user_id}");
+            let mut conn = self.redis.connection();
+            let set_res: Option<String> = redis::cmd("SET")
+                .arg(&key)
+                .arg("1")
+                .arg("NX")
+                .arg("EX")
+                .arg(1800)
+                .query_async(&mut conn)
+                .await?;
+            Ok(set_res.is_some())
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct AdminOpsService {
+    store: Arc<dyn AdminOpsStore>,
+    settings: SettingService,
+    mail: MailService,
+    traffic_reset: TrafficResetService,
+}
+
+impl AdminOpsService {
+    pub fn new(
+        store: Arc<dyn AdminOpsStore>,
+        settings: SettingService,
+        mail: MailService,
+        traffic_reset: TrafficResetService,
+    ) -> Self {
+        Self {
+            store,
+            settings,
+            mail,
+            traffic_reset,
+        }
+    }
+
+    pub fn from_pg_redis(
+        db: PgPool,
+        redis: RedisPool,
+        settings: SettingService,
+        mail: MailService,
+        traffic_reset: TrafficResetService,
+    ) -> Self {
+        Self::new(
+            Arc::new(PgRedisAdminOpsStore::new(db, redis)),
+            settings,
+            mail,
+            traffic_reset,
+        )
+    }
+
+    pub async fn find_order(&self, trade_no: &str) -> AppResult<Option<Order>> {
+        self.store.find_order_by_trade_no(trade_no).await
+    }
+
+    pub async fn paid(&self, trade_no: &str, callback_no: &str) -> AppResult<bool> {
+        let Some(order) = self.store.find_order_by_trade_no(trade_no).await? else {
+            return Err(AppError::business(404, 400202, "订单不存在"));
+        };
+        if order.status != Order::STATUS_PENDING {
+            return Err(AppError::business(400, 400, "只能对待支付的订单进行操作"));
+        }
+
+        let transitioned = self
+            .store
+            .mark_order_processing_tx(trade_no, callback_no, Utc::now())
+            .await?;
+        if transitioned.is_some() {
+            self.open(trade_no).await?;
+        }
+        Ok(true)
+    }
+
+    pub async fn open(&self, trade_no: &str) -> AppResult<bool> {
+        let now = Utc::now();
+        let sys_reset =
+            i16::try_from(self.settings.get_i64("reset_traffic_method", 1).await?).unwrap_or(1);
+
+        let Some((order, user, plan, mut should_reset)) =
+            self.store.open_order_tx(trade_no, now, sys_reset).await?
+        else {
+            return Ok(false);
+        };
+
+        let event_key = match order.order_type {
+            Order::TYPE_NEW_PURCHASE => Some("new_order_event_id"),
+            Order::TYPE_RENEWAL => Some("renew_order_event_id"),
+            Order::TYPE_UPGRADE => Some("change_order_event_id"),
+            _ => None,
+        };
+        if let Some(key) = event_key
+            && self.settings.get_i64(key, 0).await? == 1
+        {
+            should_reset = true;
+        }
+
+        if should_reset {
+            let _ = self
+                .traffic_reset
+                .perform_reset(&user, Some(&plan), SOURCE_ORDER, None, now)
+                .await;
+        }
+        Ok(true)
+    }
+
+    pub async fn cancel(&self, trade_no: &str) -> AppResult<bool> {
+        let Some(order) = self.store.find_order_by_trade_no(trade_no).await? else {
+            return Err(AppError::business(404, 400202, "订单不存在"));
+        };
+        if order.status != Order::STATUS_PENDING {
+            return Err(AppError::business(400, 400, "只能对待支付的订单进行操作"));
+        }
+        if !self.store.cancel_order_tx(trade_no).await? {
+            return Err(AppError::business(400, 400, "更新失败"));
+        }
+        Ok(true)
+    }
+
+    pub async fn assign_order(&self, req: &AdminOrderAssignRequest) -> AppResult<String> {
+        if req.total_amount < 0 {
+            return Err(AppError::validation("订单金额不能为负数"));
+        }
+        let normalized_email = crate::models::normalize_email(&req.email);
+        let user = self
+            .store
+            .find_user_by_email(&normalized_email)
+            .await?
+            .ok_or_else(|| AppError::business(404, 400202, "该用户不存在"))?;
+        let plan = self
+            .store
+            .find_plan_by_id(req.plan_id)
+            .await?
+            .ok_or_else(|| AppError::business(404, 400202, "该订阅不存在"))?;
+
+        if self.store.has_incomplete_order(user.id).await? {
+            return Err(AppError::business(
+                400,
+                400,
+                "该用户还有待支付的订单，无法分配",
+            ));
+        }
+
+        let period = PlanPeriod::parse_flexible(&req.period)
+            .ok_or_else(|| AppError::validation("无效的订阅周期"))?;
+        let now = Utc::now();
+
+        let order_type = if period == PlanPeriod::ResetTraffic {
+            Order::TYPE_RESET_TRAFFIC
+        } else if user.plan_id.is_some() && user.plan_id != Some(plan.id) {
+            Order::TYPE_UPGRADE
+        } else if user.plan_id == Some(plan.id) && user.expired_at.is_some_and(|e| e > now) {
+            Order::TYPE_RENEWAL
+        } else {
+            Order::TYPE_NEW_PURCHASE
+        };
+
+        let (invite_user_id, commission_balance) = self
+            .compute_invite_commission(&user, req.total_amount)
+            .await?;
+
+        let created = self
+            .store
+            .insert_assigned_order(&NewAssignedOrder {
+                invite_user_id,
+                user_id: user.id,
+                plan_id: plan.id,
+                order_type,
+                period: period.as_key().to_string(),
+                trade_no: random_hex_32(),
+                total_amount: req.total_amount,
+                commission_balance,
+            })
+            .await?;
+
+        Ok(created.trade_no)
+    }
+
+    async fn compute_invite_commission(
+        &self,
+        user: &User,
+        total_amount: i64,
+    ) -> AppResult<(Option<i64>, i64)> {
+        let Some(inviter_id) = user.invite_user_id else {
+            return Ok((None, 0));
+        };
+        if total_amount <= 0 {
+            return Ok((None, 0));
+        }
+        let Some(inviter) = self.store.find_user_by_id(inviter_id).await? else {
+            return Ok((Some(inviter_id), 0));
+        };
+
+        let mut commission_type = inviter.commission_type;
+        if commission_type == User::COMMISSION_TYPE_SYSTEM {
+            let first_only = self
+                .settings
+                .get_bool("commission_first_time_enable", true)
+                .await?;
+            commission_type = if first_only {
+                User::COMMISSION_TYPE_ONETIME
+            } else {
+                User::COMMISSION_TYPE_PERIOD
+            };
+        }
+
+        let eligible = match commission_type {
+            User::COMMISSION_TYPE_PERIOD => true,
+            User::COMMISSION_TYPE_ONETIME => !self.store.has_valid_paid_order(user.id).await?,
+            _ => false,
+        };
+        if !eligible {
+            return Ok((Some(inviter_id), 0));
+        }
+
+        let rate = match inviter.commission_rate {
+            Some(r) if r > 0 => i64::from(r),
+            _ => self.settings.get_i64("invite_commission", 10).await?,
+        };
+        Ok((Some(inviter_id), compute_percentage_cents(total_amount, rate)))
+    }
+
+    pub async fn process_pending_and_processing_orders(
+        &self,
+        now: DateTime<Utc>,
+    ) -> AppResult<OrderCheckReport> {
+        let mut report = OrderCheckReport::default();
+        let timeout_cutoff = now - Duration::hours(2);
+        let orders = self.store.list_open_or_pending_orders(500).await?;
+
+        for order in orders {
+            match order.status {
+                Order::STATUS_PENDING if order.created_at <= timeout_cutoff => {
+                    match self.store.cancel_order_tx(&order.trade_no).await {
+                        Ok(true) => report.cancelled_timeout += 1,
+                        Ok(false) => {}
+                        Err(err) => {
+                            report.errors += 1;
+                            error!(trade_no = %order.trade_no, error = %err, "Failed to cancel expired order");
+                        }
+                    }
+                }
+                Order::STATUS_PROCESSING => match self.open(&order.trade_no).await {
+                    Ok(true) => report.opened_processing += 1,
+                    Ok(false) => {}
+                    Err(err) => {
+                        report.errors += 1;
+                        error!(trade_no = %order.trade_no, error = %err, "Failed to open processing order");
+                    }
+                },
+                _ => {}
+            }
+        }
+        if report.cancelled_timeout > 0 || report.opened_processing > 0 {
+            info!(
+                cancelled = report.cancelled_timeout,
+                opened = report.opened_processing,
+                "Order sweep completed"
+            );
+        }
+        Ok(report)
+    }
+
+    pub async fn settle_commissions(
+        &self,
+        now: DateTime<Utc>,
+    ) -> AppResult<CommissionSettlementReport> {
+        let mut report = CommissionSettlementReport::default();
+
+        if self
+            .settings
+            .get_bool("commission_auto_check_enable", true)
+            .await?
+        {
+            let cutoff = now - Duration::days(3);
+            report.auto_checked_orders = self.store.promote_due_commissions(cutoff).await?;
+        }
+
+        let distribution_enable = self
+            .settings
+            .get_bool("commission_distribution_enable", false)
+            .await?;
+        let share_levels: Vec<i64> = if distribution_enable {
+            vec![
+                self.settings.get_i64("commission_distribution_l1", 0).await?,
+                self.settings.get_i64("commission_distribution_l2", 0).await?,
+                self.settings.get_i64("commission_distribution_l3", 0).await?,
+            ]
+        } else {
+            vec![100]
+        };
+
+        let withdraw_close_enable = self.settings.get_bool("withdraw_close_enable", false).await?;
+        let orders = self.store.list_issuing_commission_orders(200).await?;
+
+        for order in orders {
+            let mut payouts = Vec::new();
+            let mut cursor = order.invite_user_id;
+
+            for &level_pct in &share_levels {
+                let Some(inviter_id) = cursor else {
+                    break;
+                };
+                let Some(inviter) = self.store.find_user_by_id(inviter_id).await? else {
+                    break;
+                };
+                let share_cents = compute_percentage_cents(order.commission_balance, level_pct);
+                if share_cents > 0 {
+                    payouts.push(CommissionPayoutEntry {
+                        inviter_id,
+                        amount_cents: share_cents,
+                    });
+                }
+                cursor = inviter.invite_user_id;
+            }
+
+            match self
+                .store
+                .settle_single_order_commission_tx(order.id, &payouts, withdraw_close_enable)
+                .await
+            {
+                Ok(paid) => {
+                    report.settled_orders += 1;
+                    report.total_payout_cents = report.total_payout_cents.saturating_add(paid);
+                }
+                Err(err) => {
+                    report.errors += 1;
+                    warn!(order_id = order.id, error = %err, "Commission settlement failed");
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    pub async fn reply_ticket_by_admin(
+        &self,
+        ticket_id: i64,
+        message: &str,
+        admin_user_id: i64,
+    ) -> AppResult<(Ticket, TicketMessage)> {
+        let trimmed = message.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::validation("消息不能为空"));
+        }
+        // H6: Enforce admin/staff privilege inside the domain service itself (defense in depth)
+        if let Some(replier) = self.store.find_user_by_id(admin_user_id).await?
+            && !replier.is_admin
+            && !replier.is_staff
+        {
+            return Err(AppError::Forbidden("无权回复工单".to_string()));
+        }
+        let Some(existing) = self.store.find_ticket(ticket_id).await? else {
+            return Err(AppError::business(404, 400202, "工单不存在"));
+        };
+        let is_admin = admin_user_id != existing.user_id;
+        let (ticket, ticket_msg) = self
+            .store
+            .add_ticket_reply_tx(ticket_id, admin_user_id, trimmed, is_admin)
+            .await?;
+
+        if let Ok(true) = self
+            .store
+            .acquire_ticket_email_throttle(ticket.user_id)
+            .await
+            && let Ok(Some(owner)) = self.store.find_user_by_id(ticket.user_id).await
+        {
+            let app_name = self
+                .settings
+                .get_string("app_name", "XBoard")
+                .await
+                .unwrap_or_else(|_| "XBoard".to_string());
+            let app_url = self
+                .settings
+                .get_string("app_url", "")
+                .await
+                .unwrap_or_default();
+            let mut vars = HashMap::new();
+            vars.insert("name".to_string(), app_name.clone());
+            vars.insert("url".to_string(), app_url);
+            vars.insert(
+                "content".to_string(),
+                format!("主题：{}\r\n回复内容：{}", ticket.subject, ticket_msg.message),
+            );
+            let _ = self
+                .mail
+                .send_email(SendMailRequest {
+                    email: owner.email,
+                    subject: format!("您在{app_name}的工单得到了回复"),
+                    template_name: "notify".to_string(),
+                    template_vars: vars,
+                })
+                .await;
+        }
+        Ok((ticket, ticket_msg))
+    }
+
+    pub async fn close_ticket_admin(&self, ticket_id: i64) -> AppResult<bool> {
+        if !self.store.close_ticket_admin(ticket_id).await? {
+            return Err(AppError::business(404, 400202, "工单不存在"));
+        }
+        Ok(true)
+    }
+
+    pub async fn close_stale_tickets(&self, now: DateTime<Utc>) -> AppResult<u64> {
+        let cutoff = now - Duration::hours(24);
+        self.store.close_stale_replied_tickets(cutoff).await
+    }
+}
+
+impl TelegramTicketReplier for AdminOpsService {
+    fn reply_ticket<'a>(
+        &'a self,
+        ticket_id: i64,
+        message: &'a str,
+        admin_user_id: i64,
+    ) -> Pin<Box<dyn Future<Output = AppResult<()>> + Send + 'a>> {
+        Box::pin(async move {
+            self.reply_ticket_by_admin(ticket_id, message, admin_user_id)
+                .await?;
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calendar_months_and_commission_percentage_math_are_exact() {
+        let jan31 = Utc.with_ymd_and_hms(2026, 1, 31, 12, 0, 0).unwrap();
+        assert_eq!(
+            add_calendar_months(jan31, 1),
+            Utc.with_ymd_and_hms(2026, 2, 28, 12, 0, 0).unwrap()
+        );
+        assert_eq!(compute_percentage_cents(1999, 15), 299);
+        assert_eq!(compute_percentage_cents(10000, 60), 6000);
+    }
+}

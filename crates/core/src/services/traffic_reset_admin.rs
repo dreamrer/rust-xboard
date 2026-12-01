@@ -1,0 +1,976 @@
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Timelike, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sqlx::{PgPool, Postgres, QueryBuilder};
+use tracing::{error, info};
+use utoipa::ToSchema;
+
+use crate::error::{AppError, AppResult};
+use crate::models::{Plan, TrafficResetLog, User, normalize_email};
+use crate::redis_pool::RedisPool;
+use crate::settings::SettingService;
+
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+// Plan reset_traffic_method constants (matching App\Models\Plan)
+pub const RESET_METHOD_FIRST_DAY_MONTH: i16 = 0;
+pub const RESET_METHOD_MONTHLY: i16 = 1;
+pub const RESET_METHOD_NEVER: i16 = 2;
+pub const RESET_METHOD_FIRST_DAY_YEAR: i16 = 3;
+pub const RESET_METHOD_YEARLY: i16 = 4;
+/// Extended daily traffic reset strategy (resets at next UTC 00:00:00).
+pub const RESET_METHOD_DAILY: i16 = 5;
+
+pub const RESET_TYPE_FIRST_DAY_MONTH: &str = "first_day_month";
+pub const RESET_TYPE_MONTHLY: &str = "monthly";
+pub const RESET_TYPE_FIRST_DAY_YEAR: &str = "first_day_year";
+pub const RESET_TYPE_YEARLY: &str = "yearly";
+pub const RESET_TYPE_DAILY: &str = "daily";
+pub const RESET_TYPE_MANUAL: &str = "manual";
+pub const RESET_TYPE_PURCHASE: &str = "purchase";
+
+pub const SOURCE_AUTO: &str = "auto";
+pub const SOURCE_MANUAL: &str = "manual";
+pub const SOURCE_API: &str = "api";
+pub const SOURCE_CRON: &str = "cron";
+pub const SOURCE_USER_ACCESS: &str = "user_access";
+pub const SOURCE_ORDER: &str = "order";
+pub const SOURCE_GIFT_CARD: &str = "gift_card";
+
+/// Formats raw byte count into human-readable string (`B`, `KB`, `MB`, `GB`, `TB`).
+pub fn format_traffic_bytes(bytes: i64) -> String {
+    let clamped = bytes.max(0) as u64;
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut unit_idx = 0usize;
+    let mut divisor = 1u64;
+    while unit_idx < UNITS.len() - 1 && clamped / divisor >= 1024 {
+        divisor *= 1024;
+        unit_idx += 1;
+    }
+    if unit_idx == 0 {
+        format!("{clamped} B")
+    } else {
+        let hundredths =
+            (u128::from(clamped) * 100 + u128::from(divisor) / 2) / u128::from(divisor);
+        let whole = hundredths / 100;
+        let frac = hundredths % 100;
+        if frac == 0 {
+            format!("{whole} {}", UNITS[unit_idx])
+        } else if frac % 10 == 0 {
+            format!("{whole}.{} {}", frac / 10, UNITS[unit_idx])
+        } else {
+            format!("{whole}.{frac:02} {}", UNITS[unit_idx])
+        }
+    }
+}
+
+pub fn reset_type_display_name(reset_type: &str) -> &'static str {
+    match reset_type {
+        RESET_TYPE_MONTHLY => "按月重置",
+        RESET_TYPE_FIRST_DAY_MONTH => "每月1日重置",
+        RESET_TYPE_YEARLY => "按年重置",
+        RESET_TYPE_FIRST_DAY_YEAR => "每年1月1日重置",
+        RESET_TYPE_DAILY => "按日重置",
+        RESET_TYPE_MANUAL => "手动重置",
+        RESET_TYPE_PURCHASE => "购买重置",
+        _ => "未知类型",
+    }
+}
+
+pub fn trigger_source_display_name(source: &str) -> &'static str {
+    match source {
+        SOURCE_AUTO => "自动触发",
+        SOURCE_MANUAL => "管理员手动",
+        SOURCE_API => "API调用",
+        SOURCE_CRON => "定时任务",
+        SOURCE_USER_ACCESS => "用户访问",
+        SOURCE_ORDER => "订单开通",
+        SOURCE_GIFT_CARD => "礼品卡兑换",
+        _ => "未知来源",
+    }
+}
+
+pub fn days_in_month(year: i32, month: u32) -> u32 {
+    let (next_year, next_month) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    let next_first = NaiveDate::from_ymd_opt(next_year, next_month, 1).unwrap_or(NaiveDate::MIN);
+    let this_first = NaiveDate::from_ymd_opt(year, month, 1).unwrap_or(NaiveDate::MIN);
+    u32::try_from((next_first - this_first).num_days()).unwrap_or(28)
+}
+
+/// Pure calendar calculation matching `TrafficResetService::calculateNextResetTime` (+ daily option).
+pub fn calculate_next_reset_at(
+    plan_reset_method: Option<i16>,
+    system_reset_method: i16,
+    user_expired_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let method = plan_reset_method.unwrap_or(system_reset_method);
+    if method == RESET_METHOD_NEVER {
+        return None;
+    }
+    let expired_at = user_expired_at?;
+
+    match method {
+        RESET_METHOD_FIRST_DAY_MONTH => {
+            let (next_y, next_m) = if now.month() == 12 {
+                (now.year() + 1, 1)
+            } else {
+                (now.year(), now.month() + 1)
+            };
+            Utc.with_ymd_and_hms(next_y, next_m, 1, 0, 0, 0).single()
+        }
+        RESET_METHOD_MONTHLY => {
+            let anchor_day = expired_at.day();
+            let (h, m, s) = (expired_at.hour(), expired_at.minute(), expired_at.second());
+
+            let cur_max_day = days_in_month(now.year(), now.month());
+            let cur_day = anchor_day.min(cur_max_day);
+            if let Some(cur_target) = Utc
+                .with_ymd_and_hms(now.year(), now.month(), cur_day, h, m, s)
+                .single()
+                && cur_target > now
+            {
+                return Some(cur_target);
+            }
+
+            let (next_y, next_m) = if now.month() == 12 {
+                (now.year() + 1, 1)
+            } else {
+                (now.year(), now.month() + 1)
+            };
+            let next_max_day = days_in_month(next_y, next_m);
+            let target_day = anchor_day.min(next_max_day);
+            Utc.with_ymd_and_hms(next_y, next_m, target_day, h, m, s)
+                .single()
+        }
+        RESET_METHOD_FIRST_DAY_YEAR => {
+            Utc.with_ymd_and_hms(now.year() + 1, 1, 1, 0, 0, 0).single()
+        }
+        RESET_METHOD_YEARLY => {
+            let anchor_month = expired_at.month();
+            let anchor_day = expired_at.day();
+            let (h, m, s) = (expired_at.hour(), expired_at.minute(), expired_at.second());
+
+            let cur_max_day = days_in_month(now.year(), anchor_month);
+            let cur_day = anchor_day.min(cur_max_day);
+            if let Some(cur_target) = Utc
+                .with_ymd_and_hms(now.year(), anchor_month, cur_day, h, m, s)
+                .single()
+                && cur_target > now
+            {
+                return Some(cur_target);
+            }
+
+            let next_y = now.year() + 1;
+            let next_max_day = days_in_month(next_y, anchor_month);
+            let target_day = anchor_day.min(next_max_day);
+            Utc.with_ymd_and_hms(next_y, anchor_month, target_day, h, m, s)
+                .single()
+        }
+        RESET_METHOD_DAILY => {
+            let next_day = (now + Duration::days(1)).date_naive();
+            Utc.with_ymd_and_hms(next_day.year(), next_day.month(), next_day.day(), 0, 0, 0)
+                .single()
+        }
+        _ => None,
+    }
+}
+
+pub fn reset_type_from_method(plan_reset_method: Option<i16>, system_reset_method: i16) -> &'static str {
+    let method = plan_reset_method.unwrap_or(system_reset_method);
+    match method {
+        RESET_METHOD_FIRST_DAY_MONTH => RESET_TYPE_FIRST_DAY_MONTH,
+        RESET_METHOD_MONTHLY => RESET_TYPE_MONTHLY,
+        RESET_METHOD_FIRST_DAY_YEAR => RESET_TYPE_FIRST_DAY_YEAR,
+        RESET_METHOD_YEARLY => RESET_TYPE_YEARLY,
+        RESET_METHOD_DAILY => RESET_TYPE_DAILY,
+        _ => RESET_TYPE_MANUAL,
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+pub struct TrafficResetLogFilter {
+    pub user_id: Option<i64>,
+    pub user_email: Option<String>,
+    pub reset_type: Option<String>,
+    pub trigger_source: Option<String>,
+    pub start_date: Option<String>,
+    pub end_date: Option<String>,
+    pub per_page: Option<i64>,
+    pub page: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TrafficSnapshotDto {
+    pub upload: i64,
+    pub download: i64,
+    pub total: i64,
+    pub formatted: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TrafficResetLogItemDto {
+    pub id: i64,
+    pub user_id: i64,
+    pub user_email: String,
+    pub reset_type: String,
+    pub reset_type_name: String,
+    #[serde(with = "chrono::serde::ts_seconds")]
+    pub reset_time: DateTime<Utc>,
+    pub old_traffic: TrafficSnapshotDto,
+    pub new_traffic: TrafficSnapshotDto,
+    pub trigger_source: String,
+    pub trigger_source_name: String,
+    pub metadata: Option<Value>,
+    #[serde(with = "chrono::serde::ts_seconds")]
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TrafficResetPaginationDto {
+    pub current_page: i64,
+    pub last_page: i64,
+    pub per_page: i64,
+    pub total: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TrafficResetLogsResponse {
+    pub data: Vec<TrafficResetLogItemDto>,
+    pub pagination: TrafficResetPaginationDto,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TrafficResetStatsDto {
+    pub total_resets: i64,
+    pub auto_resets: i64,
+    pub manual_resets: i64,
+    pub cron_resets: i64,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct ManualTrafficResetRequest {
+    pub user_id: i64,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ManualTrafficResetResult {
+    pub user_id: i64,
+    pub email: String,
+    #[serde(with = "chrono::serde::ts_seconds")]
+    pub reset_time: DateTime<Utc>,
+    #[serde(with = "chrono::serde::ts_seconds_option")]
+    pub next_reset_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct UserTrafficResetSummary {
+    pub id: i64,
+    pub email: String,
+    pub reset_count: i32,
+    #[serde(with = "chrono::serde::ts_seconds_option")]
+    pub last_reset_at: Option<DateTime<Utc>>,
+    #[serde(with = "chrono::serde::ts_seconds_option")]
+    pub next_reset_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct UserTrafficResetHistoryItem {
+    pub id: i64,
+    pub reset_type: String,
+    pub reset_type_name: String,
+    #[serde(with = "chrono::serde::ts_seconds")]
+    pub reset_time: DateTime<Utc>,
+    pub old_traffic: TrafficSnapshotDto,
+    pub trigger_source: String,
+    pub trigger_source_name: String,
+    pub metadata: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct UserTrafficResetHistoryResponse {
+    pub user: UserTrafficResetSummary,
+    pub history: Vec<UserTrafficResetHistoryItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchResetReport {
+    pub total_processed: usize,
+    pub total_reset: usize,
+    pub error_count: usize,
+    pub reset_user_ids: Vec<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewTrafficResetLog {
+    pub user_id: i64,
+    pub reset_type: String,
+    pub reset_time: DateTime<Utc>,
+    pub old_upload: i64,
+    pub old_download: i64,
+    pub old_total: i64,
+    pub new_upload: i64,
+    pub new_download: i64,
+    pub new_total: i64,
+    pub trigger_source: String,
+    pub metadata: Option<Value>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TrafficResetLogRowWithEmail {
+    pub log: TrafficResetLog,
+    pub user_email: String,
+}
+
+pub trait TrafficResetStore: Send + Sync {
+    #[allow(clippy::type_complexity)]
+    fn find_user_and_plan(&self, user_id: i64) -> BoxFuture<'_, AppResult<Option<(User, Option<Plan>)>>>;
+
+    #[allow(clippy::type_complexity)]
+    fn list_due_users(
+        &self,
+        now: DateTime<Utc>,
+        after_user_id: i64,
+        limit: i64,
+    ) -> BoxFuture<'_, AppResult<Vec<(User, Option<Plan>)>>>;
+
+    fn apply_reset_tx(
+        &self,
+        user_id: i64,
+        now: DateTime<Utc>,
+        next_reset_at: Option<DateTime<Utc>>,
+        log: NewTrafficResetLog,
+    ) -> BoxFuture<'_, AppResult<User>>;
+
+    fn clear_user_cache(&self, user_id: i64, token: &str) -> BoxFuture<'_, AppResult<()>>;
+
+    fn query_logs(
+        &self,
+        filter: &TrafficResetLogFilter,
+    ) -> BoxFuture<'_, AppResult<(Vec<TrafficResetLogRowWithEmail>, i64)>>;
+
+    fn count_stats_since(&self, since: DateTime<Utc>) -> BoxFuture<'_, AppResult<TrafficResetStatsDto>>;
+
+    fn list_user_history(
+        &self,
+        user_id: i64,
+        limit: i64,
+    ) -> BoxFuture<'_, AppResult<Vec<TrafficResetLog>>>;
+}
+
+pub struct PgRedisTrafficResetStore {
+    db: PgPool,
+    redis: RedisPool,
+}
+
+impl PgRedisTrafficResetStore {
+    pub fn new(db: PgPool, redis: RedisPool) -> Self {
+        Self { db, redis }
+    }
+}
+
+impl TrafficResetStore for PgRedisTrafficResetStore {
+    fn find_user_and_plan(&self, user_id: i64) -> BoxFuture<'_, AppResult<Option<(User, Option<Plan>)>>> {
+        Box::pin(async move {
+            let Some(user): Option<User> = sqlx::query_as("SELECT * FROM v2_user WHERE id = $1")
+                .bind(user_id)
+                .fetch_optional(&self.db)
+                .await?
+            else {
+                return Ok(None);
+            };
+            let plan = if let Some(plan_id) = user.plan_id {
+                sqlx::query_as::<_, Plan>("SELECT * FROM v2_plan WHERE id = $1")
+                    .bind(plan_id)
+                    .fetch_optional(&self.db)
+                    .await?
+            } else {
+                None
+            };
+            Ok(Some((user, plan)))
+        })
+    }
+
+    fn list_due_users(
+        &self,
+        now: DateTime<Utc>,
+        after_user_id: i64,
+        limit: i64,
+    ) -> BoxFuture<'_, AppResult<Vec<(User, Option<Plan>)>>> {
+        Box::pin(async move {
+            let users: Vec<User> = sqlx::query_as(
+                r#"
+                SELECT * FROM v2_user
+                WHERE next_reset_at IS NOT NULL
+                  AND next_reset_at <= $1
+                  AND id > $2
+                  AND banned = FALSE
+                  AND plan_id IS NOT NULL
+                  AND (expired_at IS NULL OR expired_at > $1)
+                ORDER BY id ASC
+                LIMIT $3
+                "#,
+            )
+            .bind(now)
+            .bind(after_user_id)
+            .bind(limit)
+            .fetch_all(&self.db)
+            .await?;
+
+            let mut out = Vec::with_capacity(users.len());
+            for user in users {
+                let plan = if let Some(pid) = user.plan_id {
+                    sqlx::query_as::<_, Plan>("SELECT * FROM v2_plan WHERE id = $1")
+                        .bind(pid)
+                        .fetch_optional(&self.db)
+                        .await?
+                } else {
+                    None
+                };
+                out.push((user, plan));
+            }
+            Ok(out)
+        })
+    }
+
+    fn apply_reset_tx(
+        &self,
+        user_id: i64,
+        now: DateTime<Utc>,
+        next_reset_at: Option<DateTime<Utc>>,
+        log: NewTrafficResetLog,
+    ) -> BoxFuture<'_, AppResult<User>> {
+        Box::pin(async move {
+            let mut tx = self.db.begin().await?;
+            let updated: User = sqlx::query_as(
+                r#"
+                UPDATE v2_user
+                SET u = 0,
+                    d = 0,
+                    last_reset_at = $1,
+                    reset_count = reset_count + 1,
+                    next_reset_at = $2,
+                    updated_at = NOW()
+                WHERE id = $3
+                RETURNING *
+                "#,
+            )
+            .bind(now)
+            .bind(next_reset_at)
+            .bind(user_id)
+            .fetch_one(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                r#"
+                INSERT INTO v2_traffic_reset_logs (
+                    user_id, reset_type, reset_time,
+                    old_upload, old_download, old_total,
+                    new_upload, new_download, new_total,
+                    trigger_source, metadata, created_at, updated_at
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW(), NOW())
+                "#,
+            )
+            .bind(log.user_id)
+            .bind(&log.reset_type)
+            .bind(log.reset_time)
+            .bind(log.old_upload)
+            .bind(log.old_download)
+            .bind(log.old_total)
+            .bind(log.new_upload)
+            .bind(log.new_download)
+            .bind(log.new_total)
+            .bind(&log.trigger_source)
+            .bind(log.metadata.map(sqlx::types::Json))
+            .execute(&mut *tx)
+            .await?;
+
+            tx.commit().await?;
+            Ok(updated)
+        })
+    }
+
+    fn clear_user_cache(&self, user_id: i64, token: &str) -> BoxFuture<'_, AppResult<()>> {
+        let token_owned = token.to_string();
+        Box::pin(async move {
+            let _ = self.redis.del(&format!("user_traffic_{user_id}")).await;
+            let _ = self.redis.del(&format!("user_reset_status_{user_id}")).await;
+            let _ = self
+                .redis
+                .del(&format!("user_subscription_{token_owned}"))
+                .await;
+            Ok(())
+        })
+    }
+
+    fn query_logs(
+        &self,
+        filter: &TrafficResetLogFilter,
+    ) -> BoxFuture<'_, AppResult<(Vec<TrafficResetLogRowWithEmail>, i64)>> {
+        let f = filter.clone();
+        Box::pin(async move {
+            let per_page = f.per_page.unwrap_or(20).clamp(1, 200);
+            let page = f.page.unwrap_or(1).max(1);
+            let offset = page.saturating_sub(1).saturating_mul(per_page);
+
+            let mut count_qb: QueryBuilder<Postgres> = QueryBuilder::new(
+                "SELECT COUNT(*)::BIGINT FROM v2_traffic_reset_logs l LEFT JOIN v2_user u ON u.id = l.user_id WHERE 1=1",
+            );
+            let mut data_qb: QueryBuilder<Postgres> = QueryBuilder::new(
+                "SELECT l.id, l.user_id, l.reset_type, l.reset_time, l.old_upload, l.old_download, l.old_total, \
+                 l.new_upload, l.new_download, l.new_total, l.trigger_source, l.metadata, l.created_at, l.updated_at, \
+                 COALESCE(u.email, 'N/A') AS user_email \
+                 FROM v2_traffic_reset_logs l LEFT JOIN v2_user u ON u.id = l.user_id WHERE 1=1",
+            );
+
+            macro_rules! push_filters {
+                ($qb:expr) => {
+                    if let Some(uid) = f.user_id {
+                        $qb.push(" AND l.user_id = ");
+                        $qb.push_bind(uid);
+                    }
+                    if let Some(ref email) = f.user_email {
+                        let norm = crate::security::escape_like_pattern(&normalize_email(email));
+                        if !norm.is_empty() {
+                            $qb.push(" AND u.email LIKE ");
+                            $qb.push_bind(format!("%{norm}%"));
+                            $qb.push(" ESCAPE '\\'");
+                        }
+                    }
+                    if let Some(ref rt) = f.reset_type {
+                        if !rt.is_empty() {
+                            $qb.push(" AND l.reset_type = ");
+                            $qb.push_bind(rt.clone());
+                        }
+                    }
+                    if let Some(ref src) = f.trigger_source {
+                        if !src.is_empty() {
+                            $qb.push(" AND l.trigger_source = ");
+                            $qb.push_bind(src.clone());
+                        }
+                    }
+                    if let Some(ref sd) = f.start_date {
+                        if let Ok(d) = NaiveDate::parse_from_str(sd.trim(), "%Y-%m-%d") {
+                            if let Some(ts) = Utc.with_ymd_and_hms(d.year(), d.month(), d.day(), 0, 0, 0).single() {
+                                $qb.push(" AND l.reset_time >= ");
+                                $qb.push_bind(ts);
+                            }
+                        }
+                    }
+                    if let Some(ref ed) = f.end_date {
+                        if let Ok(d) = NaiveDate::parse_from_str(ed.trim(), "%Y-%m-%d") {
+                            if let Some(ts) = Utc.with_ymd_and_hms(d.year(), d.month(), d.day(), 23, 59, 59).single() {
+                                $qb.push(" AND l.reset_time <= ");
+                                $qb.push_bind(ts);
+                            }
+                        }
+                    }
+                };
+            }
+
+            push_filters!(count_qb);
+            push_filters!(data_qb);
+
+            let total: i64 = count_qb.build_query_scalar().fetch_one(&self.db).await?;
+
+            data_qb.push(" ORDER BY l.reset_time DESC LIMIT ");
+            data_qb.push_bind(per_page);
+            data_qb.push(" OFFSET ");
+            data_qb.push_bind(offset);
+
+            #[derive(sqlx::FromRow)]
+            struct JoinedRow {
+                id: i64,
+                user_id: i64,
+                reset_type: String,
+                reset_time: DateTime<Utc>,
+                old_upload: i64,
+                old_download: i64,
+                old_total: i64,
+                new_upload: i64,
+                new_download: i64,
+                new_total: i64,
+                trigger_source: String,
+                metadata: Option<sqlx::types::Json<Value>>,
+                created_at: DateTime<Utc>,
+                updated_at: DateTime<Utc>,
+                user_email: String,
+            }
+
+            let rows: Vec<JoinedRow> = data_qb.build_query_as().fetch_all(&self.db).await?;
+            let items = rows
+                .into_iter()
+                .map(|r| TrafficResetLogRowWithEmail {
+                    log: TrafficResetLog {
+                        id: r.id,
+                        user_id: r.user_id,
+                        reset_type: r.reset_type,
+                        reset_time: r.reset_time,
+                        old_upload: r.old_upload,
+                        old_download: r.old_download,
+                        old_total: r.old_total,
+                        new_upload: r.new_upload,
+                        new_download: r.new_download,
+                        new_total: r.new_total,
+                        trigger_source: r.trigger_source,
+                        metadata: r.metadata,
+                        created_at: r.created_at,
+                        updated_at: r.updated_at,
+                    },
+                    user_email: r.user_email,
+                })
+                .collect();
+
+            Ok((items, total))
+        })
+    }
+
+    fn count_stats_since(&self, since: DateTime<Utc>) -> BoxFuture<'_, AppResult<TrafficResetStatsDto>> {
+        Box::pin(async move {
+            let (total_resets, auto_resets, manual_resets, cron_resets): (i64, i64, i64, i64) =
+                sqlx::query_as(
+                    r#"
+                    SELECT
+                        COUNT(*)::BIGINT,
+                        COUNT(*) FILTER (WHERE trigger_source = 'auto')::BIGINT,
+                        COUNT(*) FILTER (WHERE trigger_source = 'manual')::BIGINT,
+                        COUNT(*) FILTER (WHERE trigger_source = 'cron')::BIGINT
+                    FROM v2_traffic_reset_logs
+                    WHERE reset_time >= $1
+                    "#,
+                )
+                .bind(since)
+                .fetch_one(&self.db)
+                .await?;
+            Ok(TrafficResetStatsDto {
+                total_resets,
+                auto_resets,
+                manual_resets,
+                cron_resets,
+            })
+        })
+    }
+
+    fn list_user_history(
+        &self,
+        user_id: i64,
+        limit: i64,
+    ) -> BoxFuture<'_, AppResult<Vec<TrafficResetLog>>> {
+        Box::pin(async move {
+            let rows: Vec<TrafficResetLog> = sqlx::query_as(
+                "SELECT * FROM v2_traffic_reset_logs WHERE user_id = $1 ORDER BY reset_time DESC LIMIT $2",
+            )
+            .bind(user_id)
+            .bind(limit)
+            .fetch_all(&self.db)
+            .await?;
+            Ok(rows)
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct TrafficResetService {
+    store: Arc<dyn TrafficResetStore>,
+    settings: SettingService,
+}
+
+impl TrafficResetService {
+    pub fn new(store: Arc<dyn TrafficResetStore>, settings: SettingService) -> Self {
+        Self { store, settings }
+    }
+
+    pub fn from_pg_redis(db: PgPool, redis: RedisPool, settings: SettingService) -> Self {
+        Self::new(Arc::new(PgRedisTrafficResetStore::new(db, redis)), settings)
+    }
+
+    async fn system_reset_method(&self) -> AppResult<i16> {
+        let raw = self
+            .settings
+            .get_i64("reset_traffic_method", i64::from(RESET_METHOD_MONTHLY))
+            .await?;
+        Ok(i16::try_from(raw).unwrap_or(RESET_METHOD_MONTHLY))
+    }
+
+    pub fn should_reset(user: &User, plan: Option<&Plan>, now: DateTime<Utc>) -> bool {
+        if !user.is_active(now) || plan.is_none() {
+            return false;
+        }
+        user.next_reset_at.is_some_and(|next| next <= now)
+    }
+
+    pub async fn perform_reset(
+        &self,
+        user: &User,
+        plan: Option<&Plan>,
+        trigger_source: &str,
+        metadata: Option<Value>,
+        now: DateTime<Utc>,
+    ) -> AppResult<User> {
+        let sys_method = self.system_reset_method().await?;
+        let next_reset_at = plan.and_then(|p| {
+            calculate_next_reset_at(p.reset_traffic_method, sys_method, user.expired_at, now)
+        });
+        let reset_type = plan
+            .map(|p| reset_type_from_method(p.reset_traffic_method, sys_method))
+            .unwrap_or(RESET_TYPE_MANUAL);
+
+        let old_total = user.u.saturating_add(user.d);
+        let log = NewTrafficResetLog {
+            user_id: user.id,
+            reset_type: reset_type.to_string(),
+            reset_time: now,
+            old_upload: user.u,
+            old_download: user.d,
+            old_total,
+            new_upload: 0,
+            new_download: 0,
+            new_total: 0,
+            trigger_source: trigger_source.to_string(),
+            metadata,
+        };
+
+        let updated = self
+            .store
+            .apply_reset_tx(user.id, now, next_reset_at, log)
+            .await?;
+        let _ = self.store.clear_user_cache(user.id, &user.token).await;
+        Ok(updated)
+    }
+
+    pub async fn manual_reset(
+        &self,
+        req: &ManualTrafficResetRequest,
+        admin_id: i64,
+    ) -> AppResult<ManualTrafficResetResult> {
+        let now = Utc::now();
+        let Some((user, plan)) = self.store.find_user_and_plan(req.user_id).await? else {
+            return Err(AppError::NotFound("用户不存在".to_string()));
+        };
+        if !user.is_active(now) || plan.is_none() {
+            return Err(AppError::business(
+                400,
+                400,
+                "该用户当前不可重置流量（账号未激活、已封禁或无有效套餐）",
+            ));
+        }
+
+        let metadata = req.reason.as_ref().map(|reason| {
+            serde_json::json!({
+                "reason": reason,
+                "admin_id": admin_id,
+            })
+        });
+
+        let updated = self
+            .perform_reset(&user, plan.as_ref(), SOURCE_MANUAL, metadata, now)
+            .await?;
+        Ok(ManualTrafficResetResult {
+            user_id: updated.id,
+            email: updated.email,
+            reset_time: now,
+            next_reset_at: updated.next_reset_at,
+        })
+    }
+
+    pub async fn batch_check_reset(
+        &self,
+        batch_size: i64,
+        now: DateTime<Utc>,
+    ) -> AppResult<BatchResetReport> {
+        let limit = batch_size.clamp(1, 1000);
+        let mut after_id = 0i64;
+        let mut total_processed = 0usize;
+        let mut total_reset = 0usize;
+        let mut error_count = 0usize;
+        let mut reset_user_ids = Vec::new();
+
+        loop {
+            let batch = self.store.list_due_users(now, after_id, limit).await?;
+            if batch.is_empty() {
+                break;
+            }
+            for (user, plan) in batch {
+                after_id = user.id;
+                total_processed += 1;
+                if !Self::should_reset(&user, plan.as_ref(), now) {
+                    continue;
+                }
+                match self
+                    .perform_reset(&user, plan.as_ref(), SOURCE_CRON, None, now)
+                    .await
+                {
+                    Ok(_) => {
+                        total_reset += 1;
+                        reset_user_ids.push(user.id);
+                    }
+                    Err(err) => {
+                        error_count += 1;
+                        error!(user_id = user.id, error = %err, "Failed to reset user traffic in cron batch");
+                    }
+                }
+            }
+        }
+
+        if total_reset > 0 {
+            info!(total_processed, total_reset, error_count, "Batch traffic reset completed");
+        }
+        Ok(BatchResetReport {
+            total_processed,
+            total_reset,
+            error_count,
+            reset_user_ids,
+        })
+    }
+
+    pub async fn list_logs(&self, filter: &TrafficResetLogFilter) -> AppResult<TrafficResetLogsResponse> {
+        let per_page = filter.per_page.unwrap_or(20).clamp(1, 200);
+        let current_page = filter.page.unwrap_or(1).max(1);
+        let (rows, total) = self.store.query_logs(filter).await?;
+        let last_page = (total.max(0).saturating_add(per_page - 1) / per_page).max(1);
+
+        let data = rows
+            .into_iter()
+            .map(|r| TrafficResetLogItemDto {
+                id: r.log.id,
+                user_id: r.log.user_id,
+                user_email: r.user_email,
+                reset_type_name: reset_type_display_name(&r.log.reset_type).to_string(),
+                reset_type: r.log.reset_type,
+                reset_time: r.log.reset_time,
+                old_traffic: TrafficSnapshotDto {
+                    upload: r.log.old_upload,
+                    download: r.log.old_download,
+                    total: r.log.old_total,
+                    formatted: format_traffic_bytes(r.log.old_total),
+                },
+                new_traffic: TrafficSnapshotDto {
+                    upload: r.log.new_upload,
+                    download: r.log.new_download,
+                    total: r.log.new_total,
+                    formatted: format_traffic_bytes(r.log.new_total),
+                },
+                trigger_source_name: trigger_source_display_name(&r.log.trigger_source).to_string(),
+                trigger_source: r.log.trigger_source,
+                metadata: r.log.metadata.map(|j| j.0),
+                created_at: r.log.created_at,
+            })
+            .collect();
+
+        Ok(TrafficResetLogsResponse {
+            data,
+            pagination: TrafficResetPaginationDto {
+                current_page,
+                last_page,
+                per_page,
+                total,
+            },
+        })
+    }
+
+    pub async fn get_stats(&self, days: i64) -> AppResult<TrafficResetStatsDto> {
+        let clamped_days = days.clamp(1, 365);
+        let now = Utc::now();
+        let target_date = (now - Duration::days(clamped_days)).date_naive();
+        let since = Utc
+            .with_ymd_and_hms(
+                target_date.year(),
+                target_date.month(),
+                target_date.day(),
+                0,
+                0,
+                0,
+            )
+            .single()
+            .unwrap_or(now - Duration::days(clamped_days));
+        self.store.count_stats_since(since).await
+    }
+
+    pub async fn get_user_history(
+        &self,
+        user_id: i64,
+        limit: i64,
+    ) -> AppResult<UserTrafficResetHistoryResponse> {
+        let Some((user, _)) = self.store.find_user_and_plan(user_id).await? else {
+            return Err(AppError::NotFound("用户不存在".to_string()));
+        };
+        let clamped = limit.clamp(1, 50);
+        let logs = self.store.list_user_history(user_id, clamped).await?;
+        let history = logs
+            .into_iter()
+            .map(|log| UserTrafficResetHistoryItem {
+                id: log.id,
+                reset_type_name: reset_type_display_name(&log.reset_type).to_string(),
+                reset_type: log.reset_type,
+                reset_time: log.reset_time,
+                old_traffic: TrafficSnapshotDto {
+                    upload: log.old_upload,
+                    download: log.old_download,
+                    total: log.old_total,
+                    formatted: format_traffic_bytes(log.old_total),
+                },
+                trigger_source_name: trigger_source_display_name(&log.trigger_source).to_string(),
+                trigger_source: log.trigger_source,
+                metadata: log.metadata.map(|j| j.0),
+            })
+            .collect();
+
+        Ok(UserTrafficResetHistoryResponse {
+            user: UserTrafficResetSummary {
+                id: user.id,
+                email: user.email,
+                reset_count: user.reset_count,
+                last_reset_at: user.last_reset_at,
+                next_reset_at: user.next_reset_at,
+            },
+            history,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monthly_yearly_daily_and_never_reset_calculations_are_exact() {
+        let expired = Utc.with_ymd_and_hms(2027, 1, 31, 15, 30, 0).unwrap();
+        let now_jan = Utc.with_ymd_and_hms(2026, 1, 31, 16, 0, 0).unwrap();
+        assert_eq!(
+            calculate_next_reset_at(Some(RESET_METHOD_MONTHLY), 0, Some(expired), now_jan),
+            Some(Utc.with_ymd_and_hms(2026, 2, 28, 15, 30, 0).unwrap())
+        );
+
+        let now_dec = Utc.with_ymd_and_hms(2026, 12, 31, 16, 0, 0).unwrap();
+        assert_eq!(
+            calculate_next_reset_at(Some(RESET_METHOD_MONTHLY), 0, Some(expired), now_dec),
+            Some(Utc.with_ymd_and_hms(2027, 1, 31, 15, 30, 0).unwrap())
+        );
+
+        let leap_exp = Utc.with_ymd_and_hms(2028, 2, 29, 8, 0, 0).unwrap();
+        let now_leap = Utc.with_ymd_and_hms(2028, 2, 29, 9, 0, 0).unwrap();
+        assert_eq!(
+            calculate_next_reset_at(Some(RESET_METHOD_YEARLY), 1, Some(leap_exp), now_leap),
+            Some(Utc.with_ymd_and_hms(2029, 2, 28, 8, 0, 0).unwrap())
+        );
+        assert_eq!(
+            calculate_next_reset_at(Some(RESET_METHOD_DAILY), 1, Some(leap_exp), now_leap),
+            Some(Utc.with_ymd_and_hms(2028, 3, 1, 0, 0, 0).unwrap())
+        );
+        assert_eq!(
+            calculate_next_reset_at(Some(RESET_METHOD_NEVER), 1, Some(leap_exp), now_leap),
+            None
+        );
+        assert_eq!(format_traffic_bytes(1_610_612_736), "1.5 GB");
+    }
+}

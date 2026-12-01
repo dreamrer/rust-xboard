@@ -1,0 +1,655 @@
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::Utc;
+use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
+use moka::future::Cache;
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::crypto::{constant_time_eq_str, sha256_hex};
+use crate::error::{AppError, AppResult};
+use crate::models::{Server, ServerMachine, ServerType, User};
+use crate::settings::SettingService;
+
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Authenticated user principal injected by `AuthUser` / `AdminUser` extractors.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthenticatedUser {
+    pub id: i64,
+    pub email: String,
+    pub uuid: Uuid,
+    pub group_id: Option<i64>,
+    pub plan_id: Option<i64>,
+    pub is_admin: bool,
+    pub is_staff: bool,
+    pub banned: bool,
+    pub session_id: Option<i64>,
+}
+
+impl From<&User> for AuthenticatedUser {
+    fn from(u: &User) -> Self {
+        Self {
+            id: u.id,
+            email: u.email.clone(),
+            uuid: u.uuid,
+            group_id: u.group_id,
+            plan_id: u.plan_id,
+            is_admin: u.is_admin,
+            is_staff: u.is_staff,
+            banned: u.banned,
+            session_id: None,
+        }
+    }
+}
+
+/// Verified administrator principal (guarantees `is_admin == true && !banned`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminPrincipal(pub AuthenticatedUser);
+
+impl AdminPrincipal {
+    pub fn user(&self) -> &AuthenticatedUser {
+        &self.0
+    }
+}
+
+/// Node authentication mode (V1 global token, V2 global token, or V2 managed machine token).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeAuthMode {
+    ServerTokenV1,
+    ServerTokenV2,
+    MachineTokenV2,
+}
+
+/// Verified proxy node context injected by `NodeAuthV1` / `NodeAuthV2` extractors.
+#[derive(Debug, Clone)]
+pub struct AuthenticatedNode {
+    pub auth_mode: NodeAuthMode,
+    /// `Some(Server)` on all endpoints except optional `node_id`-less V2 `/server/handshake`.
+    pub node: Option<Server>,
+    /// Populated when authenticated via `machine_id` + `machine_token`.
+    pub machine: Option<ServerMachine>,
+}
+
+impl AuthenticatedNode {
+    pub fn require_node(&self) -> AppResult<&Server> {
+        self.node
+            .as_ref()
+            .ok_or_else(|| AppError::validation("node_id is required"))
+    }
+}
+
+pub const JWT_ISSUER: &str = "xboard-rust";
+pub const JWT_AUDIENCE: &str = "xboard-client";
+
+/// HS256 JWT claims issued by `JwtManager` (`C1` / `L19`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JwtClaims {
+    pub iss: String,
+    pub aud: String,
+    /// Subject (`user.id`)
+    pub sub: i64,
+    pub email: String,
+    pub is_admin: bool,
+    pub is_staff: bool,
+    /// Reference to `personal_access_tokens.id` for revocable database-backed sessions
+    pub sid: Option<i64>,
+    pub nbf: i64,
+    pub iat: i64,
+    pub exp: i64,
+}
+
+/// Signs and verifies HS256 JWT tokens.
+#[derive(Clone)]
+pub struct JwtManager {
+    encoding_key: EncodingKey,
+    decoding_key: DecodingKey,
+    ttl_seconds: u64,
+}
+
+impl JwtManager {
+    pub fn new(secret: &str, ttl_seconds: u64) -> AppResult<Self> {
+        if secret.len() < 32 {
+            return Err(AppError::Internal(anyhow::anyhow!(
+                "JWT secret must be at least 32 bytes long"
+            )));
+        }
+        let encoding_key = EncodingKey::from_secret(secret.as_bytes()).map_err(|err| {
+            AppError::Internal(anyhow::anyhow!("Invalid JWT encoding secret: {err}"))
+        })?;
+        let decoding_key = DecodingKey::from_secret(secret.as_bytes()).map_err(|err| {
+            AppError::Internal(anyhow::anyhow!("Invalid JWT decoding secret: {err}"))
+        })?;
+        Ok(Self {
+            encoding_key,
+            decoding_key,
+            ttl_seconds,
+        })
+    }
+
+    pub fn sign_user(&self, user: &AuthenticatedUser) -> AppResult<String> {
+        let now = Utc::now().timestamp();
+        let exp = now.saturating_add(i64::try_from(self.ttl_seconds).unwrap_or(604_800));
+        let claims = JwtClaims {
+            iss: JWT_ISSUER.to_string(),
+            aud: JWT_AUDIENCE.to_string(),
+            sub: user.id,
+            email: user.email.clone(),
+            is_admin: user.is_admin,
+            is_staff: user.is_staff,
+            sid: user.session_id,
+            nbf: now,
+            iat: now,
+            exp,
+        };
+        jsonwebtoken::encode(&Header::new(Algorithm::HS256), &claims, &self.encoding_key)
+            .map_err(|err| AppError::Internal(anyhow::anyhow!("Failed to sign JWT: {err}")))
+    }
+
+    pub fn verify(&self, token: &str) -> AppResult<JwtClaims> {
+        let mut validation = Validation::new(Algorithm::HS256);
+        validation.validate_exp = true;
+        validation.validate_nbf = true;
+        validation.leeway = 30;
+        validation.set_issuer(&[JWT_ISSUER]);
+        validation.set_audience(&[JWT_AUDIENCE]);
+        jsonwebtoken::decode::<JwtClaims>(token, &self.decoding_key, &validation)
+            .map(|data| data.claims)
+            .map_err(|_| AppError::Unauthorized("未登录或登陆已过期".to_string()))
+    }
+}
+
+/// Repository abstraction for authentication lookups so both production PostgreSQL
+/// and deterministic unit/HTTP tests share identical verification rules.
+pub trait AuthRepository: Send + Sync {
+    fn find_user_by_id(&self, user_id: i64) -> BoxFuture<'_, AppResult<Option<AuthenticatedUser>>>;
+    fn find_user_by_sanctum_hash(
+        &self,
+        token_sha256_hex: &str,
+    ) -> BoxFuture<'_, AppResult<Option<AuthenticatedUser>>>;
+    /// Verifies that a JWT's session (`sid`) is active and unrevoked (`C1` / `L4`).
+    /// Production `PgAuthRepository` strictly requires `sid` to match an active `personal_access_tokens` row.
+    fn verify_jwt_session(
+        &self,
+        _user_id: i64,
+        _session_id: Option<i64>,
+    ) -> BoxFuture<'_, AppResult<bool>> {
+        Box::pin(async { Ok(true) })
+    }
+    /// Evicts cached principal state after privilege, ban, or password mutations (`L2`).
+    fn invalidate_user(&self, _user_id: i64) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+    fn get_server_token(&self) -> BoxFuture<'_, AppResult<Option<String>>>;
+    fn find_server(
+        &self,
+        node_id_or_code: &str,
+        node_type: Option<ServerType>,
+    ) -> BoxFuture<'_, AppResult<Option<Server>>>;
+    fn find_machine(&self, machine_id: i64) -> BoxFuture<'_, AppResult<Option<ServerMachine>>>;
+    fn find_machine_node(
+        &self,
+        machine_id: i64,
+        node_id: i64,
+    ) -> BoxFuture<'_, AppResult<Option<Server>>>;
+    fn touch_machine_seen(&self, machine_id: i64) -> BoxFuture<'_, AppResult<()>>;
+}
+
+/// Production PostgreSQL + `SettingService` implementation of `AuthRepository`.
+pub struct PgAuthRepository {
+    db: PgPool,
+    settings: SettingService,
+    user_cache: Cache<i64, AuthenticatedUser>,
+}
+
+impl PgAuthRepository {
+    pub fn new(db: PgPool, settings: SettingService) -> Self {
+        let user_cache = Cache::builder()
+            .max_capacity(10_000)
+            .time_to_live(Duration::from_secs(10))
+            .build();
+        Self {
+            db,
+            settings,
+            user_cache,
+        }
+    }
+
+    pub async fn invalidate_user_cache(&self, user_id: i64) {
+        self.user_cache.invalidate(&user_id).await;
+    }
+}
+
+impl AuthRepository for PgAuthRepository {
+    fn find_user_by_id(&self, user_id: i64) -> BoxFuture<'_, AppResult<Option<AuthenticatedUser>>> {
+        Box::pin(async move {
+            if let Some(cached) = self.user_cache.get(&user_id).await {
+                return Ok(Some(cached));
+            }
+
+            #[allow(clippy::type_complexity)]
+            let row: Option<(i64, String, Uuid, Option<i64>, Option<i64>, bool, bool, bool)> =
+                sqlx::query_as(
+                    "SELECT id, email, uuid, group_id, plan_id, is_admin, is_staff, banned FROM v2_user WHERE id = $1",
+                )
+                .bind(user_id)
+                .fetch_optional(&self.db)
+                .await?;
+
+            if let Some((id, email, uuid, group_id, plan_id, is_admin, is_staff, banned)) = row {
+                let principal = AuthenticatedUser {
+                    id,
+                    email,
+                    uuid,
+                    group_id,
+                    plan_id,
+                    is_admin,
+                    is_staff,
+                    banned,
+                    session_id: None,
+                };
+                self.user_cache.insert(user_id, principal.clone()).await;
+                return Ok(Some(principal));
+            }
+            Ok(None)
+        })
+    }
+
+    fn find_user_by_sanctum_hash(
+        &self,
+        token_sha256_hex: &str,
+    ) -> BoxFuture<'_, AppResult<Option<AuthenticatedUser>>> {
+        let hash = token_sha256_hex.to_string();
+        Box::pin(async move {
+            let pat_row: Option<(i64, i64)> = sqlx::query_as(
+                r#"
+                UPDATE personal_access_tokens
+                SET last_used_at = NOW(), updated_at = NOW()
+                WHERE token = $1
+                  AND tokenable_type = 'App\Models\User'
+                  AND abilities @> '["*"]'::jsonb
+                  AND (expires_at IS NULL OR expires_at > NOW())
+                RETURNING id, tokenable_id
+                "#,
+            )
+            .bind(&hash)
+            .fetch_optional(&self.db)
+            .await?;
+
+            let Some((session_id, user_id)) = pat_row else {
+                return Ok(None);
+            };
+
+            let Some(mut principal) = self.find_user_by_id(user_id).await? else {
+                return Ok(None);
+            };
+            principal.session_id = Some(session_id);
+            Ok(Some(principal))
+        })
+    }
+
+    fn verify_jwt_session(
+        &self,
+        user_id: i64,
+        session_id: Option<i64>,
+    ) -> BoxFuture<'_, AppResult<bool>> {
+        Box::pin(async move {
+            let Some(sid) = session_id else {
+                return Ok(false);
+            };
+            let active: bool = sqlx::query_scalar(
+                r#"
+                SELECT EXISTS(
+                    SELECT 1 FROM personal_access_tokens
+                    WHERE id = $1
+                      AND tokenable_id = $2
+                      AND tokenable_type = 'App\Models\User'
+                      AND abilities @> '["*"]'::jsonb
+                      AND (expires_at IS NULL OR expires_at > NOW())
+                )
+                "#,
+            )
+            .bind(sid)
+            .bind(user_id)
+            .fetch_one(&self.db)
+            .await?;
+            Ok(active)
+        })
+    }
+
+    fn invalidate_user(&self, user_id: i64) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            self.user_cache.invalidate(&user_id).await;
+        })
+    }
+
+    fn get_server_token(&self) -> BoxFuture<'_, AppResult<Option<String>>> {
+        Box::pin(async move { self.settings.get_opt_string("server_token").await })
+    }
+
+    fn find_server(
+        &self,
+        node_id_or_code: &str,
+        node_type: Option<ServerType>,
+    ) -> BoxFuture<'_, AppResult<Option<Server>>> {
+        let identifier = node_id_or_code.trim().to_string();
+        let parsed_id = identifier.parse::<i64>().ok();
+        let type_str = node_type.map(|t| t.as_str().to_string());
+
+        Box::pin(async move {
+            // Mirrors `ServerService::getServer`: prioritize matching `code` first, then `id`.
+            let server: Option<Server> = sqlx::query_as(
+                r#"
+                SELECT * FROM v2_server
+                WHERE ($1::varchar IS NULL OR "type" = $1)
+                  AND (code = $2 OR ($3::bigint IS NOT NULL AND id = $3))
+                ORDER BY CASE WHEN code = $2 THEN 0 ELSE 1 END ASC
+                LIMIT 1
+                "#,
+            )
+            .bind(type_str.as_deref())
+            .bind(&identifier)
+            .bind(parsed_id)
+            .fetch_optional(&self.db)
+            .await?;
+
+            Ok(server)
+        })
+    }
+
+    fn find_machine(&self, machine_id: i64) -> BoxFuture<'_, AppResult<Option<ServerMachine>>> {
+        Box::pin(async move {
+            let machine: Option<ServerMachine> =
+                sqlx::query_as("SELECT * FROM v2_server_machine WHERE id = $1")
+                    .bind(machine_id)
+                    .fetch_optional(&self.db)
+                    .await?;
+            Ok(machine)
+        })
+    }
+
+    fn find_machine_node(
+        &self,
+        machine_id: i64,
+        node_id: i64,
+    ) -> BoxFuture<'_, AppResult<Option<Server>>> {
+        Box::pin(async move {
+            let server: Option<Server> = sqlx::query_as(
+                r#"
+                SELECT * FROM v2_server
+                WHERE id = $1
+                  AND machine_id = $2
+                  AND COALESCE(enabled, TRUE) = TRUE
+                "#,
+            )
+            .bind(node_id)
+            .bind(machine_id)
+            .fetch_optional(&self.db)
+            .await?;
+            Ok(server)
+        })
+    }
+
+    fn touch_machine_seen(&self, machine_id: i64) -> BoxFuture<'_, AppResult<()>> {
+        Box::pin(async move {
+            sqlx::query("UPDATE v2_server_machine SET last_seen_at = NOW() WHERE id = $1")
+                .bind(machine_id)
+                .execute(&self.db)
+                .await?;
+            Ok(())
+        })
+    }
+}
+
+/// Query parameters used by V1/V2 node endpoints (`/api/v1/server/UniProxy/*`, `/api/v2/server/*`).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct NodeAuthQuery {
+    pub token: Option<String>,
+    pub node_id: Option<String>,
+    pub node_type: Option<String>,
+    pub machine_id: Option<i64>,
+}
+
+/// Core authentication verifier powering all three extractor families:
+/// 1. `verify_user_bearer`: Stateless HS256 JWT or Sanctum SHA-256 session token
+/// 2. `verify_admin_bearer`: Enforces `is_admin == true`
+/// 3. `verify_node_v1` / `verify_node_v2`: Constant-time `server_token` or `machine_id` + `machine.token`
+#[derive(Clone)]
+pub struct AuthService {
+    repo: Arc<dyn AuthRepository>,
+    jwt: JwtManager,
+}
+
+impl AuthService {
+    pub fn new(repo: Arc<dyn AuthRepository>, jwt: JwtManager) -> Self {
+        Self { repo, jwt }
+    }
+
+    pub fn jwt(&self) -> &JwtManager {
+        &self.jwt
+    }
+
+    pub async fn invalidate_user(&self, user_id: i64) {
+        self.repo.invalidate_user(user_id).await;
+    }
+
+    /// Strips optional `Bearer ` prefix from an `Authorization` header or `auth_data` parameter.
+    pub fn extract_raw_token(header_or_param: &str) -> Option<&str> {
+        let trimmed = header_or_param.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let raw = trimmed
+            .strip_prefix("Bearer ")
+            .or_else(|| trimmed.strip_prefix("bearer "))
+            .unwrap_or(trimmed)
+            .trim();
+        if raw.is_empty() { None } else { Some(raw) }
+    }
+
+    /// Verifies a user credential (supports both 3-part HS256 JWT and Sanctum `<id>|<plain>` / `<plain>` tokens).
+    pub async fn verify_user_bearer(&self, raw_header: &str) -> AppResult<AuthenticatedUser> {
+        let token = Self::extract_raw_token(raw_header)
+            .ok_or_else(|| AppError::Forbidden("未登录或登陆已过期".to_string()))?;
+
+        // Branch 1: 3-segment JWT (`header.payload.signature`)
+        let user = if token.split('.').count() == 3 {
+            let claims = self
+                .jwt
+                .verify(token)
+                .map_err(|_| AppError::Forbidden("未登录或登陆已过期".to_string()))?;
+            if !self.repo.verify_jwt_session(claims.sub, claims.sid).await? {
+                return Err(AppError::Forbidden("未登录或登陆已过期".to_string()));
+            }
+            let mut found = self
+                .repo
+                .find_user_by_id(claims.sub)
+                .await?
+                .ok_or_else(|| AppError::Forbidden("未登录或登陆已过期".to_string()))?;
+            found.session_id = claims.sid;
+            found
+        } else {
+            // Branch 2: Laravel Sanctum personal access token (`<id>|<plain>` or `<plain>`)
+            let plain_part = token
+                .split_once('|')
+                .map(|(_, right)| right)
+                .unwrap_or(token);
+            let digest = sha256_hex(plain_part);
+            self.repo
+                .find_user_by_sanctum_hash(&digest)
+                .await?
+                .ok_or_else(|| AppError::Forbidden("未登录或登陆已过期".to_string()))?
+        };
+
+        if user.banned {
+            return Err(AppError::Forbidden("账号已被封禁".to_string()));
+        }
+
+        Ok(user)
+    }
+
+    /// Verifies an administrator credential (`App\Http\Middleware\Admin`).
+    pub async fn verify_admin_bearer(&self, raw_header: &str) -> AppResult<AdminPrincipal> {
+        let user = self
+            .verify_user_bearer(raw_header)
+            .await
+            .map_err(|_| AppError::Forbidden("Unauthorized".to_string()))?;
+
+        if !user.is_admin {
+            return Err(AppError::Forbidden("Unauthorized".to_string()));
+        }
+
+        Ok(AdminPrincipal(user))
+    }
+
+    /// Verifies V1 node request (`App\Http\Middleware\Server`).
+    pub async fn verify_node_v1(
+        &self,
+        query: &NodeAuthQuery,
+        route_default_type: Option<ServerType>,
+    ) -> AppResult<AuthenticatedNode> {
+        let provided_token = query
+            .token
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AppError::validation("token is required"))?;
+
+        let expected_token = self
+            .repo
+            .get_server_token()
+            .await?
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AppError::Unauthorized("Server token is not configured".to_string()))?;
+
+        if !constant_time_eq_str(provided_token, &expected_token) {
+            return Err(AppError::validation("Invalid token"));
+        }
+
+        let node_id = query
+            .node_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| AppError::validation("node_id is required"))?;
+
+        let resolved_type = match query.node_type.as_deref() {
+            Some(raw) => ServerType::parse_normalized(raw)?,
+            None => route_default_type,
+        };
+
+        let server = self
+            .repo
+            .find_server(node_id, resolved_type)
+            .await?
+            .ok_or_else(|| AppError::business(400, 400202, "Server does not exist"))?;
+
+        Ok(AuthenticatedNode {
+            auth_mode: NodeAuthMode::ServerTokenV1,
+            node: Some(server),
+            machine: None,
+        })
+    }
+
+    /// Verifies V2 node or managed machine request (`App\Http\Middleware\ServerV2`).
+    pub async fn verify_node_v2(
+        &self,
+        query: &NodeAuthQuery,
+        is_handshake: bool,
+    ) -> AppResult<AuthenticatedNode> {
+        if let Some(machine_id) = query.machine_id {
+            let provided_token = query
+                .token
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AppError::validation("token is required"))?;
+
+            let machine = self
+                .repo
+                .find_machine(machine_id)
+                .await?
+                .ok_or_else(|| {
+                    AppError::Unauthorized("Machine not found or invalid token".to_string())
+                })?;
+
+            if !constant_time_eq_str(provided_token, &machine.token) {
+                return Err(AppError::Unauthorized(
+                    "Machine not found or invalid token".to_string(),
+                ));
+            }
+
+            if !machine.is_active {
+                return Err(AppError::Forbidden("Machine is disabled".to_string()));
+            }
+
+            let node = match query.node_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw_id) => {
+                    let parsed_id = raw_id
+                        .parse::<i64>()
+                        .map_err(|_| AppError::validation("node_id must be an integer"))?;
+                    if parsed_id > 0 {
+                        let srv = self
+                            .repo
+                            .find_machine_node(machine.id, parsed_id)
+                            .await?
+                            .ok_or_else(|| {
+                                AppError::business(400, 400202, "Node not found on this machine")
+                            })?;
+                        Some(srv)
+                    } else {
+                        None
+                    }
+                }
+                None if is_handshake => None,
+                None => return Err(AppError::validation("node_id is required")),
+            };
+
+            let _ = self.repo.touch_machine_seen(machine.id).await;
+
+            return Ok(AuthenticatedNode {
+                auth_mode: NodeAuthMode::MachineTokenV2,
+                node,
+                machine: Some(machine),
+            });
+        }
+
+        // Standard V2 global `server_token` branch
+        let provided_token = query
+            .token
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AppError::validation("token is required"))?;
+
+        let expected_token = self
+            .repo
+            .get_server_token()
+            .await?
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AppError::Unauthorized("Server token is not configured".to_string()))?;
+
+        if !constant_time_eq_str(provided_token, &expected_token) {
+            return Err(AppError::validation("Invalid token"));
+        }
+
+        let node = match query.node_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(node_id) => {
+                let srv = self
+                    .repo
+                    .find_server(node_id, None)
+                    .await?
+                    .ok_or_else(|| AppError::business(400, 400202, "Server does not exist"))?;
+                Some(srv)
+            }
+            None if is_handshake => None,
+            None => return Err(AppError::validation("node_id is required")),
+        };
+
+        Ok(AuthenticatedNode {
+            auth_mode: NodeAuthMode::ServerTokenV2,
+            node,
+            machine: None,
+        })
+    }
+}

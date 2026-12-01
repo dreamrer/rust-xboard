@@ -1,0 +1,88 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/protocols",
+    "crates/api",
+    "crates/jobs",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+# Internal workspace crates
+xboard-core = { path = "crates/core" }
+xboard-protocols = { path = "crates/protocols" }
+xboard-jobs = { path = "crates/jobs" }
+
+# Stage 1: Core runtime, HTTP, PostgreSQL, JSON & structured logging
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "sync", "signal", "fs"] }
+axum = { version = "0.8.9", features = ["macros", "ws"] }
+tower = { version = "0.5.3", features = ["util", "limit"] }
+tower-http = { version = "0.7.1", features = ["trace", "timeout", "limit", "compression-gzip", "compression-zstd", "cors", "request-id", "catch-panic", "set-header"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "macros", "migrate", "chrono", "json", "uuid"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+
+# Stage 1 Infrastructure: Redis, multi-tier settings cache, password hashing & auth
+redis = { version = "1.8.3", features = ["tokio-comp", "connection-manager"] }
+arc-swap = "1.9.5"
+moka = { version = "0.12.16", features = ["future"] }
+bcrypt = "0.19.3"
+argon2 = "0.6.0"
+md-5 = "0.11.0"
+sha2 = "0.11.3"
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["rust_crypto"] }
+subtle = "2.6.1"
+hex = "0.4.3"
+
+# Stage 2 (Passport & Guest): HTTP client (Captcha), SMTP mailer, URL/IDNA & CSPRNG
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "form", "rustls"] }
+lettre = { version = "0.11.24", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder"] }
+url = { version = "2.5.9", features = ["serde"] }
+rand = "0.10.4"
+
+# Stage 3 (UniProxy Node Sync & WebSocket): Base64 SS2022 keys, SHA-1 ETag, DashMap WS registry
+base64 = "0.23.1"
+dashmap = "6.2.1"
+sha1 = "0.11.0"
+futures-util = "0.3.34"
+tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
+
+# Stage 4 (Client Subscription Protocols): Mihomo/Clash YAML & proxy-group regex matching
+serde-saphyr = "2.2.0"
+regex = "1.13.2"
+
+# Stage 5 (User Commerce & Payment Gateways): HMAC & Pure-Rust RSA2 (zero openssl-sys)
+hmac = "0.13.0"
+rsa = { version = "0.10.0", features = ["pkcs1v15"] }
+
+# Stage 6 (Background Cron Scheduler): tokio-cron-scheduler
+tokio-cron-scheduler = "0.15.1"
+
+# Security Hardening: Rate limiting & standard RFC 7748 X25519
+governor = "0.10.4"
+x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
+
+# Shared types, OpenAPI & error handling
+chrono = { version = "0.4.45", features = ["serde"] }
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
+thiserror = "2.0.21"
+anyhow = "1.0.105"
+dotenvy = "0.15.7"
+utoipa = { version = "6.0.0", features = ["axum_extras", "chrono", "uuid"] }
+utoipa-axum = "0.3.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+overflow-checks = true
+lto = "thin"
+codegen-units = 1
+panic = "abort"

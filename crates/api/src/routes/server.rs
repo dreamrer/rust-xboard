@@ -1,0 +1,585 @@
+use std::collections::{BTreeMap, HashMap};
+
+use axum::Json;
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{Query, State};
+use axum::http::header::{CONTENT_TYPE, ETAG, HOST, IF_NONE_MATCH};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use serde::Deserialize;
+use serde::Serialize;
+use serde_json::{Value, json};
+use sha1::{Digest, Sha1};
+use xboard_core::auth::AuthenticatedNode;
+use xboard_core::error::AppError;
+use xboard_core::services::server::{MachineStatusReport, NodeMergedReport, NodeStatusReport};
+
+use crate::extractors::{FlexibleBody, NodeAuthV1, NodeAuthV2};
+use crate::response::{ApiEnvelope, ApiError, ApiResult};
+use crate::state::AppState;
+
+/// Serializes `payload` to JSON, computes its lowercase SHA-1 digest (`sha1(json_encode($response))`),
+/// and returns `304 Not Modified` when `If-None-Match` contains the hash, or `200 OK` with `ETag: "<sha1>"`.
+fn json_with_sha1_etag<T: Serialize>(headers: &HeaderMap, payload: &T) -> ApiResult<Response> {
+    let bytes = serde_json::to_vec(payload)
+        .map_err(|err| ApiError(AppError::Internal(anyhow::anyhow!("JSON encode error: {err}"))))?;
+
+    let sha1_hex = hex::encode(Sha1::digest(&bytes));
+    let quoted_etag = format!("\"{sha1_hex}\"");
+    let etag_header = HeaderValue::from_str(&quoted_etag)
+        .unwrap_or_else(|_| HeaderValue::from_static("\"\""));
+
+    if let Some(if_none_match) = headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok())
+        && if_none_match.contains(&sha1_hex)
+    {
+        return Ok((StatusCode::NOT_MODIFIED, [(ETAG, etag_header)]).into_response());
+    }
+
+    Ok((
+        StatusCode::OK,
+        [
+            (CONTENT_TYPE, HeaderValue::from_static("application/json")),
+            (ETAG, etag_header),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+// =============================================================================
+// Shared UniProxy Core Handlers (used by both V1 `/server/UniProxy/*` and V2 `/server/*`)
+// =============================================================================
+
+async fn handle_uniproxy_config(
+    state: &AppState,
+    auth_node: &AuthenticatedNode,
+    headers: &HeaderMap,
+) -> ApiResult<Response> {
+    let node = auth_node.require_node()?;
+    let cfg = state
+        .server_node_service()?
+        .build_http_node_config(node)
+        .await?;
+    json_with_sha1_etag(headers, &cfg)
+}
+
+async fn handle_uniproxy_user(
+    state: &AppState,
+    auth_node: &AuthenticatedNode,
+    headers: &HeaderMap,
+) -> ApiResult<Response> {
+    let node = auth_node.require_node()?;
+    let svc = state.server_node_service()?;
+    svc.touch_node(node).await?;
+    let users = svc.get_available_users(node).await?;
+    let body = json!({ "users": users });
+    json_with_sha1_etag(headers, &body)
+}
+
+async fn handle_uniproxy_push(
+    state: &AppState,
+    auth_node: &AuthenticatedNode,
+    raw_body: Bytes,
+) -> ApiResult<Json<ApiEnvelope<bool>>> {
+    let node = auth_node.require_node()?;
+    let parsed: Value = serde_json::from_slice(&raw_body)
+        .map_err(|_| ApiError(AppError::validation("Invalid data format")))?;
+    let Some(obj) = parsed.as_object() else {
+        return Err(ApiError(AppError::validation("Invalid data format")));
+    };
+
+    let map: HashMap<String, Value> = obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    state.server_node_service()?.process_traffic(node, &map).await?;
+    Ok(ApiEnvelope::success(true))
+}
+
+async fn handle_uniproxy_alivelist(
+    state: &AppState,
+    auth_node: &AuthenticatedNode,
+) -> ApiResult<Response> {
+    let node = auth_node.require_node()?;
+    let alive = state.server_node_service()?.get_alive_list(node).await?;
+    // Note: `alive` is `BTreeMap<String, u32>`, so an empty map always serializes as `{}` (never `[]`)!
+    Ok(Json(json!({ "alive": alive })).into_response())
+}
+
+async fn handle_uniproxy_alive(
+    state: &AppState,
+    auth_node: &AuthenticatedNode,
+    raw_body: Bytes,
+) -> ApiResult<Response> {
+    let node = auth_node.require_node()?;
+    let Ok(alive_map) = serde_json::from_slice::<BTreeMap<String, Vec<String>>>(&raw_body) else {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Invalid online data" })),
+        )
+            .into_response());
+    };
+
+    state
+        .server_node_service()?
+        .process_alive(node, &alive_map)
+        .await?;
+    Ok(Json(json!({ "data": true })).into_response())
+}
+
+async fn handle_uniproxy_status(
+    state: &AppState,
+    auth_node: &AuthenticatedNode,
+    report: NodeStatusReport,
+) -> ApiResult<Response> {
+    let node = auth_node.require_node()?;
+    state
+        .server_node_service()?
+        .process_status(node, &report)
+        .await?;
+    Ok(Json(json!({
+        "data": true,
+        "code": 0,
+        "message": "success"
+    }))
+    .into_response())
+}
+
+// =============================================================================
+// V1 Route Handlers (`/api/v1/server/UniProxy/*` & legacy Tidalab routes)
+// =============================================================================
+
+async fn v1_config(
+    State(state): State<AppState>,
+    NodeAuthV1(node): NodeAuthV1,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    handle_uniproxy_config(&state, &node, &headers).await
+}
+
+async fn v1_user(
+    State(state): State<AppState>,
+    NodeAuthV1(node): NodeAuthV1,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    handle_uniproxy_user(&state, &node, &headers).await
+}
+
+async fn v1_push(
+    State(state): State<AppState>,
+    NodeAuthV1(node): NodeAuthV1,
+    body: Bytes,
+) -> ApiResult<Json<ApiEnvelope<bool>>> {
+    handle_uniproxy_push(&state, &node, body).await
+}
+
+async fn v1_alivelist(
+    State(state): State<AppState>,
+    NodeAuthV1(node): NodeAuthV1,
+) -> ApiResult<Response> {
+    handle_uniproxy_alivelist(&state, &node).await
+}
+
+async fn v1_alive(
+    State(state): State<AppState>,
+    NodeAuthV1(node): NodeAuthV1,
+    body: Bytes,
+) -> ApiResult<Response> {
+    handle_uniproxy_alive(&state, &node, body).await
+}
+
+async fn v1_status(
+    State(state): State<AppState>,
+    NodeAuthV1(node): NodeAuthV1,
+    FlexibleBody(report): FlexibleBody<NodeStatusReport>,
+) -> ApiResult<Response> {
+    handle_uniproxy_status(&state, &node, report).await
+}
+
+// Legacy Tidalab compatibility handlers (`ShadowsocksTidalabController` & `TrojanTidalabController`)
+#[derive(Debug, Deserialize)]
+struct TidalabTrafficItem {
+    user_id: i64,
+    u: i64,
+    d: i64,
+}
+
+async fn v1_ss_tidalab_user(
+    State(state): State<AppState>,
+    NodeAuthV1(auth_node): NodeAuthV1,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let node = auth_node.require_node()?;
+    let svc = state.server_node_service()?;
+    svc.touch_node(node).await?;
+    let users = svc.get_available_users(node).await?;
+    let cipher = node
+        .protocol_settings
+        .0
+        .get("cipher")
+        .cloned()
+        .unwrap_or(Value::Null);
+
+    let list: Vec<Value> = users
+        .into_iter()
+        .map(|u| {
+            json!({
+                "id": u.id,
+                "port": node.server_port,
+                "cipher": cipher,
+                "secret": u.uuid,
+            })
+        })
+        .collect();
+
+    let sha1_hex = hex::encode(Sha1::digest(serde_json::to_vec(&list).unwrap_or_default()));
+    let etag_header = HeaderValue::from_str(&format!("\"{sha1_hex}\""))
+        .unwrap_or_else(|_| HeaderValue::from_static("\"\""));
+    if let Some(inm) = headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok())
+        && inm.contains(&sha1_hex)
+    {
+        return Ok((StatusCode::NOT_MODIFIED, [(ETAG, etag_header)]).into_response());
+    }
+
+    Ok((
+        StatusCode::OK,
+        [(ETAG, etag_header)],
+        Json(json!({ "data": list })),
+    )
+        .into_response())
+}
+
+async fn v1_tidalab_submit(
+    State(state): State<AppState>,
+    NodeAuthV1(auth_node): NodeAuthV1,
+    FlexibleBody(items): FlexibleBody<Vec<TidalabTrafficItem>>,
+) -> ApiResult<Response> {
+    let node = auth_node.require_node()?;
+    let mut formatted = HashMap::with_capacity(items.len());
+    for item in items {
+        formatted.insert(item.user_id.to_string(), json!([item.u, item.d]));
+    }
+    state
+        .server_node_service()?
+        .process_traffic(node, &formatted)
+        .await?;
+    Ok(Json(json!({ "ret": 1, "msg": "ok" })).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+struct TrojanConfigQuery {
+    local_port: Option<i32>,
+}
+
+async fn v1_trojan_tidalab_config(
+    NodeAuthV1(auth_node): NodeAuthV1,
+    Query(q): Query<TrojanConfigQuery>,
+) -> ApiResult<Response> {
+    let node = auth_node.require_node()?;
+    if node.server_type != "trojan" {
+        return Err(ApiError(AppError::business(400, 400001, "节点不存在")));
+    }
+    let local_port = q
+        .local_port
+        .ok_or_else(|| ApiError(AppError::validation("本地端口不能为空")))?;
+    let sni = node
+        .protocol_settings
+        .0
+        .get("server_name")
+        .or_else(|| node.protocol_settings.0.pointer("/tls_settings/server_name"))
+        .and_then(Value::as_str)
+        .unwrap_or(&node.host);
+
+    let cfg = json!({
+        "run_type": "server",
+        "local_addr": "0.0.0.0",
+        "local_port": node.server_port,
+        "remote_addr": "www.taobao.com",
+        "remote_port": 80,
+        "password": [],
+        "ssl": {
+            "cert": "/root/.cert/server.crt",
+            "key": "/root/.cert/server.key",
+            "sni": sni,
+        },
+        "api": {
+            "enabled": true,
+            "api_addr": "127.0.0.1",
+            "api_port": local_port,
+        }
+    });
+    Ok(Json(cfg).into_response())
+}
+
+async fn v1_trojan_tidalab_user(
+    State(state): State<AppState>,
+    NodeAuthV1(auth_node): NodeAuthV1,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let node = auth_node.require_node()?;
+    if node.server_type != "trojan" {
+        return Err(ApiError(AppError::business(400, 400001, "节点不存在")));
+    }
+    let svc = state.server_node_service()?;
+    svc.touch_node(node).await?;
+    let users = svc.get_available_users(node).await?;
+    let list: Vec<Value> = users
+        .into_iter()
+        .map(|u| {
+            json!({
+                "id": u.id,
+                "speed_limit": u.speed_limit,
+                "device_limit": u.device_limit,
+                "trojan_user": { "password": u.uuid },
+            })
+        })
+        .collect();
+
+    let sha1_hex = hex::encode(Sha1::digest(serde_json::to_vec(&list).unwrap_or_default()));
+    let etag_header = HeaderValue::from_str(&format!("\"{sha1_hex}\""))
+        .unwrap_or_else(|_| HeaderValue::from_static("\"\""));
+    if let Some(inm) = headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok())
+        && inm.contains(&sha1_hex)
+    {
+        return Ok((StatusCode::NOT_MODIFIED, [(ETAG, etag_header)]).into_response());
+    }
+
+    Ok((
+        StatusCode::OK,
+        [(ETAG, etag_header)],
+        Json(json!({ "msg": "ok", "data": list })),
+    )
+        .into_response())
+}
+
+// =============================================================================
+// V2 Server & Machine Route Handlers (`/api/v2/server/*`)
+// =============================================================================
+
+async fn v2_handshake(
+    State(state): State<AppState>,
+    NodeAuthV2(_node): NodeAuthV2,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let svc = state.server_node_service()?;
+    if !svc.is_ws_enabled().await? {
+        return Ok(Json(json!({ "websocket": { "enabled": false } })).into_response());
+    }
+
+    let ws_url = match svc.custom_ws_url().await? {
+        Some(custom) => custom,
+        None => {
+            let is_https = headers
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|p| p.eq_ignore_ascii_case("https"));
+            let scheme = if is_https { "wss" } else { "ws" };
+            let host = headers
+                .get(HOST)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("127.0.0.1:7001");
+            format!("{scheme}://{host}/ws")
+        }
+    };
+
+    Ok(Json(json!({
+        "websocket": {
+            "enabled": true,
+            "ws_url": ws_url,
+        }
+    }))
+    .into_response())
+}
+
+async fn v2_report(
+    State(state): State<AppState>,
+    NodeAuthV2(auth_node): NodeAuthV2,
+    FlexibleBody(payload): FlexibleBody<NodeMergedReport>,
+) -> ApiResult<Response> {
+    let node = auth_node.require_node()?;
+    let svc = state.server_node_service()?;
+    svc.touch_node(node).await?;
+
+    if let Some(ref traffic) = payload.traffic
+        && !traffic.is_empty()
+    {
+        let raw_map: HashMap<String, Value> = traffic
+            .iter()
+            .map(|(uid, pair)| (uid.clone(), json!(pair)))
+            .collect();
+        svc.process_traffic(node, &raw_map).await?;
+    }
+
+    if let Some(ref alive) = payload.alive
+        && !alive.is_empty()
+    {
+        svc.process_alive(node, alive).await?;
+    }
+
+    if let Some(ref online) = payload.online
+        && !online.is_empty()
+    {
+        svc.process_online(node, online).await?;
+    }
+
+    if let Some(ref status) = payload.status {
+        svc.process_status(node, status).await?;
+    }
+
+    if let Some(ref metrics) = payload.metrics
+        && !metrics.is_empty()
+    {
+        svc.update_metrics(node, metrics).await?;
+    }
+
+    Ok(Json(json!({ "data": true })).into_response())
+}
+
+async fn v2_config(
+    State(state): State<AppState>,
+    NodeAuthV2(node): NodeAuthV2,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    handle_uniproxy_config(&state, &node, &headers).await
+}
+
+async fn v2_user(
+    State(state): State<AppState>,
+    NodeAuthV2(node): NodeAuthV2,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    handle_uniproxy_user(&state, &node, &headers).await
+}
+
+async fn v2_push(
+    State(state): State<AppState>,
+    NodeAuthV2(node): NodeAuthV2,
+    body: Bytes,
+) -> ApiResult<Json<ApiEnvelope<bool>>> {
+    handle_uniproxy_push(&state, &node, body).await
+}
+
+async fn v2_alivelist(
+    State(state): State<AppState>,
+    NodeAuthV2(node): NodeAuthV2,
+) -> ApiResult<Response> {
+    handle_uniproxy_alivelist(&state, &node).await
+}
+
+async fn v2_alive(
+    State(state): State<AppState>,
+    NodeAuthV2(node): NodeAuthV2,
+    body: Bytes,
+) -> ApiResult<Response> {
+    handle_uniproxy_alive(&state, &node, body).await
+}
+
+async fn v2_status(
+    State(state): State<AppState>,
+    NodeAuthV2(node): NodeAuthV2,
+    FlexibleBody(report): FlexibleBody<NodeStatusReport>,
+) -> ApiResult<Response> {
+    handle_uniproxy_status(&state, &node, report).await
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct MachineCredsQuery {
+    machine_id: Option<i64>,
+    token: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct MachineNodesBody {
+    machine_id: Option<i64>,
+    token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MachineStatusBody {
+    machine_id: Option<i64>,
+    token: Option<String>,
+    #[serde(flatten)]
+    report: MachineStatusReport,
+}
+
+async fn v2_machine_nodes(
+    State(state): State<AppState>,
+    Query(q): Query<MachineCredsQuery>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let body_creds = if body.is_empty() {
+        MachineNodesBody::default()
+    } else {
+        serde_json::from_slice::<MachineNodesBody>(&body).unwrap_or_default()
+    };
+    let machine_id = q
+        .machine_id
+        .or(body_creds.machine_id)
+        .ok_or_else(|| ApiError(AppError::validation("machine_id is required")))?;
+    let token = q
+        .token
+        .or(body_creds.token)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError(AppError::validation("token is required")))?;
+
+    let (nodes, base_config) = state
+        .server_node_service()?
+        .list_machine_node_briefs(machine_id, &token)
+        .await?;
+    Ok(Json(json!({
+        "nodes": nodes,
+        "base_config": base_config,
+    }))
+    .into_response())
+}
+
+async fn v2_machine_status(
+    State(state): State<AppState>,
+    Query(q): Query<MachineCredsQuery>,
+    FlexibleBody(payload): FlexibleBody<MachineStatusBody>,
+) -> ApiResult<Response> {
+    let machine_id = q
+        .machine_id
+        .or(payload.machine_id)
+        .ok_or_else(|| ApiError(AppError::validation("machine_id is required")))?;
+    let token = q
+        .token
+        .or(payload.token)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError(AppError::validation("token is required")))?;
+
+    state
+        .server_node_service()?
+        .report_machine_status(machine_id, &token, &payload.report)
+        .await?;
+    Ok(Json(json!({ "data": true })).into_response())
+}
+
+/// Builds all V1 (`/api/v1/server/*`) and V2 (`/api/v2/server/*`) node & machine routes.
+pub fn server_router() -> Router<AppState> {
+    Router::new()
+        // V1 UniProxy endpoints
+        .route("/api/v1/server/UniProxy/config", get(v1_config))
+        .route("/api/v1/server/UniProxy/user", get(v1_user))
+        .route("/api/v1/server/UniProxy/push", post(v1_push))
+        .route("/api/v1/server/UniProxy/alive", post(v1_alive))
+        .route("/api/v1/server/UniProxy/alivelist", get(v1_alivelist))
+        .route("/api/v1/server/UniProxy/status", post(v1_status))
+        // V1 Legacy Tidalab compatibility endpoints
+        .route("/api/v1/server/ShadowsocksTidalab/user", get(v1_ss_tidalab_user))
+        .route("/api/v1/server/ShadowsocksTidalab/submit", post(v1_tidalab_submit))
+        .route("/api/v1/server/TrojanTidalab/config", get(v1_trojan_tidalab_config))
+        .route("/api/v1/server/TrojanTidalab/user", get(v1_trojan_tidalab_user))
+        .route("/api/v1/server/TrojanTidalab/submit", post(v1_tidalab_submit))
+        // V2 Server endpoints
+        .route("/api/v2/server/handshake", get(v2_handshake).post(v2_handshake))
+        .route("/api/v2/server/report", post(v2_report))
+        .route("/api/v2/server/config", get(v2_config))
+        .route("/api/v2/server/user", get(v2_user))
+        .route("/api/v2/server/push", post(v2_push))
+        .route("/api/v2/server/alive", post(v2_alive))
+        .route("/api/v2/server/alivelist", get(v2_alivelist))
+        .route("/api/v2/server/status", post(v2_status))
+        // V2 Machine endpoints
+        .route("/api/v2/server/machine/nodes", post(v2_machine_nodes))
+        .route("/api/v2/server/machine/status", post(v2_machine_status))
+}

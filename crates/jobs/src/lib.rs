@@ -1,0 +1,1204 @@
+pub mod lock;
+pub mod metrics;
+pub mod queue;
+pub mod tasks;
+
+use std::sync::Arc;
+
+use chrono::Utc;
+use tokio_cron_scheduler::{Job, JobScheduler};
+use tracing::{error, info};
+use xboard_core::CoreContext;
+
+use crate::lock::{DistributedLock, RedisDistributedLock};
+use crate::metrics::JobMetricsRegistry;
+use crate::queue::{JobDispatcher, JobExecutorDeps, JobWorkerPool};
+use crate::tasks::{PgRedisJobMaintenanceStore, ScheduledTasks};
+
+/// Production cron scheduler + async worker runtime backed by `tokio-cron-scheduler`
+/// and Redis distributed locks (`onOneServer` + `withoutOverlapping`).
+pub struct JobRunner {
+    ctx: CoreContext,
+    metrics: Arc<JobMetricsRegistry>,
+    tasks: Arc<ScheduledTasks>,
+    scheduler: Option<JobScheduler>,
+    dispatcher: Option<JobDispatcher>,
+    worker_pool: Option<JobWorkerPool>,
+}
+
+impl JobRunner {
+    pub fn new(ctx: CoreContext) -> Self {
+        let metrics = Arc::new(JobMetricsRegistry::new());
+        let lock: Arc<dyn DistributedLock> = Arc::new(RedisDistributedLock::new(ctx.redis.clone()));
+        let store = Arc::new(PgRedisJobMaintenanceStore::new(
+            ctx.db.clone(),
+            ctx.redis.clone(),
+        ));
+        let tasks = Arc::new(ScheduledTasks::new(
+            lock,
+            store,
+            ctx.settings.clone(),
+            ctx.mail.clone(),
+            ctx.telegram.clone(),
+            ctx.admin_ops.clone(),
+            ctx.stats.clone(),
+            ctx.traffic_reset_admin.clone(),
+            ctx.node_registry.clone(),
+            Arc::clone(&metrics),
+        ));
+
+        Self {
+            ctx,
+            metrics,
+            tasks,
+            scheduler: None,
+            dispatcher: None,
+            worker_pool: None,
+        }
+    }
+
+    pub fn context(&self) -> &CoreContext {
+        &self.ctx
+    }
+
+    pub fn metrics(&self) -> Arc<JobMetricsRegistry> {
+        Arc::clone(&self.metrics)
+    }
+
+    pub fn tasks(&self) -> Arc<ScheduledTasks> {
+        Arc::clone(&self.tasks)
+    }
+
+    pub fn dispatcher(&self) -> Option<JobDispatcher> {
+        self.dispatcher.clone()
+    }
+
+    pub fn log_ready(&self) {
+        info!("xboard-jobs runtime initialized and ready for scheduled tasks");
+    }
+
+    /// Starts the async worker pool and registers + launches all 10 periodic cron jobs.
+    pub async fn start(&mut self) -> anyhow::Result<()> {
+        if self.scheduler.is_some() {
+            return Ok(());
+        }
+
+        let deps = JobExecutorDeps {
+            admin_ops: self.ctx.admin_ops.clone(),
+            orders: Some(self.ctx.orders.clone()),
+            mail: self.ctx.mail.clone(),
+            telegram: self.ctx.telegram.clone(),
+            node_registry: self.ctx.node_registry.clone(),
+            server_node: Some(self.ctx.server_node.clone()),
+            stats: self.ctx.stats.clone(),
+        };
+        let (dispatcher, pool) = JobDispatcher::spawn(deps, Arc::clone(&self.metrics), 1024, 4, 3);
+        self.dispatcher = Some(dispatcher);
+        self.worker_pool = Some(pool);
+
+        let sched = build_cron_scheduler(Arc::clone(&self.tasks)).await?;
+        sched.start().await?;
+        self.metrics.mark_scheduler_started();
+        self.tasks.touch_heartbeat(Utc::now()).await;
+        self.scheduler = Some(sched);
+
+        info!("xboard-jobs cron scheduler and async worker pool started");
+        Ok(())
+    }
+
+    /// Gracefully stops the cron scheduler and aborts idle workers.
+    pub async fn shutdown(&mut self) -> anyhow::Result<()> {
+        if let Some(mut sched) = self.scheduler.take() {
+            sched.shutdown().await?;
+        }
+        self.dispatcher.take();
+        if let Some(pool) = self.worker_pool.take() {
+            pool.abort_all();
+        }
+        self.metrics.mark_shutdown();
+        info!("xboard-jobs scheduler and worker pool stopped");
+        Ok(())
+    }
+}
+
+/// Builds a `tokio_cron_scheduler::JobScheduler` containing all 10 Xboard periodic jobs
+/// plus the 1-minute scheduler heartbeat.
+pub async fn build_cron_scheduler(tasks: Arc<ScheduledTasks>) -> anyhow::Result<JobScheduler> {
+    let sched = JobScheduler::new().await?;
+
+    // Heartbeat every minute (`SCHEDULE_LAST_CHECK_AT`)
+    {
+        let t = Arc::clone(&tasks);
+        sched
+            .add(Job::new_async("0 * * * * *", move |_id, _l| {
+                let t = Arc::clone(&t);
+                Box::pin(async move {
+                    t.touch_heartbeat(Utc::now()).await;
+                })
+            })?)
+            .await?;
+    }
+
+    // 1. check:order — every minute
+    {
+        let t = Arc::clone(&tasks);
+        sched
+            .add(Job::new_async("0 * * * * *", move |_id, _l| {
+                let t = Arc::clone(&t);
+                Box::pin(async move {
+                    if let Err(err) = t.run_check_order(Utc::now()).await {
+                        error!(error = %err, "check:order failed");
+                    }
+                })
+            })?)
+            .await?;
+    }
+
+    // 2. check:commission — every minute
+    {
+        let t = Arc::clone(&tasks);
+        sched
+            .add(Job::new_async("0 * * * * *", move |_id, _l| {
+                let t = Arc::clone(&t);
+                Box::pin(async move {
+                    if let Err(err) = t.run_check_commission(Utc::now()).await {
+                        error!(error = %err, "check:commission failed");
+                    }
+                })
+            })?)
+            .await?;
+    }
+
+    // 3. check:ticket — every minute
+    {
+        let t = Arc::clone(&tasks);
+        sched
+            .add(Job::new_async("0 * * * * *", move |_id, _l| {
+                let t = Arc::clone(&t);
+                Box::pin(async move {
+                    if let Err(err) = t.run_check_ticket(Utc::now()).await {
+                        error!(error = %err, "check:ticket failed");
+                    }
+                })
+            })?)
+            .await?;
+    }
+
+    // 4. check:traffic-exceeded — every minute
+    {
+        let t = Arc::clone(&tasks);
+        sched
+            .add(Job::new_async("0 * * * * *", move |_id, _l| {
+                let t = Arc::clone(&t);
+                Box::pin(async move {
+                    if let Err(err) = t.run_check_traffic_exceeded().await {
+                        error!(error = %err, "check:traffic-exceeded failed");
+                    }
+                })
+            })?)
+            .await?;
+    }
+
+    // 5. reset:traffic — every minute
+    {
+        let t = Arc::clone(&tasks);
+        sched
+            .add(Job::new_async("0 * * * * *", move |_id, _l| {
+                let t = Arc::clone(&t);
+                Box::pin(async move {
+                    if let Err(err) = t.run_reset_traffic(Utc::now()).await {
+                        error!(error = %err, "reset:traffic failed");
+                    }
+                })
+            })?)
+            .await?;
+    }
+
+    // 6. cleanup:online-status — every 5 minutes
+    {
+        let t = Arc::clone(&tasks);
+        sched
+            .add(Job::new_async("0 */5 * * * *", move |_id, _l| {
+                let t = Arc::clone(&t);
+                Box::pin(async move {
+                    if let Err(err) = t.run_cleanup_online_status(Utc::now()).await {
+                        error!(error = %err, "cleanup:online-status failed");
+                    }
+                })
+            })?)
+            .await?;
+    }
+
+    // 7. xboard:statistics — daily 00:10 UTC
+    {
+        let t = Arc::clone(&tasks);
+        sched
+            .add(Job::new_async("0 10 0 * * *", move |_id, _l| {
+                let t = Arc::clone(&t);
+                Box::pin(async move {
+                    if let Err(err) = t.run_daily_statistics(Utc::now()).await {
+                        error!(error = %err, "xboard:statistics failed");
+                    }
+                })
+            })?)
+            .await?;
+    }
+
+    // 8. send:remindMail — daily 11:30 UTC
+    {
+        let t = Arc::clone(&tasks);
+        sched
+            .add(Job::new_async("0 30 11 * * *", move |_id, _l| {
+                let t = Arc::clone(&t);
+                Box::pin(async move {
+                    if let Err(err) = t.run_send_remind(Utc::now()).await {
+                        error!(error = %err, "send:remindMail failed");
+                    }
+                })
+            })?)
+            .await?;
+    }
+
+    // 9. reset:log — daily 00:00 UTC
+    {
+        let t = Arc::clone(&tasks);
+        sched
+            .add(Job::new_async("0 0 0 * * *", move |_id, _l| {
+                let t = Arc::clone(&t);
+                Box::pin(async move {
+                    if let Err(err) = t.run_reset_log(Utc::now()).await {
+                        error!(error = %err, "reset:log failed");
+                    }
+                })
+            })?)
+            .await?;
+    }
+
+    // 10. check:server — every 5 minutes
+    {
+        let t = Arc::clone(&tasks);
+        sched
+            .add(Job::new_async("0 */5 * * * *", move |_id, _l| {
+                let t = Arc::clone(&t);
+                Box::pin(async move {
+                    if let Err(err) = t.run_check_server(Utc::now()).await {
+                        error!(error = %err, "check:server failed");
+                    }
+                })
+            })?)
+            .await?;
+    }
+
+    Ok(sched)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{Arc, Mutex};
+
+    use chrono::{DateTime, Duration, Utc};
+    use serde_json::{Value, json};
+    use tokio::sync::mpsc;
+    use uuid::Uuid;
+    use xboard_core::error::{AppError, AppResult};
+    use xboard_core::models::{Order, Plan, Stat, StatUser, Ticket, TicketMessage, TrafficResetLog, User};
+    use xboard_core::services::admin::dto::FailedJobsQuery;
+    use xboard_core::services::admin::store::SystemMetricsProvider;
+    use xboard_core::services::admin_ops::{
+        AdminOpsService, AdminOpsStore, CommissionPayoutEntry, NewAssignedOrder,
+    };
+    use xboard_core::services::mail::{CustomMailTemplate, MailService, MailStore, MailTransport};
+    use xboard_core::services::node_registry::NodeRegistry;
+    use xboard_core::services::statistical::{
+        DailyStatAggregate, DashboardAggregateSnapshot, ServerRankItemDto, StatisticalService,
+        StatisticalStore,
+    };
+    use xboard_core::services::telegram::{
+        TelegramBotCommand, TelegramBotInfo, TelegramService, TelegramStore, TelegramTransport,
+    };
+    use xboard_core::services::traffic_reset_admin::{
+        NewTrafficResetLog, TrafficResetLogFilter, TrafficResetLogRowWithEmail,
+        TrafficResetService as AdminTrafficResetService, TrafficResetStatsDto, TrafficResetStore,
+    };
+    use xboard_core::settings::{SettingService, SettingStore};
+
+    use crate::build_cron_scheduler;
+    use crate::lock::{DistributedLock, InMemoryDistributedLock};
+    use crate::metrics::JobMetricsRegistry;
+    use crate::queue::{AsyncJob, JobDispatcher, JobExecutorDeps};
+    use crate::tasks::{
+        BoxFuture, JobMaintenanceStore, LogCleanupSummary, OfflineServerInfo, RemindUser,
+        ScheduledTasks, TrafficExceededUser,
+    };
+
+    #[derive(Default)]
+    struct MockMailTransport {
+        sent: Mutex<Vec<(String, String)>>,
+    }
+
+    impl MailTransport for MockMailTransport {
+        fn send_html<'a>(
+            &'a self,
+            to_email: &'a str,
+            subject: &'a str,
+            _html_body: &'a str,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            let to = to_email.to_string();
+            let subj = subject.to_string();
+            Box::pin(async move {
+                self.sent.lock().unwrap().push((to, subj));
+                Ok(())
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct MockMailStore;
+
+    impl MailStore for MockMailStore {
+        fn get_custom_template(
+            &self,
+            _template_name: &str,
+        ) -> BoxFuture<'_, AppResult<Option<CustomMailTemplate>>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn record_mail_log<'a>(
+            &'a self,
+            _email: &'a str,
+            _subject: &'a str,
+            _template_name: &'a str,
+            _error: Option<&'a str>,
+        ) -> BoxFuture<'a, AppResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct MockSettingStore {
+        entries: Mutex<HashMap<String, Option<String>>>,
+    }
+
+    impl MockSettingStore {
+        fn new(entries: HashMap<String, String>) -> Self {
+            let map = entries
+                .into_iter()
+                .map(|(k, v)| (k.to_ascii_lowercase(), Some(v)))
+                .collect();
+            Self {
+                entries: Mutex::new(map),
+            }
+        }
+    }
+
+    impl SettingStore for MockSettingStore {
+        fn load_from_cache(&self) -> BoxFuture<'_, AppResult<Option<HashMap<String, String>>>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn save_to_cache(&self, _raw: &HashMap<String, String>) -> BoxFuture<'_, AppResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn invalidate_cache(&self) -> BoxFuture<'_, AppResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn load_all_from_db(&self) -> BoxFuture<'_, AppResult<HashMap<String, Option<String>>>> {
+            let map = self.entries.lock().unwrap().clone();
+            Box::pin(async move { Ok(map) })
+        }
+
+        fn upsert_entries(
+            &self,
+            entries: &[(String, Option<String>)],
+        ) -> BoxFuture<'_, AppResult<()>> {
+            let mut map = self.entries.lock().unwrap();
+            for (k, v) in entries {
+                map.insert(k.to_ascii_lowercase(), v.clone());
+            }
+            Box::pin(async { Ok(()) })
+        }
+
+        fn delete_entry(&self, name: &str) -> BoxFuture<'_, AppResult<()>> {
+            self.entries
+                .lock()
+                .unwrap()
+                .remove(&name.to_ascii_lowercase());
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[derive(Default)]
+    struct MockTelegramTransport {
+        messages: Mutex<Vec<(i64, String)>>,
+    }
+
+    impl TelegramTransport for MockTelegramTransport {
+        fn get_me<'a>(&'a self, _bot_token: &'a str) -> BoxFuture<'a, AppResult<TelegramBotInfo>> {
+            Box::pin(async {
+                Ok(TelegramBotInfo {
+                    id: 12345,
+                    username: "xboard_test_bot".into(),
+                    first_name: Some("XBoard".into()),
+                })
+            })
+        }
+
+        fn set_webhook<'a>(
+            &'a self,
+            _bot_token: &'a str,
+            _webhook_url: &'a str,
+        ) -> BoxFuture<'a, AppResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn set_my_commands<'a>(
+            &'a self,
+            _bot_token: &'a str,
+            _commands: &'a [TelegramBotCommand],
+        ) -> BoxFuture<'a, AppResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn send_message<'a>(
+            &'a self,
+            _bot_token: &'a str,
+            chat_id: i64,
+            text: &'a str,
+            _parse_mode: Option<&'a str>,
+        ) -> BoxFuture<'a, AppResult<()>> {
+            let txt = text.to_string();
+            Box::pin(async move {
+                self.messages.lock().unwrap().push((chat_id, txt));
+                Ok(())
+            })
+        }
+
+        fn approve_chat_join_request<'a>(
+            &'a self,
+            _bot_token: &'a str,
+            _chat_id: i64,
+            _user_id: i64,
+        ) -> BoxFuture<'a, AppResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn decline_chat_join_request<'a>(
+            &'a self,
+            _bot_token: &'a str,
+            _chat_id: i64,
+            _user_id: i64,
+        ) -> BoxFuture<'a, AppResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[derive(Default)]
+    struct MockTelegramStore {
+        admin_tg_ids: Mutex<Vec<i64>>,
+    }
+
+    impl TelegramStore for MockTelegramStore {
+        fn find_user_by_telegram_id(&self, _tg_id: i64) -> BoxFuture<'_, AppResult<Option<User>>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn find_user_by_token(&self, _token: &str) -> BoxFuture<'_, AppResult<Option<User>>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn set_user_telegram_id(
+            &self,
+            _user_id: i64,
+            _tg_id: Option<i64>,
+        ) -> BoxFuture<'_, AppResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn list_admin_telegram_ids(
+            &self,
+            _include_staff: bool,
+        ) -> BoxFuture<'_, AppResult<Vec<i64>>> {
+            let ids = self.admin_tg_ids.lock().unwrap().clone();
+            Box::pin(async move { Ok(ids) })
+        }
+
+        fn find_plan_by_id(&self, _plan_id: i64) -> BoxFuture<'_, AppResult<Option<Plan>>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn load_plugin_config(&self, _code: &str) -> BoxFuture<'_, AppResult<Option<Value>>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    #[derive(Default)]
+    struct MockAdminOpsStore {
+        stale_tickets_closed: Mutex<u64>,
+    }
+
+    impl AdminOpsStore for MockAdminOpsStore {
+        fn find_order_by_trade_no(
+            &self,
+            _trade_no: &str,
+        ) -> BoxFuture<'_, AppResult<Option<Order>>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn find_user_by_email(
+            &self,
+            _normalized_email: &str,
+        ) -> BoxFuture<'_, AppResult<Option<User>>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn find_user_by_id(&self, _user_id: i64) -> BoxFuture<'_, AppResult<Option<User>>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn find_plan_by_id(&self, _plan_id: i64) -> BoxFuture<'_, AppResult<Option<Plan>>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn has_incomplete_order(&self, _user_id: i64) -> BoxFuture<'_, AppResult<bool>> {
+            Box::pin(async { Ok(false) })
+        }
+
+        fn has_valid_paid_order(&self, _user_id: i64) -> BoxFuture<'_, AppResult<bool>> {
+            Box::pin(async { Ok(false) })
+        }
+
+        fn insert_assigned_order(&self, _spec: &NewAssignedOrder) -> BoxFuture<'_, AppResult<Order>> {
+            Box::pin(async { Err(AppError::NotFound("mock".into())) })
+        }
+
+        fn mark_order_processing_tx(
+            &self,
+            _trade_no: &str,
+            _callback_no: &str,
+            _paid_at: DateTime<Utc>,
+        ) -> BoxFuture<'_, AppResult<Option<Order>>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn open_order_tx(
+            &self,
+            _trade_no: &str,
+            _now: DateTime<Utc>,
+            _sys_reset_method: i16,
+        ) -> BoxFuture<'_, AppResult<Option<(Order, User, Plan, bool)>>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn cancel_order_tx(&self, _trade_no: &str) -> BoxFuture<'_, AppResult<bool>> {
+            Box::pin(async { Ok(true) })
+        }
+
+        fn list_open_or_pending_orders(&self, _limit: i64) -> BoxFuture<'_, AppResult<Vec<Order>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn promote_due_commissions(&self, _cutoff: DateTime<Utc>) -> BoxFuture<'_, AppResult<u64>> {
+            Box::pin(async { Ok(1) })
+        }
+
+        fn list_issuing_commission_orders(
+            &self,
+            _limit: i64,
+        ) -> BoxFuture<'_, AppResult<Vec<Order>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn settle_single_order_commission_tx(
+            &self,
+            _order_id: i64,
+            _payouts: &[CommissionPayoutEntry],
+            _credit_to_balance: bool,
+        ) -> BoxFuture<'_, AppResult<i64>> {
+            Box::pin(async { Ok(0) })
+        }
+
+        fn find_ticket(&self, _ticket_id: i64) -> BoxFuture<'_, AppResult<Option<Ticket>>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn add_ticket_reply_tx(
+            &self,
+            _ticket_id: i64,
+            _replier_user_id: i64,
+            _message: &str,
+            _is_admin_reply: bool,
+        ) -> BoxFuture<'_, AppResult<(Ticket, TicketMessage)>> {
+            Box::pin(async { Err(AppError::NotFound("mock".into())) })
+        }
+
+        fn close_ticket_admin(&self, _ticket_id: i64) -> BoxFuture<'_, AppResult<bool>> {
+            Box::pin(async { Ok(true) })
+        }
+
+        fn close_stale_replied_tickets(
+            &self,
+            _cutoff: DateTime<Utc>,
+        ) -> BoxFuture<'_, AppResult<u64>> {
+            *self.stale_tickets_closed.lock().unwrap() += 2;
+            Box::pin(async { Ok(2) })
+        }
+
+        fn acquire_ticket_email_throttle(&self, _user_id: i64) -> BoxFuture<'_, AppResult<bool>> {
+            Box::pin(async { Ok(false) })
+        }
+    }
+
+    #[derive(Default)]
+    struct MockStatStore {
+        daily_upserts: Mutex<Vec<DateTime<Utc>>>,
+    }
+
+    impl StatisticalStore for MockStatStore {
+        fn load_dashboard_snapshot(
+            &self,
+            _now: DateTime<Utc>,
+        ) -> BoxFuture<'_, AppResult<DashboardAggregateSnapshot>> {
+            Box::pin(async { Ok(DashboardAggregateSnapshot::default()) })
+        }
+
+        fn list_daily_stats(
+            &self,
+            _start_at: Option<DateTime<Utc>>,
+            _end_at: Option<DateTime<Utc>>,
+        ) -> BoxFuture<'_, AppResult<Vec<Stat>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn list_server_rank(
+            &self,
+            _start_at: DateTime<Utc>,
+            _end_at: DateTime<Utc>,
+            _limit: i64,
+        ) -> BoxFuture<'_, AppResult<Vec<ServerRankItemDto>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn paginate_stat_user(
+            &self,
+            _user_id: i64,
+            _page: i64,
+            _page_size: i64,
+        ) -> BoxFuture<'_, AppResult<(Vec<StatUser>, i64)>> {
+            Box::pin(async { Ok((Vec::new(), 0)) })
+        }
+
+        fn list_user_consumption_rank(
+            &self,
+            _start_at: DateTime<Utc>,
+            _end_at: DateTime<Utc>,
+            _limit: i64,
+        ) -> BoxFuture<'_, AppResult<Vec<Value>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn list_invite_rank(
+            &self,
+            _start_at: DateTime<Utc>,
+            _end_at: DateTime<Utc>,
+            _limit: i64,
+        ) -> BoxFuture<'_, AppResult<Vec<Value>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn load_traffic_rank(
+            &self,
+            _is_node: bool,
+            _start_at: DateTime<Utc>,
+            _end_at: DateTime<Utc>,
+            _prev_start_at: DateTime<Utc>,
+            _prev_end_at: DateTime<Utc>,
+            _limit: i64,
+        ) -> BoxFuture<'_, AppResult<Vec<(i64, String, i64, i64)>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn aggregate_daily_stat(
+            &self,
+            start_at: DateTime<Utc>,
+            _end_at: DateTime<Utc>,
+        ) -> BoxFuture<'_, AppResult<DailyStatAggregate>> {
+            Box::pin(async move {
+                Ok(DailyStatAggregate {
+                    record_at: start_at,
+                    ..DailyStatAggregate::default()
+                })
+            })
+        }
+
+        fn upsert_daily_stat(&self, stat: &DailyStatAggregate) -> BoxFuture<'_, AppResult<()>> {
+            self.daily_upserts.lock().unwrap().push(stat.record_at);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[derive(Default)]
+    struct MockTrafficResetStore;
+
+    impl TrafficResetStore for MockTrafficResetStore {
+        fn find_user_and_plan(
+            &self,
+            _user_id: i64,
+        ) -> BoxFuture<'_, AppResult<Option<(User, Option<Plan>)>>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn list_due_users(
+            &self,
+            _now: DateTime<Utc>,
+            _after_user_id: i64,
+            _limit: i64,
+        ) -> BoxFuture<'_, AppResult<Vec<(User, Option<Plan>)>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn apply_reset_tx(
+            &self,
+            _user_id: i64,
+            _now: DateTime<Utc>,
+            _next_reset_at: Option<DateTime<Utc>>,
+            _log: NewTrafficResetLog,
+        ) -> BoxFuture<'_, AppResult<User>> {
+            Box::pin(async { Err(AppError::NotFound("mock".into())) })
+        }
+
+        fn clear_user_cache(&self, _user_id: i64, _token: &str) -> BoxFuture<'_, AppResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn query_logs(
+            &self,
+            _filter: &TrafficResetLogFilter,
+        ) -> BoxFuture<'_, AppResult<(Vec<TrafficResetLogRowWithEmail>, i64)>> {
+            Box::pin(async { Ok((Vec::new(), 0)) })
+        }
+
+        fn count_stats_since(
+            &self,
+            _since: DateTime<Utc>,
+        ) -> BoxFuture<'_, AppResult<TrafficResetStatsDto>> {
+            Box::pin(async {
+                Ok(TrafficResetStatsDto {
+                    total_resets: 0,
+                    auto_resets: 0,
+                    manual_resets: 0,
+                    cron_resets: 0,
+                })
+            })
+        }
+
+        fn list_user_history(
+            &self,
+            _user_id: i64,
+            _limit: i64,
+        ) -> BoxFuture<'_, AppResult<Vec<TrafficResetLog>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    #[derive(Default)]
+    struct MockMaintenanceStore {
+        pending_exceeded: Mutex<Vec<i64>>,
+        exceeded_users: Mutex<Vec<TrafficExceededUser>>,
+        group_servers: Mutex<HashMap<i64, Vec<i64>>>,
+        expiring_users: Mutex<Vec<RemindUser>>,
+        traffic_users: Mutex<Vec<RemindUser>>,
+        reminded_set: Mutex<HashSet<i64>>,
+        offline_servers: Mutex<Vec<OfflineServerInfo>>,
+        heartbeat_ts: Mutex<Option<i64>>,
+    }
+
+    impl JobMaintenanceStore for MockMaintenanceStore {
+        fn pop_pending_traffic_exceeded_users(
+            &self,
+            _limit: usize,
+        ) -> BoxFuture<'_, AppResult<Vec<i64>>> {
+            let mut guard = self.pending_exceeded.lock().unwrap();
+            let ids = std::mem::take(&mut *guard);
+            Box::pin(async move { Ok(ids) })
+        }
+
+        fn find_traffic_exceeded_users(
+            &self,
+            user_ids: &[i64],
+        ) -> BoxFuture<'_, AppResult<Vec<TrafficExceededUser>>> {
+            let set: HashSet<i64> = user_ids.iter().copied().collect();
+            let found: Vec<_> = self
+                .exceeded_users
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|u| set.contains(&u.id))
+                .cloned()
+                .collect();
+            Box::pin(async move { Ok(found) })
+        }
+
+        fn find_servers_for_group(&self, group_id: i64) -> BoxFuture<'_, AppResult<Vec<i64>>> {
+            let servers = self
+                .group_servers
+                .lock()
+                .unwrap()
+                .get(&group_id)
+                .cloned()
+                .unwrap_or_default();
+            Box::pin(async move { Ok(servers) })
+        }
+
+        fn cleanup_stale_online_status(
+            &self,
+            _stale_before: DateTime<Utc>,
+        ) -> BoxFuture<'_, AppResult<u64>> {
+            Box::pin(async { Ok(3) })
+        }
+
+        fn list_expiring_remind_users(
+            &self,
+            _now: DateTime<Utc>,
+            _within_hours: i64,
+        ) -> BoxFuture<'_, AppResult<Vec<RemindUser>>> {
+            let users = self.expiring_users.lock().unwrap().clone();
+            Box::pin(async move { Ok(users) })
+        }
+
+        fn list_traffic_remind_users(&self) -> BoxFuture<'_, AppResult<Vec<RemindUser>>> {
+            let users = self.traffic_users.lock().unwrap().clone();
+            Box::pin(async move { Ok(users) })
+        }
+
+        fn check_and_mark_traffic_reminded(
+            &self,
+            user_id: i64,
+            _ttl_secs: u64,
+        ) -> BoxFuture<'_, AppResult<bool>> {
+            let inserted = self.reminded_set.lock().unwrap().insert(user_id);
+            Box::pin(async move { Ok(inserted) })
+        }
+
+        fn cleanup_historical_logs(
+            &self,
+            _now: DateTime<Utc>,
+        ) -> BoxFuture<'_, AppResult<LogCleanupSummary>> {
+            Box::pin(async {
+                Ok(LogCleanupSummary {
+                    stat_user_deleted: 10,
+                    stat_server_deleted: 5,
+                    audit_log_deleted: 4,
+                    mail_log_deleted: 8,
+                    machine_load_deleted: 20,
+                    expired_gift_cards_marked: 3,
+                })
+            })
+        }
+
+        fn list_offline_servers(
+            &self,
+            _offline_before_ts: i64,
+        ) -> BoxFuture<'_, AppResult<Vec<OfflineServerInfo>>> {
+            let list = self.offline_servers.lock().unwrap().clone();
+            Box::pin(async move { Ok(list) })
+        }
+
+        fn set_schedule_heartbeat(&self, unix_ts: i64) -> BoxFuture<'_, AppResult<()>> {
+            *self.heartbeat_ts.lock().unwrap() = Some(unix_ts);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn build_harness() -> (
+        Arc<ScheduledTasks>,
+        Arc<InMemoryDistributedLock>,
+        Arc<MockMaintenanceStore>,
+        Arc<MockMailTransport>,
+        Arc<MockTelegramTransport>,
+        Arc<MockStatStore>,
+        NodeRegistry,
+        Arc<JobMetricsRegistry>,
+        JobExecutorDeps,
+    ) {
+        let mut settings_map = HashMap::new();
+        settings_map.insert("app_name".into(), "XBoardTest".into());
+        settings_map.insert("app_url".into(), "https://panel.example.com".into());
+        settings_map.insert("remind_mail_enable".into(), "1".into());
+        settings_map.insert("telegram_bot_enable".into(), "1".into());
+        settings_map.insert("telegram_bot_token".into(), "12345:TEST_TOKEN".into());
+        let settings = SettingService::with_store(
+            Arc::new(MockSettingStore::new(settings_map)),
+            std::time::Duration::from_secs(60),
+        );
+
+        let mail_transport = Arc::new(MockMailTransport::default());
+        let mail = MailService::new(Arc::new(MockMailStore), mail_transport.clone());
+
+        let tg_transport = Arc::new(MockTelegramTransport::default());
+        let tg_store = Arc::new(MockTelegramStore::default());
+        tg_store.admin_tg_ids.lock().unwrap().push(999001);
+        let telegram = TelegramService::new(tg_store, tg_transport.clone(), settings.clone(), None);
+
+        let traffic_store = Arc::new(MockTrafficResetStore);
+        let traffic_reset = AdminTrafficResetService::new(traffic_store, settings.clone());
+
+        let ops_store = Arc::new(MockAdminOpsStore::default());
+        let admin_ops = AdminOpsService::new(
+            ops_store,
+            settings.clone(),
+            mail.clone(),
+            traffic_reset.clone(),
+        );
+
+        let node_registry = NodeRegistry::new();
+        let stat_store = Arc::new(MockStatStore::default());
+        let stats = StatisticalService::new(stat_store.clone(), node_registry.clone());
+
+        let lock = Arc::new(InMemoryDistributedLock::new());
+        let maint_store = Arc::new(MockMaintenanceStore::default());
+        let metrics = Arc::new(JobMetricsRegistry::new());
+
+        let tasks = Arc::new(ScheduledTasks::new(
+            lock.clone(),
+            maint_store.clone(),
+            settings,
+            mail.clone(),
+            telegram.clone(),
+            admin_ops.clone(),
+            stats.clone(),
+            traffic_reset,
+            node_registry.clone(),
+            Arc::clone(&metrics),
+        ));
+
+        let deps = JobExecutorDeps {
+            admin_ops,
+            orders: None,
+            mail,
+            telegram,
+            node_registry: node_registry.clone(),
+            server_node: None,
+            stats,
+        };
+
+        (
+            tasks,
+            lock,
+            maint_store,
+            mail_transport,
+            tg_transport,
+            stat_store,
+            node_registry,
+            metrics,
+            deps,
+        )
+    }
+
+    #[tokio::test]
+    async fn distributed_lock_prevents_overlap_and_checks_token_on_release() {
+        let lock = InMemoryDistributedLock::new();
+        let token1 = lock
+            .acquire("lock:test", 60)
+            .await
+            .unwrap()
+            .expect("first lock");
+        assert!(lock.acquire("lock:test", 60).await.unwrap().is_none());
+
+        lock.release("lock:test", "wrong-token").await.unwrap();
+        assert!(lock.acquire("lock:test", 60).await.unwrap().is_none());
+
+        lock.release("lock:test", &token1).await.unwrap();
+        let token2 = lock
+            .acquire("lock:test", 60)
+            .await
+            .unwrap()
+            .expect("re-acquire");
+        assert_ne!(token1, token2);
+    }
+
+    #[tokio::test]
+    async fn scheduled_tasks_execute_all_10_jobs_with_ws_reminders_and_dedup() {
+        let (
+            tasks,
+            lock,
+            maint_store,
+            mail_tx,
+            tg_tx,
+            stat_store,
+            node_registry,
+            metrics,
+            _deps,
+        ) = build_harness();
+        let now = Utc::now();
+
+        let (ws_tx, mut ws_rx) = mpsc::channel(32);
+        node_registry.register_node(101, 1, ws_tx);
+
+        let exceeded_uuid = Uuid::new_v4();
+        maint_store.pending_exceeded.lock().unwrap().push(42);
+        maint_store
+            .exceeded_users
+            .lock()
+            .unwrap()
+            .push(TrafficExceededUser {
+                id: 42,
+                uuid: exceeded_uuid,
+                group_id: Some(7),
+            });
+        maint_store
+            .group_servers
+            .lock()
+            .unwrap()
+            .insert(7, vec![101]);
+
+        maint_store.expiring_users.lock().unwrap().push(RemindUser {
+            id: 10,
+            email: "exp@example.com".into(),
+            telegram_id: Some(55501),
+            u: 100,
+            d: 100,
+            transfer_enable: 10_000,
+            expired_at: Some(now + Duration::hours(12)),
+        });
+        maint_store.traffic_users.lock().unwrap().push(RemindUser {
+            id: 11,
+            email: "trf@example.com".into(),
+            telegram_id: Some(55502),
+            u: 4_500_000_000,
+            d: 4_000_000_000,
+            transfer_enable: 10_000_000_000,
+            expired_at: Some(now + Duration::days(15)),
+        });
+
+        maint_store.offline_servers.lock().unwrap().extend([
+            OfflineServerInfo {
+                id: 101,
+                server_type: "vless".into(),
+                name: "HK-Online".into(),
+                host: "hk1.example.com".into(),
+            },
+            OfflineServerInfo {
+                id: 202,
+                server_type: "trojan".into(),
+                name: "JP-Offline".into(),
+                host: "jp1.example.com".into(),
+            },
+        ]);
+
+        assert!(tasks.run_check_order(now).await.unwrap().is_some());
+        let comm_report = tasks.run_check_commission(now).await.unwrap().unwrap();
+        assert_eq!(comm_report.auto_checked_orders, 1);
+        assert_eq!(tasks.run_check_ticket(now).await.unwrap(), Some(2));
+        assert_eq!(tasks.run_check_traffic_exceeded().await.unwrap(), Some(1));
+        assert!(tasks.run_reset_traffic(now).await.unwrap().is_some());
+        assert_eq!(tasks.run_cleanup_online_status(now).await.unwrap(), Some(3));
+        assert_eq!(tasks.run_daily_statistics(now).await.unwrap(), Some(true));
+        assert_eq!(stat_store.daily_upserts.lock().unwrap().len(), 1);
+
+        let remind_first = tasks.run_send_remind(now).await.unwrap().unwrap();
+        assert_eq!(remind_first.expire_emails_sent, 1);
+        assert_eq!(remind_first.expire_telegram_sent, 1);
+        assert_eq!(remind_first.traffic_emails_sent, 1);
+        assert_eq!(remind_first.traffic_telegram_sent, 1);
+
+        let remind_second = tasks.run_send_remind(now).await.unwrap().unwrap();
+        assert_eq!(remind_second.traffic_emails_sent, 0);
+        assert_eq!(remind_second.traffic_telegram_sent, 0);
+
+        let cleanup = tasks.run_reset_log(now).await.unwrap().unwrap();
+        assert_eq!(cleanup.stat_user_deleted, 10);
+        assert_eq!(cleanup.expired_gift_cards_marked, 3);
+
+        assert_eq!(tasks.run_check_server(now).await.unwrap(), Some(1));
+
+        let frame_raw = ws_rx.try_recv().expect("expected WS delta frame");
+        let frame: Value = serde_json::from_str(&frame_raw).unwrap();
+        assert_eq!(frame["event"], "sync.user.delta");
+        assert_eq!(frame["data"]["action"], "remove");
+        assert_eq!(frame["data"]["users"][0]["id"], 42);
+        assert_eq!(frame["data"]["users"][0]["uuid"], exceeded_uuid.to_string());
+
+        assert_eq!(mail_tx.sent.lock().unwrap().len(), 3);
+        assert!(
+            tg_tx
+                .messages
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(chat, txt)| *chat == 999001 && txt.contains("JP-Offline"))
+        );
+
+        let held = lock
+            .acquire("lock:job:check_ticket", 60)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tasks.run_check_ticket(now).await.unwrap(), None);
+        lock.release("lock:job:check_ticket", &held).await.unwrap();
+
+        tasks.touch_heartbeat(now).await;
+        metrics.mark_scheduler_started();
+        let status = metrics.system_status().await;
+        assert!(status.schedule);
+        assert!(status.schedule_last_runtime.is_some());
+        assert_eq!(
+            metrics
+                .failed_jobs(&FailedJobsQuery::default())
+                .await
+                .total,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn async_job_dispatcher_and_cron_scheduler_lifecycle() {
+        let (tasks, _lock, _maint, _mail_tx, tg_tx, _stat, node_registry, metrics, deps) =
+            build_harness();
+
+        let (ws_tx, mut ws_rx) = mpsc::channel(32);
+        node_registry.register_node(500, 1, ws_tx);
+
+        let (dispatcher, pool) = JobDispatcher::spawn(deps, Arc::clone(&metrics), 32, 2, 2);
+        dispatcher
+            .dispatch(AsyncJob::SendTelegram {
+                chat_id: 777,
+                text: "async hello".into(),
+                parse_mode: None,
+            })
+            .await
+            .unwrap();
+        dispatcher
+            .dispatch(AsyncJob::NodeUserSync {
+                node_ids: vec![500],
+                action: "add".into(),
+                users: vec![json!({ "id": 9 })],
+            })
+            .await
+            .unwrap();
+
+        drop(dispatcher);
+        pool.join_all().await;
+
+        assert!(
+            tg_tx
+                .messages
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(c, t)| *c == 777 && t == "async hello")
+        );
+        let ws_msg = ws_rx.try_recv().expect("expected sync.user.delta");
+        assert!(ws_msg.contains("sync.user.delta"));
+
+        let qstats = metrics.queue_stats().await;
+        assert!(qstats.status);
+        assert!(qstats.recent_jobs >= 2);
+
+        let mut sched = build_cron_scheduler(tasks).await.unwrap();
+        sched.start().await.unwrap();
+        sched.shutdown().await.unwrap();
+    }
+}
