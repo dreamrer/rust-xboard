@@ -9,8 +9,9 @@ use serde_json::json;
 use sqlx::{FromRow, PgPool};
 use tracing::{error, info, warn};
 use uuid::Uuid;
+use xboard_core::db::{pg_kv_cleanup_expired, pg_kv_set, pg_kv_set_nx, pg_kv_set_nx_batch};
 use xboard_core::error::AppResult;
-use xboard_core::redis_pool::RedisPool;
+use xboard_core::redis_pool::RuntimeRedisCache;
 use xboard_core::services::admin_ops::{
     AdminOpsService, CommissionSettlementReport, OrderCheckReport,
 };
@@ -119,15 +120,15 @@ pub trait JobMaintenanceStore: Send + Sync {
     fn set_schedule_heartbeat(&self, unix_ts: i64) -> BoxFuture<'_, AppResult<()>>;
 }
 
-/// Production PostgreSQL + Redis store for periodic maintenance tasks.
+/// Production PostgreSQL-first + optional Redis mirror store for periodic maintenance tasks.
 #[derive(Clone)]
 pub struct PgRedisJobMaintenanceStore {
     db: PgPool,
-    redis: RedisPool,
+    redis: RuntimeRedisCache,
 }
 
 impl PgRedisJobMaintenanceStore {
-    pub fn new(db: PgPool, redis: RedisPool) -> Self {
+    pub fn new(db: PgPool, redis: RuntimeRedisCache) -> Self {
         Self { db, redis }
     }
 }
@@ -137,18 +138,25 @@ impl JobMaintenanceStore for PgRedisJobMaintenanceStore {
         &self,
         limit: usize,
     ) -> BoxFuture<'_, AppResult<Vec<i64>>> {
+        let lim = i64::try_from(limit.max(1)).unwrap_or(500);
         Box::pin(async move {
-            let mut conn = self.redis.connection();
-            let raw: Vec<String> = redis::cmd("SPOP")
-                .arg("traffic:pending_check")
-                .arg(limit.max(1))
-                .query_async(&mut conn)
-                .await
-                .unwrap_or_default();
-            Ok(raw
-                .into_iter()
-                .filter_map(|s| s.parse::<i64>().ok())
-                .collect())
+            let ids: Vec<i64> = sqlx::query_scalar(
+                r#"
+                DELETE FROM v2_traffic_pending_check
+                WHERE user_id IN (
+                    SELECT user_id
+                    FROM v2_traffic_pending_check
+                    ORDER BY enqueued_at ASC
+                    LIMIT $1
+                    FOR UPDATE SKIP LOCKED
+                )
+                RETURNING user_id
+                "#,
+            )
+            .bind(lim)
+            .fetch_all(&self.db)
+            .await?;
+            Ok(ids)
         })
     }
 
@@ -203,6 +211,26 @@ impl JobMaintenanceStore for PgRedisJobMaintenanceStore {
             .bind(stale_before)
             .execute(&self.db)
             .await?;
+
+            // Reclaim stale device heartbeats (> 10 min), expired ephemeral KV rows, expired locks,
+            // and old finished async jobs in bounded chunks so PG runtime tables stay compact.
+            let _ = sqlx::query(
+                "DELETE FROM v2_user_node_device \
+                 WHERE ctid IN (SELECT ctid FROM v2_user_node_device WHERE last_seen_at < NOW() - INTERVAL '10 minutes' LIMIT 5000)",
+            )
+            .execute(&self.db)
+            .await;
+            let _ = pg_kv_cleanup_expired(&self.db).await;
+            let _ = sqlx::query("DELETE FROM v2_distributed_lock WHERE expires_at <= NOW()")
+                .execute(&self.db)
+                .await;
+            let _ = sqlx::query(
+                "DELETE FROM v2_async_job \
+                 WHERE ctid IN (SELECT ctid FROM v2_async_job WHERE status IN (2, 3) AND updated_at < NOW() - INTERVAL '7 days' LIMIT 5000)",
+            )
+            .execute(&self.db)
+            .await;
+
             Ok(res.rows_affected())
         })
     }
@@ -259,7 +287,7 @@ impl JobMaintenanceStore for PgRedisJobMaintenanceStore {
     ) -> BoxFuture<'_, AppResult<bool>> {
         let key = cache_keys::last_send_email_remind_traffic(user_id);
         let ttl = ttl_secs.max(60);
-        Box::pin(async move { self.redis.set_nx_ex(&key, "1", ttl).await })
+        Box::pin(async move { pg_kv_set_nx(&self.db, &key, "1", ttl).await })
     }
 
     fn check_and_mark_expire_reminded(
@@ -269,7 +297,7 @@ impl JobMaintenanceStore for PgRedisJobMaintenanceStore {
     ) -> BoxFuture<'_, AppResult<bool>> {
         let key = format!("LAST_SEND_EMAIL_REMIND_EXPIRE_{user_id}");
         let ttl = ttl_secs.max(60);
-        Box::pin(async move { self.redis.set_nx_ex(&key, "1", ttl).await })
+        Box::pin(async move { pg_kv_set_nx(&self.db, &key, "1", ttl).await })
     }
 
     fn cleanup_historical_logs(
@@ -353,63 +381,40 @@ impl JobMaintenanceStore for PgRedisJobMaintenanceStore {
         offline_before_ts: i64,
     ) -> BoxFuture<'_, AppResult<Vec<OfflineServerInfo>>> {
         Box::pin(async move {
-            let servers: Vec<OfflineServerInfo> = sqlx::query_as(
-                "SELECT id, type AS server_type, name, host \
-                 FROM v2_server \
-                 WHERE show = TRUE AND COALESCE(enabled, TRUE) = TRUE \
-                 ORDER BY id ASC",
+            // Single SQL join against PostgreSQL `v2_server_runtime_state` — works identically
+            // whether optional Redis caching is enabled or disabled.
+            let candidates: Vec<OfflineServerInfo> = sqlx::query_as(
+                r#"
+                SELECT s.id, s.type AS server_type, s.name, s.host
+                FROM v2_server s
+                INNER JOIN v2_server_runtime_state st ON st.server_id = s.id
+                WHERE s.show = TRUE
+                  AND COALESCE(s.enabled, TRUE) = TRUE
+                  AND st.last_check_at IS NOT NULL
+                  AND st.last_check_at < $1
+                ORDER BY s.id ASC
+                "#,
             )
+            .bind(offline_before_ts)
             .fetch_all(&self.db)
             .await?;
-
-            if servers.is_empty() {
-                return Ok(Vec::new());
-            }
-
-            // Batch-read all heartbeat timestamps in a single `MGET` round-trip instead of N `GET`s
-            let check_keys: Vec<String> = servers
-                .iter()
-                .map(|srv| cache_keys::server_last_check_at(&srv.server_type, srv.id))
-                .collect();
-            let check_vals = self
-                .redis
-                .mget_strings(&check_keys)
-                .await
-                .unwrap_or_else(|_| vec![None; servers.len()]);
-
-            let candidates: Vec<OfflineServerInfo> = servers
-                .into_iter()
-                .zip(check_vals)
-                .filter_map(|(srv, raw_opt)| {
-                    let last_ts = raw_opt.and_then(|s| s.trim().parse::<i64>().ok())?;
-                    (last_ts < offline_before_ts).then_some(srv)
-                })
-                .collect();
 
             if candidates.is_empty() {
                 return Ok(Vec::new());
             }
 
-            // Pipeline `SET NX EX 1800` dedup alerts for offline candidates
-            let mut conn = self.redis.connection();
-            let mut pipe = redis::pipe();
-            for srv in &candidates {
-                pipe.cmd("SET")
-                    .arg(format!("SERVER_OFFLINE_ALERTED_{}", srv.id))
-                    .arg("1")
-                    .arg("NX")
-                    .arg("EX")
-                    .arg(1800_u64);
-            }
-            let alert_res: Vec<Option<String>> = pipe
-                .query_async(&mut conn)
+            let alert_keys: Vec<String> = candidates
+                .iter()
+                .map(|srv| format!("SERVER_OFFLINE_ALERTED_{}", srv.id))
+                .collect();
+            let newly_acquired = pg_kv_set_nx_batch(&self.db, &alert_keys, "1", 1800)
                 .await
-                .unwrap_or_else(|_| vec![None; candidates.len()]);
+                .unwrap_or_else(|_| vec![false; candidates.len()]);
 
             let offline = candidates
                 .into_iter()
-                .zip(alert_res)
-                .filter_map(|(srv, newly)| (newly.as_deref() == Some("OK")).then_some(srv))
+                .zip(newly_acquired)
+                .filter_map(|(srv, acquired)| acquired.then_some(srv))
                 .collect();
             Ok(offline)
         })
@@ -417,14 +422,10 @@ impl JobMaintenanceStore for PgRedisJobMaintenanceStore {
 
     fn set_schedule_heartbeat(&self, unix_ts: i64) -> BoxFuture<'_, AppResult<()>> {
         Box::pin(async move {
-            let mut conn = self.redis.connection();
-            let _: () = redis::cmd("SET")
-                .arg(cache_keys::schedule_last_check_at())
-                .arg(unix_ts)
-                .arg("EX")
-                .arg(300_u64)
-                .query_async(&mut conn)
-                .await?;
+            let key = cache_keys::schedule_last_check_at();
+            let val = unix_ts.to_string();
+            pg_kv_set(&self.db, key, &val, 300).await?;
+            self.redis.set_string(key, &val, 300).await;
             Ok(())
         })
     }

@@ -22,6 +22,7 @@ services:
   redis:
     image: redis:7-alpine
     container_name: xboard-redis
+    profiles: ["redis"]
     restart: unless-stopped
     command: ["redis-server", "--appendonly", "yes"]
     volumes:
@@ -44,8 +45,6 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      redis:
-        condition: service_healthy
     ports:
       - "${APP_PORT:-7001}:7001"
     environment:
@@ -54,7 +53,9 @@ services:
       DATABASE_URL: postgresql://${POSTGRES_USER:-xboard}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-xboard}
       DATABASE_MAX_CONNECTIONS: ${DATABASE_MAX_CONNECTIONS:-32}
       DATABASE_MIN_CONNECTIONS: ${DATABASE_MIN_CONNECTIONS:-4}
-      REDIS_URL: redis://redis:6379/0
+      # Optional: set REDIS_URL=redis://redis:6379/0 and start with `--profile redis`,
+      # then enable Redis caching live from the Admin Settings UI without restarting.
+      REDIS_URL: ${REDIS_URL:-}
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set to a random >=32-byte secret (e.g. openssl rand -hex 32)}
       JWT_TTL_SECONDS: ${JWT_TTL_SECONDS:-604800}
       WEB_USER_DIST: /app/web-user/dist

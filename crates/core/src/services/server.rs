@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
 use crate::models::{Server, ServerMachine, ServerRoute};
-use crate::redis_pool::RedisPool;
+use crate::redis_pool::RuntimeRedisCache;
 use crate::services::captcha::parse_decimal_to_bps;
 use crate::services::device::DeviceStateService;
 use crate::services::node_registry::NodeRegistry;
@@ -545,15 +545,158 @@ pub trait ServerNodeStore: Send + Sync {
     ) -> BoxFuture<'a, AppResult<()>>;
 }
 
-/// Production PostgreSQL (`UNNEST` batch TX) + Redis implementation of `ServerNodeStore`.
+/// Production PostgreSQL (`UNNEST` batch TX) + optional Redis read-cache implementation of `ServerNodeStore`.
 pub struct PgRedisServerNodeStore {
     db: PgPool,
-    redis: RedisPool,
+    redis: RuntimeRedisCache,
+}
+
+#[derive(Default)]
+struct ServerRuntimePatch {
+    server_type: Option<String>,
+    last_check_at: Option<i64>,
+    last_push_at: Option<i64>,
+    online_user_count: Option<i32>,
+    load_status: Option<Value>,
+    last_load_at: Option<i64>,
+    metrics: Option<Value>,
+    ws_alive_ttl_secs: Option<i64>,
 }
 
 impl PgRedisServerNodeStore {
-    pub fn new(db: PgPool, redis: RedisPool) -> Self {
+    pub fn new(db: PgPool, redis: RuntimeRedisCache) -> Self {
         Self { db, redis }
+    }
+
+    fn parse_runtime_entry(
+        patches: &mut BTreeMap<i64, ServerRuntimePatch>,
+        key: &str,
+        val: &Value,
+        ttl_secs: u64,
+    ) {
+        if let Some(id_str) = key.strip_prefix("node_ws_alive:")
+            && let Ok(nid) = id_str.parse::<i64>()
+        {
+            let p = patches.entry(nid).or_default();
+            p.ws_alive_ttl_secs = Some(i64::try_from(ttl_secs.max(1)).unwrap_or(86_400));
+            return;
+        }
+        let Some(rest) = key.strip_prefix("SERVER_") else {
+            return;
+        };
+        for (marker, kind) in [
+            ("_LAST_CHECK_AT_", "check"),
+            ("_LAST_PUSH_AT_", "push"),
+            ("_ONLINE_USER_", "online"),
+            ("_LOAD_STATUS_", "load"),
+            ("_LAST_LOAD_AT_", "load_at"),
+            ("_METRICS_", "metrics"),
+        ] {
+            if let Some((stype, id_str)) = rest.rsplit_once(marker)
+                && let Ok(nid) = id_str.parse::<i64>()
+            {
+                let p = patches.entry(nid).or_default();
+                if p.server_type.is_none() && !stype.is_empty() {
+                    p.server_type = Some(stype.to_ascii_lowercase());
+                }
+                match kind {
+                    "check" => p.last_check_at = val.as_i64(),
+                    "push" => p.last_push_at = val.as_i64(),
+                    "online" => {
+                        p.online_user_count = val.as_i64().map(|v| i32::try_from(v).unwrap_or(0));
+                    }
+                    "load" => p.load_status = Some(val.clone()),
+                    "load_at" => p.last_load_at = val.as_i64(),
+                    "metrics" => p.metrics = Some(val.clone()),
+                    _ => {}
+                }
+                return;
+            }
+        }
+    }
+
+    async fn flush_runtime_patches(
+        &self,
+        patches: BTreeMap<i64, ServerRuntimePatch>,
+    ) -> AppResult<()> {
+        if patches.is_empty() {
+            return Ok(());
+        }
+        let n = patches.len();
+        let mut sids = Vec::with_capacity(n);
+        let mut stypes: Vec<String> = Vec::with_capacity(n);
+        let mut checks: Vec<Option<i64>> = Vec::with_capacity(n);
+        let mut pushes: Vec<Option<i64>> = Vec::with_capacity(n);
+        let mut onlines: Vec<Option<i32>> = Vec::with_capacity(n);
+        let mut loads: Vec<Option<Value>> = Vec::with_capacity(n);
+        let mut load_ats: Vec<Option<i64>> = Vec::with_capacity(n);
+        let mut metrics_list: Vec<Option<Value>> = Vec::with_capacity(n);
+        let mut ws_ttls: Vec<Option<f64>> = Vec::with_capacity(n);
+
+        for (sid, p) in patches {
+            sids.push(sid);
+            stypes.push(p.server_type.unwrap_or_default());
+            checks.push(p.last_check_at);
+            pushes.push(p.last_push_at);
+            onlines.push(p.online_user_count);
+            loads.push(p.load_status);
+            load_ats.push(p.last_load_at);
+            metrics_list.push(p.metrics);
+            ws_ttls.push(p.ws_alive_ttl_secs.map(|s| s as f64));
+        }
+
+        sqlx::query(
+            r#"
+            INSERT INTO v2_server_runtime_state (
+                server_id, server_type, last_check_at, last_push_at, online_user_count,
+                load_status, last_load_at, metrics, ws_alive_until, updated_at
+            )
+            SELECT
+                u.sid,
+                u.stype,
+                u.chk,
+                u.psh,
+                u.onl,
+                u.ld,
+                u.ld_at,
+                u.met,
+                CASE WHEN u.ws_ttl IS NOT NULL THEN NOW() + make_interval(secs => u.ws_ttl) ELSE NULL END,
+                NOW()
+            FROM UNNEST(
+                $1::bigint[],
+                $2::text[],
+                $3::bigint[],
+                $4::bigint[],
+                $5::int4[],
+                $6::jsonb[],
+                $7::bigint[],
+                $8::jsonb[],
+                $9::float8[]
+            ) AS u(sid, stype, chk, psh, onl, ld, ld_at, met, ws_ttl)
+            ON CONFLICT (server_id) DO UPDATE SET
+                server_type = CASE WHEN EXCLUDED.server_type <> '' THEN EXCLUDED.server_type ELSE v2_server_runtime_state.server_type END,
+                last_check_at = COALESCE(EXCLUDED.last_check_at, v2_server_runtime_state.last_check_at),
+                last_push_at = COALESCE(EXCLUDED.last_push_at, v2_server_runtime_state.last_push_at),
+                online_user_count = COALESCE(EXCLUDED.online_user_count, v2_server_runtime_state.online_user_count),
+                load_status = COALESCE(EXCLUDED.load_status, v2_server_runtime_state.load_status),
+                last_load_at = COALESCE(EXCLUDED.last_load_at, v2_server_runtime_state.last_load_at),
+                metrics = COALESCE(EXCLUDED.metrics, v2_server_runtime_state.metrics),
+                ws_alive_until = COALESCE(EXCLUDED.ws_alive_until, v2_server_runtime_state.ws_alive_until),
+                updated_at = NOW()
+            "#,
+        )
+        .bind(&sids)
+        .bind(&stypes)
+        .bind(&checks)
+        .bind(&pushes)
+        .bind(&onlines)
+        .bind(&loads)
+        .bind(&load_ats)
+        .bind(&metrics_list)
+        .bind(&ws_ttls)
+        .execute(&self.db)
+        .await?;
+        Ok(())
     }
 }
 
@@ -809,17 +952,21 @@ impl ServerNodeStore for PgRedisServerNodeStore {
             .execute(&mut *tx)
             .await?;
 
+            // 5. Enqueue affected user IDs into PostgreSQL `v2_traffic_pending_check` in the same TX
+            //    so quota-exceeded sweeps work identically whether Redis caching is enabled or disabled.
+            sqlx::query(
+                r#"
+                INSERT INTO v2_traffic_pending_check (user_id, enqueued_at)
+                SELECT DISTINCT uid, NOW()
+                FROM UNNEST($1::bigint[]) AS uid
+                ON CONFLICT (user_id) DO NOTHING
+                "#,
+            )
+            .bind(&uids)
+            .execute(&mut *tx)
+            .await?;
+
             tx.commit().await?;
-
-            // Enqueue affected user IDs into `traffic:pending_check` Redis set for quota-exceeded sweeps
-            if let Ok(mut conn) = Ok::<_, crate::error::AppError>(self.redis.connection()) {
-                let _: Result<usize, _> = redis::cmd("SADD")
-                    .arg("traffic:pending_check")
-                    .arg(&uids)
-                    .query_async(&mut conn)
-                    .await;
-            }
-
             Ok(())
         })
     }
@@ -830,29 +977,29 @@ impl ServerNodeStore for PgRedisServerNodeStore {
         val: &'a Value,
         ttl_secs: u64,
     ) -> BoxFuture<'a, AppResult<()>> {
-        Box::pin(async move {
-            let encoded = serde_json::to_string(val).unwrap_or_else(|_| "null".to_string());
-            let _ = self.redis.set_string(key, &encoded, Some(ttl_secs)).await;
-            Ok(())
-        })
+        let entries = vec![(key.to_string(), val.clone(), ttl_secs)];
+        Box::pin(async move { self.set_cache_json_batch(&entries).await })
     }
 
     fn set_cache_json_batch(
         &self,
         entries: &[(String, Value, u64)],
     ) -> BoxFuture<'_, AppResult<()>> {
-        let encoded: Vec<(String, String, u64)> = entries
-            .iter()
-            .map(|(k, v, ttl)| {
-                (
-                    k.clone(),
-                    serde_json::to_string(v).unwrap_or_else(|_| "null".to_string()),
-                    *ttl,
-                )
-            })
-            .collect();
+        let mut patches = BTreeMap::new();
+        let mut encoded = Vec::with_capacity(entries.len());
+        for (k, v, ttl) in entries {
+            Self::parse_runtime_entry(&mut patches, k, v, *ttl);
+            encoded.push((
+                k.clone(),
+                serde_json::to_string(v).unwrap_or_else(|_| "null".to_string()),
+                *ttl,
+            ));
+        }
         Box::pin(async move {
-            let _ = self.redis.set_strings_ex_batch(&encoded).await;
+            // 1. Persist batched runtime state to PostgreSQL (`v2_server_runtime_state`)
+            self.flush_runtime_patches(patches).await?;
+            // 2. Mirror best-effort into Redis read cache when enabled
+            self.redis.set_strings_ex_batch(&encoded).await;
             Ok(())
         })
     }
@@ -955,7 +1102,7 @@ impl ServerNodeService {
 
     pub fn from_pg_redis(
         db: PgPool,
-        redis: RedisPool,
+        redis: RuntimeRedisCache,
         settings: SettingService,
         devices: DeviceStateService,
         registry: NodeRegistry,

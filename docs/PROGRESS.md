@@ -254,3 +254,18 @@
   - `main.rs` 监听 `SIGINT` + Unix `SIGTERM` 信号，停机时调用 `JobRunner::shutdown()` 执行 15 秒优雅排空（`JobWorkerPool::drain`）；后台每 5 分钟执行 `ApiRateLimiter::cleanup_stale()`（`retain_recent` + `shrink_to_fit`）回收过期 IP 状态
   - 多实例一致性：`PgAuthRepository` 通过 Redis Pub/Sub（`xboard:auth:invalidate`）跨副本广播用户认证 L1 缓存失效；`PgTelegramStore` 通过 Redis `SET tg:webhook:update:{id} 1 NX EX 600` 实现跨实例 Webhook 去重
 - [x] **回归验证**：补齐佣金批量预加载、可处理订单筛选、群发邮件精确计数、WS 权限组定向广播、`AsyncJob` 序列化与优雅排空、到期提醒去重、限流器 GC 与极端分页防溢出回归测试，全工作区 `cargo clippy -- -D warnings` 零告警、77/77 测试全绿、`cargo build --release` 通过
+
+---
+
+## 十、 默认纯 PostgreSQL 运行与后台 Redis 缓存热切换
+
+- [x] **解除启动强 Redis 依赖**：`EnvConfig::redis_url` 改为可选（默认 `None`）；`docker-compose.yml` 将 `redis` 移入 `profiles: ["redis"]` 并移除 `xboard-rust` 对 Redis 的 `depends_on`；`CoreContext::bootstrap` 默认零 Redis 启动，仅在 PostgreSQL `redis_cache_enable = 1` 时最佳努力连接，失败自动回退
+- [x] **零割裂 PostgreSQL 运行时表结构 (`20261201000003_postgres_only_runtime.sql`)**：
+  - 验证码、一次性登录链接、登录失败计数、工单通知节流、Telegram Webhook 去重与提醒去重统一由 PostgreSQL `v2_ephemeral_kv`（原子 `DELETE ... RETURNING` / `ON CONFLICT ... WHERE expires_at <= NOW()`）承接，开关切换不影响已发出验证码与令牌
+  - 定时任务分布式锁（`PgDistributedLock` / `v2_distributed_lock`）、流量超限待检查队列（`v2_traffic_pending_check`）与持久化异步任务队列（`v2_async_job` + `FOR UPDATE SKIP LOCKED`）统一由 PostgreSQL 承接，杜绝切换期间重复结算
+- [x] **设备上报与节点心跳批量落库 + 可选 Redis 读缓存**：
+  - `DeviceStore` 新增 `replace_users_node_ips_batch`、`replace_node_device_snapshot_batch`、`clear_node_devices_batch`，单次节点上报无论多少用户仅执行 1–2 条 `UNNEST` 批量 SQL 写入 `v2_user_node_device`；开启 Redis 后读取走 `MGET` 读缓存并在写入时批量失效，未开启或断开时自动走 3s 进程内 `moka` + PG
+  - 节点心跳/负载/在线数批量写入 `v2_server_runtime_state`，系统设置与邮件模板采用「进程内短时缓存 + 可选 Redis L2 + PostgreSQL L3」
+- [x] **后台无重启开关与自动熔断回退**：
+  - `RuntimeRedisCache` 内置 3s 连接探测、800ms 单次缓存操作超时与 15s 熔断自动回退机制；10s 后台同步器自动同步多实例间 PostgreSQL `redis_cache_enable` 开关状态并在 Redis 恢复后自动重连
+  - 新增 `GET/POST /api/v2/{secure_path}/system/redisCache` 接口、重新导出 `openapi.json` 及双端 SDK，并在管理后台系统设置页提供单一「启用 Redis 缓存」开关与实时状态提示

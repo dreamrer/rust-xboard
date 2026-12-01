@@ -19,7 +19,7 @@ use crate::models::{
     Coupon, GiftCardCode, GiftCardTemplate, Knowledge, Notice, Order, Payment, PlanPeriod,
     Server, ServerRoute, ServerType,
 };
-use crate::redis_pool::RedisPool;
+use crate::redis_pool::{RedisCacheStatusDto, RuntimeRedisCache};
 use crate::security::{csv_escape_safe, validate_public_http_url};
 use crate::services::admin::dto::*;
 use crate::services::admin::payment_registry::{
@@ -226,6 +226,7 @@ pub struct AdminService {
     node_registry: NodeRegistry,
     metrics: Arc<dyn SystemMetricsProvider>,
     auth: Option<AuthService>,
+    redis: RuntimeRedisCache,
 }
 
 impl AdminService {
@@ -251,6 +252,7 @@ impl AdminService {
             node_registry,
             metrics: Arc::new(NoopSystemMetricsProvider),
             auth: None,
+            redis: RuntimeRedisCache::disabled(),
         }
     }
 
@@ -259,10 +261,15 @@ impl AdminService {
         self
     }
 
+    pub fn with_redis_cache(mut self, redis: RuntimeRedisCache) -> Self {
+        self.redis = redis;
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn from_pg_redis(
         db: PgPool,
-        redis: RedisPool,
+        redis: RuntimeRedisCache,
         settings: SettingService,
         mail: MailService,
         ops: AdminOpsService,
@@ -272,7 +279,7 @@ impl AdminService {
         node_registry: NodeRegistry,
     ) -> Self {
         Self::new(
-            Arc::new(PgRedisAdminStore::new(db, redis)),
+            Arc::new(PgRedisAdminStore::new(db, redis.clone())),
             settings,
             mail,
             ops,
@@ -281,6 +288,7 @@ impl AdminService {
             traffic_reset,
             node_registry,
         )
+        .with_redis_cache(redis)
     }
 
     pub fn with_metrics_provider(mut self, provider: Arc<dyn SystemMetricsProvider>) -> Self {
@@ -385,6 +393,7 @@ impl AdminService {
                 "device_limit_mode": self.settings.get_i64("device_limit_mode", 0).await?,
                 "server_ws_enable": self.settings.get_bool("server_ws_enable", true).await?,
                 "server_ws_url": self.settings.get_string("server_ws_url", "").await?,
+                "redis_cache_enable": self.settings.get_bool(crate::settings::REDIS_CACHE_ENABLE_KEY, false).await?,
             },
             "email": {
                 "email_host": self.settings.get_opt_string("email_host").await?,
@@ -454,9 +463,22 @@ impl AdminService {
     pub async fn save_config(&self, payload: HashMap<String, Value>) -> AppResult<bool> {
         let mut settings_batch = HashMap::new();
         let mut templates_to_save: Vec<(&'static str, String)> = Vec::new();
+        let mut redis_toggle_req: Option<bool> = None;
 
         for (k, v) in payload {
             match k.as_str() {
+                "redis_cache_enable" => {
+                    let parsed = match &v {
+                        Value::Bool(b) => *b,
+                        Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+                        Value::String(s) => matches!(
+                            s.trim().to_ascii_lowercase().as_str(),
+                            "1" | "true" | "yes" | "on"
+                        ),
+                        _ => false,
+                    };
+                    redis_toggle_req = Some(parsed);
+                }
                 "subscribe_template_singbox" => templates_to_save.push(("singbox", value_as_template_str(&v))),
                 "subscribe_template_clash" => templates_to_save.push(("clash", value_as_template_str(&v))),
                 "subscribe_template_clashmeta" => templates_to_save.push(("clashmeta", value_as_template_str(&v))),
@@ -529,6 +551,9 @@ impl AdminService {
             }
         }
 
+        if let Some(enable_redis) = redis_toggle_req {
+            self.set_redis_cache_enabled(enable_redis).await?;
+        }
         for (tpl_name, content) in templates_to_save {
             self.store
                 .upsert_subscribe_template(tpl_name, &content)
@@ -643,6 +668,7 @@ impl AdminService {
         self.store
             .upsert_mail_template(&req.name, req.subject.trim(), &req.content)
             .await?;
+        self.mail.invalidate_template(&req.name).await;
         Ok(true)
     }
 
@@ -651,6 +677,7 @@ impl AdminService {
             return Err(AppError::NotFound("模板不存在".to_string()));
         }
         self.store.delete_mail_template(name).await?;
+        self.mail.invalidate_template(name).await;
         Ok(true)
     }
 
@@ -827,6 +854,43 @@ impl AdminService {
 
     pub async fn get_system_status(&self) -> SystemStatusDto {
         self.metrics.system_status().await
+    }
+
+    /// Returns the live status of optional Redis caching (`GET /system/redisCache`).
+    pub async fn get_redis_cache_status(&self) -> AppResult<RedisCacheStatusDto> {
+        let db_enabled = self
+            .settings
+            .get_bool(crate::settings::REDIS_CACHE_ENABLE_KEY, false)
+            .await
+            .unwrap_or(false);
+        if db_enabled != self.redis.is_enabled() {
+            self.redis.sync_from_flag(db_enabled).await;
+        }
+        Ok(self.redis.status())
+    }
+
+    /// Live-toggles optional Redis caching without restarting (`POST /system/redisCache`).
+    /// When enabling, tests `REDIS_URL` connectivity (`CONNECT + PING`) first; on failure,
+    /// leaves PostgreSQL-only mode untouched and returns a descriptive error.
+    pub async fn set_redis_cache_enabled(&self, enabled: bool) -> AppResult<RedisCacheStatusDto> {
+        if enabled {
+            let status = self.redis.test_and_enable().await?;
+            let mut batch = HashMap::new();
+            batch.insert(
+                crate::settings::REDIS_CACHE_ENABLE_KEY.to_string(),
+                Value::Bool(true),
+            );
+            self.settings.save_batch(&batch).await?;
+            Ok(status)
+        } else {
+            let mut batch = HashMap::new();
+            batch.insert(
+                crate::settings::REDIS_CACHE_ENABLE_KEY.to_string(),
+                Value::Bool(false),
+            );
+            self.settings.save_batch(&batch).await?;
+            Ok(self.redis.disable())
+        }
     }
 
     pub async fn get_queue_stats(&self) -> QueueStatsDto {

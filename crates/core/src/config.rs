@@ -12,7 +12,9 @@ pub struct EnvConfig {
     pub database_url: String,
     pub database_max_connections: u32,
     pub database_min_connections: u32,
-    pub redis_url: String,
+    /// Optional Redis connection URL. Left `None` by default so small deployments only need PostgreSQL;
+    /// when configured, admins can enable Redis caching live from the control panel without restart.
+    pub redis_url: Option<String>,
     pub jwt_secret: String,
     pub jwt_ttl_seconds: u64,
     pub trusted_proxies: Vec<IpCidr>,
@@ -45,8 +47,10 @@ impl EnvConfig {
             .unwrap_or(4)
             .clamp(1, database_max_connections);
 
-        let redis_url =
-            env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/0".to_string());
+        let redis_url = env::var("REDIS_URL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
 
         let jwt_secret = env::var("JWT_SECRET")
             .context("JWT_SECRET environment variable is required for token signing")?;

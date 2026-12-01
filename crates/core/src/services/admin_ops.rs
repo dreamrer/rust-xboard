@@ -9,9 +9,10 @@ use sqlx::PgPool;
 use tracing::{error, info, warn};
 use utoipa::ToSchema;
 
+use crate::db::pg_kv_set_nx;
 use crate::error::{AppError, AppResult};
 use crate::models::{Order, Plan, PlanPeriod, Ticket, TicketMessage, User};
-use crate::redis_pool::RedisPool;
+use crate::redis_pool::RuntimeRedisCache;
 use crate::services::mail::{MailService, SendMailRequest};
 use crate::services::random_hex_32;
 use crate::services::telegram::TelegramTicketReplier;
@@ -212,12 +213,11 @@ pub trait AdminOpsStore: Send + Sync {
 
 pub struct PgRedisAdminOpsStore {
     db: PgPool,
-    redis: RedisPool,
 }
 
 impl PgRedisAdminOpsStore {
-    pub fn new(db: PgPool, redis: RedisPool) -> Self {
-        Self { db, redis }
+    pub fn new(db: PgPool) -> Self {
+        Self { db }
     }
 }
 
@@ -801,16 +801,7 @@ impl AdminOpsStore for PgRedisAdminOpsStore {
     fn acquire_ticket_email_throttle(&self, user_id: i64) -> BoxFuture<'_, AppResult<bool>> {
         Box::pin(async move {
             let key = format!("ticket_sendEmailNotify_{user_id}");
-            let mut conn = self.redis.connection();
-            let set_res: Option<String> = redis::cmd("SET")
-                .arg(&key)
-                .arg("1")
-                .arg("NX")
-                .arg("EX")
-                .arg(1800)
-                .query_async(&mut conn)
-                .await?;
-            Ok(set_res.is_some())
+            pg_kv_set_nx(&self.db, &key, "1", 1800).await
         })
     }
 }
@@ -840,13 +831,13 @@ impl AdminOpsService {
 
     pub fn from_pg_redis(
         db: PgPool,
-        redis: RedisPool,
+        _redis: RuntimeRedisCache,
         settings: SettingService,
         mail: MailService,
         traffic_reset: TrafficResetService,
     ) -> Self {
         Self::new(
-            Arc::new(PgRedisAdminOpsStore::new(db, redis)),
+            Arc::new(PgRedisAdminOpsStore::new(db)),
             settings,
             mail,
             traffic_reset,

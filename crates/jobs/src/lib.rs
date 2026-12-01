@@ -10,13 +10,14 @@ use tokio_cron_scheduler::{Job, JobScheduler};
 use tracing::{error, info};
 use xboard_core::CoreContext;
 
-use crate::lock::{DistributedLock, RedisDistributedLock};
+use crate::lock::{DistributedLock, PgDistributedLock};
 use crate::metrics::JobMetricsRegistry;
 use crate::queue::{JobDispatcher, JobExecutorDeps, JobWorkerPool};
 use crate::tasks::{PgRedisJobMaintenanceStore, ScheduledTasks};
 
 /// Production cron scheduler + async worker runtime backed by `tokio-cron-scheduler`
-/// and Redis distributed locks (`onOneServer` + `withoutOverlapping`).
+/// and PostgreSQL distributed locks (`onOneServer` + `withoutOverlapping`), ensuring
+/// consistent locking across all replicas regardless of optional Redis cache toggles.
 pub struct JobRunner {
     ctx: CoreContext,
     metrics: Arc<JobMetricsRegistry>,
@@ -29,7 +30,7 @@ pub struct JobRunner {
 impl JobRunner {
     pub fn new(ctx: CoreContext) -> Self {
         let metrics = Arc::new(JobMetricsRegistry::new());
-        let lock: Arc<dyn DistributedLock> = Arc::new(RedisDistributedLock::new(ctx.redis.clone()));
+        let lock: Arc<dyn DistributedLock> = Arc::new(PgDistributedLock::new(ctx.db.clone()));
         let store = Arc::new(PgRedisJobMaintenanceStore::new(
             ctx.db.clone(),
             ctx.redis.clone(),
@@ -92,9 +93,9 @@ impl JobRunner {
             server_node: Some(self.ctx.server_node.clone()),
             stats: self.ctx.stats.clone(),
         };
-        let (dispatcher, pool) = JobDispatcher::spawn_with_redis(
+        let (dispatcher, pool) = JobDispatcher::spawn_with_pg(
             deps,
-            self.ctx.redis.clone(),
+            self.ctx.db.clone(),
             Arc::clone(&self.metrics),
             4,
             3,
@@ -109,7 +110,7 @@ impl JobRunner {
         self.tasks.touch_heartbeat(Utc::now()).await;
         self.scheduler = Some(sched);
 
-        info!("xboard-jobs cron scheduler and Redis-backed async worker pool started");
+        info!("xboard-jobs cron scheduler and PostgreSQL-backed durable async worker pool started");
         Ok(())
     }
 

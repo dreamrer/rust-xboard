@@ -3,16 +3,19 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use std::time::Duration;
+
 use lettre::message::{Mailbox, header::ContentType};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+use moka::future::Cache;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tracing::{error, warn};
 
 use crate::error::AppResult;
 use crate::models::MailTemplate;
-use crate::redis_pool::RedisPool;
+use crate::redis_pool::RuntimeRedisCache;
 use crate::security::is_forbidden_ssrf_ip;
 use crate::services::cache_keys;
 use crate::settings::SettingService;
@@ -49,17 +52,31 @@ pub trait MailStore: Send + Sync {
         template_name: &'a str,
         error: Option<&'a str>,
     ) -> BoxFuture<'a, AppResult<()>>;
+
+    /// Evicts a template from local L1 and optional L2 Redis caches after admin edits.
+    fn invalidate_template(&self, _template_name: &str) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
 }
 
-/// Production PostgreSQL + Redis store for `MailService`.
+/// Production PostgreSQL + L1 `moka` + optional L2 Redis store for `MailService`.
 pub struct PgRedisMailStore {
     db: PgPool,
-    redis: RedisPool,
+    redis: RuntimeRedisCache,
+    local_cache: Cache<String, Option<CustomMailTemplate>>,
 }
 
 impl PgRedisMailStore {
-    pub fn new(db: PgPool, redis: RedisPool) -> Self {
-        Self { db, redis }
+    pub fn new(db: PgPool, redis: RuntimeRedisCache) -> Self {
+        let local_cache = Cache::builder()
+            .max_capacity(128)
+            .time_to_live(Duration::from_secs(30))
+            .build();
+        Self {
+            db,
+            redis,
+            local_cache,
+        }
     }
 }
 
@@ -70,16 +87,25 @@ impl MailStore for PgRedisMailStore {
     ) -> BoxFuture<'_, AppResult<Option<CustomMailTemplate>>> {
         let name = template_name.to_string();
         Box::pin(async move {
+            // L1: Short process-local memory cache (30s TTL)
+            if let Some(hit) = self.local_cache.get(&name).await {
+                return Ok(hit);
+            }
+
+            // L2: Optional shared Redis cache (skipped automatically when disabled or in fallback)
             let cache_key = cache_keys::mail_template(&name);
-            if let Ok(Some(cached)) = self.redis.get_string(&cache_key).await {
+            if let Some(cached) = self.redis.get_string(&cache_key).await {
                 if cached == "none" {
+                    self.local_cache.insert(name, None).await;
                     return Ok(None);
                 }
                 if let Ok(parsed) = serde_json::from_str::<CustomMailTemplate>(&cached) {
+                    self.local_cache.insert(name, Some(parsed.clone())).await;
                     return Ok(Some(parsed));
                 }
             }
 
+            // L3: PostgreSQL source of truth
             let row: Option<MailTemplate> =
                 sqlx::query_as("SELECT * FROM v2_mail_templates WHERE name = $1")
                     .bind(&name)
@@ -92,16 +118,26 @@ impl MailStore for PgRedisMailStore {
                         subject: tpl.subject,
                         content: tpl.content,
                     };
+                    self.local_cache.insert(name, Some(custom.clone())).await;
                     if let Ok(json) = serde_json::to_string(&custom) {
-                        let _ = self.redis.set_string(&cache_key, &json, Some(3600)).await;
+                        self.redis.set_string(&cache_key, &json, 3600).await;
                     }
                     Ok(Some(custom))
                 }
                 None => {
-                    let _ = self.redis.set_string(&cache_key, "none", Some(3600)).await;
+                    self.local_cache.insert(name, None).await;
+                    self.redis.set_string(&cache_key, "none", 3600).await;
                     Ok(None)
                 }
             }
+        })
+    }
+
+    fn invalidate_template(&self, template_name: &str) -> BoxFuture<'_, ()> {
+        let name = template_name.to_string();
+        Box::pin(async move {
+            self.local_cache.invalidate(&name).await;
+            self.redis.del(&cache_keys::mail_template(&name)).await;
         })
     }
 
@@ -380,11 +416,15 @@ impl MailService {
         Self { store, transport }
     }
 
-    pub fn from_pg_redis(db: PgPool, redis: RedisPool, settings: SettingService) -> Self {
+    pub fn from_pg_redis(db: PgPool, redis: RuntimeRedisCache, settings: SettingService) -> Self {
         Self {
             store: Arc::new(PgRedisMailStore::new(db, redis)),
             transport: Arc::new(LettreMailTransport::new(settings)),
         }
+    }
+
+    pub async fn invalidate_template(&self, template_name: &str) {
+        self.store.invalidate_template(template_name).await;
     }
 
     /// Renders template variables safely, sends HTML mail, and logs result to `v2_mail_log`.

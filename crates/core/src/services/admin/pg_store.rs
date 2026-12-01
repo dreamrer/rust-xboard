@@ -11,7 +11,7 @@ use crate::models::{
     Coupon, GiftCardCode, GiftCardTemplate, Knowledge, MailTemplate, Notice, Order, Payment, Plan,
     Plugin, Server, ServerMachine, ServerRoute, Ticket, TicketMessage, User, normalize_email,
 };
-use crate::redis_pool::RedisPool;
+use crate::redis_pool::RuntimeRedisCache;
 use crate::security::escape_like_pattern;
 use crate::services::admin::dto::{
     AdminCouponQuery, AdminOrderQuery, AdminTicketQuery, AdminUserBulkScopeRequest, AdminUserQuery,
@@ -32,14 +32,14 @@ use crate::services::admin::store::{
 };
 use crate::services::cache_keys;
 
-/// Production PostgreSQL + Redis implementation of `AdminStore`.
+/// Production PostgreSQL + optional Redis cache implementation of `AdminStore`.
 pub struct PgRedisAdminStore {
     db: PgPool,
-    redis: RedisPool,
+    redis: RuntimeRedisCache,
 }
 
 impl PgRedisAdminStore {
-    pub fn new(db: PgPool, redis: RedisPool) -> Self {
+    pub fn new(db: PgPool, redis: RuntimeRedisCache) -> Self {
         Self { db, redis }
     }
 }
@@ -394,7 +394,7 @@ impl AdminStore for PgRedisAdminStore {
             .bind(&c)
             .execute(&self.db)
             .await?;
-            let _ = self.redis.del(&cache_keys::mail_template(&n)).await;
+            self.redis.del(&cache_keys::mail_template(&n)).await;
             Ok(())
         })
     }
@@ -406,7 +406,7 @@ impl AdminStore for PgRedisAdminStore {
                 .bind(&n)
                 .execute(&self.db)
                 .await?;
-            let _ = self.redis.del(&cache_keys::mail_template(&n)).await;
+            self.redis.del(&cache_keys::mail_template(&n)).await;
             Ok(())
         })
     }

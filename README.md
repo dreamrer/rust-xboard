@@ -1,12 +1,13 @@
 # Xboard Rust
 
-使用 **Rust + PostgreSQL + Redis + React 19** 完整重写的下一代代理面板与节点管理后端，在单进程高性能架构下保持对 **V2bX / XrayR / Xboard-Node**（UniProxy HTTP + WebSocket）及主流客户端订阅格式的全面兼容。
+使用 **Rust + PostgreSQL + React 19**（可选 Redis 缓存）完整重写的下一代代理面板与节点管理后端，默认只需 **PostgreSQL** 即可启动全部能力，节点与用户规模增长后可在后台一键热启用 Redis 缓存（无需重启、断开自动回退）。保持对 **V2bX / XrayR / Xboard-Node**（UniProxy HTTP + WebSocket）及主流客户端订阅格式的全面兼容。
 
 ---
 
 ## 核心特性
 
-- **高性能单二进制后端**：基于 Rust Cargo Workspace（`Axum` + `Tokio` + `SQLx` + `Redis` + `utoipa`），内嵌定时任务调度器、异步队列、节点 WebSocket 长连接与双端静态站点托管（SPA Fallback）。
+- **高性能单二进制、默认仅需 PostgreSQL**：基于 Rust Cargo Workspace（`Axum` + `Tokio` + `SQLx` + `utoipa`），内嵌定时任务调度器（PostgreSQL 分布式锁）、持久化异步队列、节点 WebSocket 长连接、进程内热点缓存与双端静态站点托管（SPA Fallback）。
+- **可选 Redis 读缓存热切换与自动回退**：小规模部署零 Redis 运维；规模扩大后按需接入 Redis 并在后台打开「启用 Redis 缓存」开关，面板先校验 `REDIS_URL` 连通性再无重启生效；Redis 临时断开时自动熔断回退 PostgreSQL，恢复后自动重连。
 - **零浮点精确账务与流量**：金额（余额、订单、佣金、手续费）统一使用 `i64`（单位：分），流量统一使用 `i64`（单位：字节），倍率与费率采用整数基点（`bps`），杜绝浮点精度漂移。
 - **100% 节点协议兼容**：完整实现 UniProxy V1/V2 HTTP（`config` / `user` / `push` / `alive` / `alivelist` / `status` + SHA-1 ETag `304 Not Modified`）与原生 Axum WebSocket 实时同步，覆盖 Shadowsocks（含 2022）、VMess、VLESS（Reality/WS/gRPC）、Trojan、Hysteria/Hysteria2、TUIC、AnyTLS、Socks、HTTP、Naive、Mieru。
 - **11 种客户端订阅引擎**：`crates/protocols` 无 IO 纯函数引擎，支持 Clash、ClashMeta (Mihomo)、Sing-Box、Surge、QuantumultX、Shadowrocket、Loon、Stash、Surfboard、Shadowsocks (SIP008) 与 General Base64，自动输出 `subscription-userinfo` 响应头及到期/流量提示节点。
@@ -23,7 +24,7 @@ rust-xboard/
 ├── crates/
 │   ├── core/            # 领域模型、SQLx/Redis 存储、认证、安全、支付网关与全部业务服务
 │   ├── protocols/       # 11 种客户端订阅纯函数渲染引擎
-│   ├── jobs/            # 10 项周期定时任务（Redis 分布式锁）与异步任务工作池
+│   ├── jobs/            # 10 项周期定时任务（PostgreSQL 分布式锁）与持久化异步工作池
 │   └── api/             # Axum HTTP/WS 路由、中间件、OpenAPI 导出、静态托管与 CLI 二进制
 ├── migrations/          # PostgreSQL SQLx 迁移脚本（JSONB / TIMESTAMPTZ / 约束与复合索引）
 ├── rules/               # 内置客户端默认分流规则模板
@@ -34,7 +35,7 @@ rust-xboard/
 │   └── PROGRESS.md      # 模块迁移与安全修复进度清单
 ├── openapi.json         # 自动导出的 OpenAPI 3.0.3 接口契约
 ├── Dockerfile           # 多阶段生产构建镜像（前端 + Rust Release + debian-slim）
-├── docker-compose.yml   # 一键编排（xboard-rust + postgres:17-alpine + redis:7-alpine）
+├── docker-compose.yml   # 一键编排（默认仅 postgres + xboard-rust；可选 --profile redis）
 └── .env.example         # 环境变量配置模板
 ```
 
@@ -63,9 +64,19 @@ openssl rand -hex 32   # -> JWT_SECRET
 
 ### 2. 启动服务
 
+默认模式（仅 PostgreSQL + 面板，无需 Redis）：
+
 ```bash
 docker compose up -d --build
 ```
+
+当节点与用户规模增长需要启用可选 Redis 缓存时：在 `.env` 中设置 `REDIS_URL=redis://redis:6379/0`，然后执行：
+
+```bash
+docker compose --profile redis up -d
+```
+
+最后登录管理后台 →「系统设置」打开 **「启用 Redis 缓存」** 开关即可（自动检测连通性并跨实例热生效，无需重启）。
 
 默认监听端口为 `7001`（可通过 `.env` 中 `APP_PORT` 修改），健康检查接口为 `GET /api/v1/health`。
 
@@ -86,7 +97,7 @@ docker compose exec xboard-rust xboard-cli install --email admin@example.com --p
 - **Rust**：1.88+（Workspace 使用 Rust Edition 2024）
 - **Node.js**：22+ 与 **pnpm**
 - **PostgreSQL**：16+ / 17
-- **Redis**：7+
+- **Redis**：7+（可选，用于多实例或高并发读缓存扩展）
 
 ### 后端开发与测试
 

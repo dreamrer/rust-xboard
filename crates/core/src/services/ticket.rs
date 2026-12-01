@@ -482,7 +482,7 @@ impl TicketService {
 
     pub fn from_pg_redis(
         db: PgPool,
-        _redis: crate::redis_pool::RedisPool,
+        _redis: crate::redis_pool::RuntimeRedisCache,
         settings: SettingService,
         _mail: crate::services::mail::MailService,
     ) -> Self {

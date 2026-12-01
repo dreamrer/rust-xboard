@@ -11,7 +11,7 @@ use utoipa::ToSchema;
 
 use crate::error::{AppError, AppResult};
 use crate::models::{Plan, TrafficResetLog, User, normalize_email};
-use crate::redis_pool::RedisPool;
+use crate::redis_pool::RuntimeRedisCache;
 use crate::settings::SettingService;
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -369,11 +369,11 @@ pub trait TrafficResetStore: Send + Sync {
 
 pub struct PgRedisTrafficResetStore {
     db: PgPool,
-    redis: RedisPool,
+    redis: RuntimeRedisCache,
 }
 
 impl PgRedisTrafficResetStore {
-    pub fn new(db: PgPool, redis: RedisPool) -> Self {
+    pub fn new(db: PgPool, redis: RuntimeRedisCache) -> Self {
         Self { db, redis }
     }
 }
@@ -513,7 +513,7 @@ impl TrafficResetStore for PgRedisTrafficResetStore {
             format!("user_subscription_{token}"),
         ];
         Box::pin(async move {
-            let _ = self.redis.del_many(&keys).await;
+            self.redis.del_many(&keys).await;
             Ok(())
         })
     }
@@ -695,7 +695,7 @@ impl TrafficResetService {
         Self { store, settings }
     }
 
-    pub fn from_pg_redis(db: PgPool, redis: RedisPool, settings: SettingService) -> Self {
+    pub fn from_pg_redis(db: PgPool, redis: RuntimeRedisCache, settings: SettingService) -> Self {
         Self::new(Arc::new(PgRedisTrafficResetStore::new(db, redis)), settings)
     }
 

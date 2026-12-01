@@ -21,7 +21,7 @@ use crate::db::{create_pg_pool, run_migrations};
 use crate::error::AppResult;
 use crate::ops_cli::OpsCliService;
 use crate::payments::PaymentGatewayRegistry;
-use crate::redis_pool::RedisPool;
+use crate::redis_pool::RuntimeRedisCache;
 use crate::services::admin::AdminService;
 use crate::services::admin::store::SystemMetricsProvider;
 use crate::services::admin_ops::AdminOpsService;
@@ -44,14 +44,14 @@ use crate::services::ticket::TicketService;
 use crate::services::traffic_reset::TrafficResetService;
 use crate::services::traffic_reset_admin::TrafficResetService as AdminTrafficResetService;
 use crate::services::user::UserCenterService;
-use crate::settings::SettingService;
+use crate::settings::{SettingService, load_redis_cache_enable_from_db};
 
 /// Shared core application infrastructure & domain service container.
 #[derive(Clone)]
 pub struct CoreContext {
     pub config: EnvConfig,
     pub db: PgPool,
-    pub redis: RedisPool,
+    pub redis: RuntimeRedisCache,
     pub settings: SettingService,
     pub auth: AuthService,
     pub captcha: CaptchaService,
@@ -83,7 +83,36 @@ impl CoreContext {
         let db = create_pg_pool(&config).await?;
         run_migrations(&db).await?;
 
-        let redis = RedisPool::connect(&config.redis_url).await?;
+        // PostgreSQL-first startup: Redis is optional and defaults to disabled.
+        // Only connect (best-effort with automatic fallback) when `redis_cache_enable` is enabled in PostgreSQL.
+        let redis = RuntimeRedisCache::new(config.redis_url.clone());
+        match load_redis_cache_enable_from_db(&db).await {
+            Ok(true) => {
+                redis.sync_from_flag(true).await;
+            }
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to read redis_cache_enable at startup; defaulting to PostgreSQL-only mode");
+            }
+        }
+
+        // Background multi-instance reconciler: syncs live `redis_cache_enable` toggles from PostgreSQL
+        // every 10s without restarting and auto-recovers after transient Redis disconnects.
+        {
+            let db_sync = db.clone();
+            let redis_sync = redis.clone();
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    if let Ok(db_enabled) = load_redis_cache_enable_from_db(&db_sync).await {
+                        redis_sync.sync_from_flag(db_enabled).await;
+                    }
+                }
+            });
+        }
+
         let settings = SettingService::new(db.clone(), redis.clone());
 
         let jwt = JwtManager::new(&config.jwt_secret, config.jwt_ttl_seconds)?;
@@ -100,7 +129,7 @@ impl CoreContext {
 
         let guest = GuestService::from_pg(db.clone(), settings.clone());
         let client = ClientService::from_pg(db.clone(), settings.clone());
-        let passport_store = Arc::new(PgRedisPassportStore::new(db.clone(), redis.clone()));
+        let passport_store = Arc::new(PgRedisPassportStore::new(db.clone()));
         let passport = PassportService::new(
             settings.clone(),
             captcha.clone(),

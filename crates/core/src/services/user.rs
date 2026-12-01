@@ -8,6 +8,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Datelike, TimeZone, Utc};
 use md5::{Digest, Md5};
+use moka::future::Cache;
 use rand::RngExt;
 use regex::Regex;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -22,11 +23,12 @@ use crate::crypto::password::{
     hash_password_argon2_async, validate_login_password, validate_new_password,
     verify_password_async,
 };
+use crate::db::{pg_kv_get, pg_kv_set};
 use crate::error::{AppError, AppResult};
 use crate::models::{
     CommissionLog, InviteCode, Knowledge, Notice, PersonalAccessToken, Plan, Server, StatUser, User,
 };
-use crate::redis_pool::RedisPool;
+use crate::redis_pool::RuntimeRedisCache;
 use crate::security::{
     ensure_safe_outbound_url, escape_like_pattern, sanitize_relative_redirect,
     validate_public_http_url,
@@ -555,6 +557,33 @@ pub trait UserCenterStore: Send + Sync {
         })
     }
 
+    /// Batch-loads `last_check_at` unix timestamps for `(target_server_id, server_type)` pairs.
+    /// Defaults to reading legacy `SERVER_{TYPE}_LAST_CHECK_AT_{ID}` keys via `cache_mget` for tests.
+    fn load_servers_last_check_at(
+        &self,
+        servers: &[(i64, String)],
+    ) -> BoxFuture<'_, AppResult<Vec<Option<i64>>>> {
+        let keys: Vec<String> = servers
+            .iter()
+            .map(|(target_id, server_type)| {
+                format!(
+                    "SERVER_{}_LAST_CHECK_AT_{target_id}",
+                    server_type.to_ascii_uppercase()
+                )
+            })
+            .collect();
+        Box::pin(async move {
+            let raw = self
+                .cache_mget(&keys)
+                .await
+                .unwrap_or_else(|_| vec![None; keys.len()]);
+            Ok(raw
+                .into_iter()
+                .map(|opt| opt.and_then(|s| s.trim().parse::<i64>().ok()))
+                .collect())
+        })
+    }
+
     fn list_available_servers_for_group(
         &self,
         group_id: i64,
@@ -597,15 +626,24 @@ pub trait UserCenterStore: Send + Sync {
     ) -> BoxFuture<'_, AppResult<Vec<StatUser>>>;
 }
 
-/// Production PostgreSQL + Redis implementation of `UserCenterStore`.
+/// Production PostgreSQL + L1 memory + optional Redis read-cache implementation of `UserCenterStore`.
 pub struct PgRedisUserCenterStore {
     db: PgPool,
-    redis: RedisPool,
+    redis: RuntimeRedisCache,
+    node_check_cache: Cache<i64, Option<i64>>,
 }
 
 impl PgRedisUserCenterStore {
-    pub fn new(db: PgPool, redis: RedisPool) -> Self {
-        Self { db, redis }
+    pub fn new(db: PgPool, redis: RuntimeRedisCache) -> Self {
+        let node_check_cache = Cache::builder()
+            .max_capacity(4_096)
+            .time_to_live(Duration::from_secs(5))
+            .build();
+        Self {
+            db,
+            redis,
+            node_check_cache,
+        }
     }
 }
 
@@ -819,16 +857,106 @@ impl UserCenterStore for PgRedisUserCenterStore {
     fn cache_set(&self, key: &str, value: &str, ttl_secs: u64) -> BoxFuture<'_, AppResult<()>> {
         let k = key.to_string();
         let v = value.to_string();
-        Box::pin(async move { self.redis.set_string(&k, &v, Some(ttl_secs)).await })
+        Box::pin(async move { pg_kv_set(&self.db, &k, &v, ttl_secs).await })
     }
 
     fn cache_get(&self, key: &str) -> BoxFuture<'_, AppResult<Option<String>>> {
         let k = key.to_string();
-        Box::pin(async move { self.redis.get_string(&k).await })
+        Box::pin(async move { pg_kv_get(&self.db, &k).await })
     }
 
-    fn cache_mget<'a>(&'a self, keys: &'a [String]) -> BoxFuture<'a, AppResult<Vec<Option<String>>>> {
-        Box::pin(async move { self.redis.mget_strings(keys).await })
+    fn load_servers_last_check_at(
+        &self,
+        servers: &[(i64, String)],
+    ) -> BoxFuture<'_, AppResult<Vec<Option<i64>>>> {
+        let items = servers.to_vec();
+        Box::pin(async move {
+            if items.is_empty() {
+                return Ok(Vec::new());
+            }
+            let keys: Vec<String> = items
+                .iter()
+                .map(|(target_id, server_type)| {
+                    format!(
+                        "SERVER_{}_LAST_CHECK_AT_{target_id}",
+                        server_type.to_ascii_uppercase()
+                    )
+                })
+                .collect();
+
+            // 1. Try optional shared Redis cache first when enabled & healthy
+            if let Some(redis_vals) = self.redis.mget_strings(&keys).await {
+                let mut results: Vec<Option<i64>> = redis_vals
+                    .into_iter()
+                    .map(|opt| opt.and_then(|s| s.trim().parse::<i64>().ok()))
+                    .collect();
+                let mut missing_ids: Vec<i64> = Vec::new();
+                for ((tid, _), ts) in items.iter().zip(results.iter()) {
+                    if ts.is_none() {
+                        missing_ids.push(*tid);
+                    }
+                }
+                if !missing_ids.is_empty() {
+                    missing_ids.sort_unstable();
+                    missing_ids.dedup();
+                    let rows: Vec<(i64, Option<i64>)> = sqlx::query_as(
+                        "SELECT server_id, last_check_at FROM v2_server_runtime_state WHERE server_id = ANY($1)",
+                    )
+                    .bind(&missing_ids)
+                    .fetch_all(&self.db)
+                    .await?;
+                    let db_map: std::collections::HashMap<i64, Option<i64>> =
+                        rows.into_iter().collect();
+                    let mut backfill = Vec::new();
+                    for (idx, (tid, _)) in items.iter().enumerate() {
+                        if results[idx].is_none()
+                            && let Some(Some(ts)) = db_map.get(tid)
+                        {
+                            results[idx] = Some(*ts);
+                            backfill.push((keys[idx].clone(), ts.to_string(), 3600_u64));
+                        }
+                    }
+                    if !backfill.is_empty() {
+                        self.redis.set_strings_ex_batch(&backfill).await;
+                    }
+                }
+                return Ok(results);
+            }
+
+            // 2. PostgreSQL + short 5s process-local cache when Redis is disabled or in fallback
+            let mut results: Vec<Option<i64>> = vec![None; items.len()];
+            let mut miss_indices = Vec::new();
+            let mut miss_ids = Vec::new();
+            for (idx, (tid, _)) in items.iter().enumerate() {
+                if let Some(cached) = self.node_check_cache.get(tid).await {
+                    results[idx] = cached;
+                } else {
+                    miss_indices.push(idx);
+                    miss_ids.push(*tid);
+                }
+            }
+            if !miss_ids.is_empty() {
+                miss_ids.sort_unstable();
+                miss_ids.dedup();
+                let rows: Vec<(i64, Option<i64>)> = sqlx::query_as(
+                    "SELECT server_id, last_check_at FROM v2_server_runtime_state WHERE server_id = ANY($1)",
+                )
+                .bind(&miss_ids)
+                .fetch_all(&self.db)
+                .await?;
+                let db_map: std::collections::HashMap<i64, Option<i64>> =
+                    rows.into_iter().collect();
+                for &tid in &miss_ids {
+                    let ts = db_map.get(&tid).copied().flatten();
+                    self.node_check_cache.insert(tid, ts).await;
+                }
+                for idx in miss_indices {
+                    let tid = items[idx].0;
+                    results[idx] = db_map.get(&tid).copied().flatten();
+                }
+            }
+            Ok(results)
+        })
     }
 
     fn list_available_servers_for_group(
@@ -1126,7 +1254,7 @@ impl UserCenterService {
 
     pub fn from_pg_redis(
         db: PgPool,
-        redis: RedisPool,
+        redis: RuntimeRedisCache,
         settings: SettingService,
     ) -> AppResult<Self> {
         let http = reqwest::Client::builder()
@@ -1409,25 +1537,18 @@ impl UserCenterService {
             && let Some(gid) = user.group_id
         {
             let servers = self.store.list_available_servers_for_group(gid).await?;
-            let check_keys: Vec<String> = servers
+            let targets: Vec<(i64, String)> = servers
                 .iter()
-                .map(|srv| {
-                    let upper_type = srv.server_type.to_ascii_uppercase();
-                    let target_id = srv.parent_id.unwrap_or(srv.id);
-                    format!("SERVER_{upper_type}_LAST_CHECK_AT_{target_id}")
-                })
+                .map(|srv| (srv.parent_id.unwrap_or(srv.id), srv.server_type.clone()))
                 .collect();
             let cached_checks = self
                 .store
-                .cache_mget(&check_keys)
+                .load_servers_last_check_at(&targets)
                 .await
                 .unwrap_or_else(|_| vec![None; servers.len()]);
 
             for (idx, srv) in servers.into_iter().enumerate() {
-                let last_check_at = cached_checks
-                    .get(idx)
-                    .and_then(|opt| opt.as_deref())
-                    .and_then(|raw| raw.trim().parse::<i64>().ok());
+                let last_check_at = cached_checks.get(idx).copied().flatten();
 
                 let is_online = u8::from(last_check_at.is_some_and(|ts| now_ts - 300 <= ts));
                 let cache_key = format!(

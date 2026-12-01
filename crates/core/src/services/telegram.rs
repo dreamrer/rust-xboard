@@ -14,9 +14,10 @@ use tracing::{error, info, warn};
 use utoipa::ToSchema;
 
 use crate::crypto::constant_time_eq_str;
+use crate::db::pg_kv_set_nx;
 use crate::error::{AppError, AppResult};
 use crate::models::{Order, Payment, Plan, Ticket, User};
-use crate::redis_pool::RedisPool;
+use crate::redis_pool::RuntimeRedisCache;
 use crate::security::validate_public_http_url;
 use crate::services::random_hex_32;
 use crate::settings::SettingService;
@@ -439,19 +440,15 @@ pub trait TelegramStore: Send + Sync {
 
 pub struct PgTelegramStore {
     db: PgPool,
-    redis: Option<RedisPool>,
 }
 
 impl PgTelegramStore {
     pub fn new(db: PgPool) -> Self {
-        Self { db, redis: None }
+        Self { db }
     }
 
-    pub fn with_redis(db: PgPool, redis: RedisPool) -> Self {
-        Self {
-            db,
-            redis: Some(redis),
-        }
+    pub fn with_redis(db: PgPool, _redis: RuntimeRedisCache) -> Self {
+        Self { db }
     }
 }
 
@@ -532,16 +529,12 @@ impl TelegramStore for PgTelegramStore {
         update_id: i64,
         ttl_secs: u64,
     ) -> BoxFuture<'_, AppResult<Option<bool>>> {
-        let redis = self.redis.clone();
         Box::pin(async move {
-            let Some(pool) = redis else {
-                return Ok(None);
-            };
             let key = format!("tg:webhook:update:{update_id}");
-            match pool.set_nx_ex(&key, "1", ttl_secs).await {
+            match pg_kv_set_nx(&self.db, &key, "1", ttl_secs).await {
                 Ok(claimed) => Ok(Some(claimed)),
                 Err(err) => {
-                    warn!(update_id, error = %err, "Redis Telegram update dedup failed, falling back to local map");
+                    warn!(update_id, error = %err, "PostgreSQL Telegram update dedup failed, falling back to local map");
                     Ok(None)
                 }
             }
@@ -594,7 +587,7 @@ impl TelegramService {
 
     pub fn from_pg_redis(
         db: PgPool,
-        redis: RedisPool,
+        redis: RuntimeRedisCache,
         settings: SettingService,
         tickets: Option<Arc<dyn TelegramTicketReplier>>,
     ) -> AppResult<Self> {

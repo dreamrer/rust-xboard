@@ -11,10 +11,29 @@ use tokio::sync::Mutex;
 use tracing::warn;
 
 use crate::error::AppResult;
-use crate::redis_pool::RedisPool;
+use crate::redis_pool::RuntimeRedisCache;
 
 pub const SETTINGS_REDIS_KEY: &str = "admin_settings";
+pub const REDIS_CACHE_ENABLE_KEY: &str = "redis_cache_enable";
 const DEFAULT_LOCAL_TTL: Duration = Duration::from_secs(10);
+
+/// Reads the persisted `redis_cache_enable` flag directly from PostgreSQL (`v2_settings`),
+/// bypassing L1/L2 caches so multi-instance reconcilers observe live switches immediately.
+pub async fn load_redis_cache_enable_from_db(db: &PgPool) -> AppResult<bool> {
+    let raw: Option<Option<String>> =
+        sqlx::query_scalar("SELECT value FROM v2_settings WHERE LOWER(name) = $1 LIMIT 1")
+            .bind(REDIS_CACHE_ENABLE_KEY)
+            .fetch_optional(db)
+            .await?;
+    let enabled = raw
+        .flatten()
+        .map(|s| {
+            let t = s.trim().to_ascii_lowercase();
+            matches!(t.as_str(), "1" | "true" | "yes" | "on")
+        })
+        .unwrap_or(false);
+    Ok(enabled)
+}
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -30,14 +49,14 @@ pub trait SettingStore: Send + Sync {
     fn delete_entry(&self, name: &str) -> BoxFuture<'_, AppResult<()>>;
 }
 
-/// Production L2 (Redis) + L3 (PostgreSQL `v2_settings`) backing store.
+/// Production L2 (optional Redis) + L3 (PostgreSQL `v2_settings`) backing store.
 pub struct PgRedisSettingStore {
     db: PgPool,
-    redis: RedisPool,
+    redis: RuntimeRedisCache,
 }
 
 impl PgRedisSettingStore {
-    pub fn new(db: PgPool, redis: RedisPool) -> Self {
+    pub fn new(db: PgPool, redis: RuntimeRedisCache) -> Self {
         Self { db, redis }
     }
 }
@@ -45,18 +64,13 @@ impl PgRedisSettingStore {
 impl SettingStore for PgRedisSettingStore {
     fn load_from_cache(&self) -> BoxFuture<'_, AppResult<Option<HashMap<String, String>>>> {
         Box::pin(async move {
-            match self.redis.get_string(SETTINGS_REDIS_KEY).await {
-                Ok(Some(json_str)) => match serde_json::from_str::<HashMap<String, String>>(&json_str)
-                {
-                    Ok(map) => Ok(Some(map)),
-                    Err(err) => {
-                        warn!(error = %err, "Corrupted admin_settings JSON in Redis, falling back to DB");
-                        Ok(None)
-                    }
-                },
-                Ok(None) => Ok(None),
+            let Some(json_str) = self.redis.get_string(SETTINGS_REDIS_KEY).await else {
+                return Ok(None);
+            };
+            match serde_json::from_str::<HashMap<String, String>>(&json_str) {
+                Ok(map) => Ok(Some(map)),
                 Err(err) => {
-                    warn!(error = %err, "Failed to read admin_settings from Redis, falling back to DB");
+                    warn!(error = %err, "Corrupted admin_settings JSON in Redis, falling back to DB");
                     Ok(None)
                 }
             }
@@ -66,22 +80,16 @@ impl SettingStore for PgRedisSettingStore {
     fn save_to_cache(&self, raw: &HashMap<String, String>) -> BoxFuture<'_, AppResult<()>> {
         let serialized = serde_json::to_string(raw).unwrap_or_else(|_| "{}".to_string());
         Box::pin(async move {
-            if let Err(err) = self
-                .redis
-                .set_string(SETTINGS_REDIS_KEY, &serialized, Some(3600))
-                .await
-            {
-                warn!(error = %err, "Failed to populate admin_settings in Redis");
-            }
+            self.redis
+                .set_string(SETTINGS_REDIS_KEY, &serialized, 3600)
+                .await;
             Ok(())
         })
     }
 
     fn invalidate_cache(&self) -> BoxFuture<'_, AppResult<()>> {
         Box::pin(async move {
-            if let Err(err) = self.redis.del(SETTINGS_REDIS_KEY).await {
-                warn!(error = %err, "Failed to delete admin_settings from Redis");
-            }
+            self.redis.del(SETTINGS_REDIS_KEY).await;
             Ok(())
         })
     }
@@ -176,7 +184,7 @@ pub struct SettingService {
 }
 
 impl SettingService {
-    pub fn new(db: PgPool, redis: RedisPool) -> Self {
+    pub fn new(db: PgPool, redis: RuntimeRedisCache) -> Self {
         Self::with_store(Arc::new(PgRedisSettingStore::new(db, redis)), DEFAULT_LOCAL_TTL)
     }
 

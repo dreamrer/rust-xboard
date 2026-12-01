@@ -13,7 +13,7 @@ use crate::crypto::password::hash_password_argon2;
 use crate::db::run_migrations;
 use crate::error::{AppError, AppResult};
 use crate::models::{Server, User, normalize_email};
-use crate::redis_pool::RedisPool;
+use crate::redis_pool::RuntimeRedisCache;
 use crate::services::guest::plan_transfer_to_bytes;
 use crate::services::telegram::TelegramService;
 use crate::services::{cache_keys, random_hex_32, validate_and_normalize_email};
@@ -320,11 +320,11 @@ pub trait OpsCliStore: Send + Sync {
 #[derive(Clone)]
 pub struct PgRedisOpsCliStore {
     db: PgPool,
-    redis: RedisPool,
+    redis: RuntimeRedisCache,
 }
 
 impl PgRedisOpsCliStore {
-    pub fn new(db: PgPool, redis: RedisPool) -> Self {
+    pub fn new(db: PgPool, redis: RuntimeRedisCache) -> Self {
         Self { db, redis }
     }
 }
@@ -514,13 +514,41 @@ impl OpsCliStore for PgRedisOpsCliStore {
 
     fn get_cache_i64<'a>(&'a self, key: &'a str) -> BoxFuture<'a, AppResult<Option<i64>>> {
         Box::pin(async move {
-            let raw = self.redis.get_string(key).await?;
-            Ok(raw.and_then(|s| s.trim().parse::<i64>().ok()))
+            if let Some(raw) = self.redis.get_string(key).await
+                && let Ok(v) = raw.trim().parse::<i64>()
+            {
+                return Ok(Some(v));
+            }
+            if let Some((_, id_str)) = key.rsplit_once("_LAST_CHECK_AT_")
+                && let Ok(server_id) = id_str.parse::<i64>()
+            {
+                let ts: Option<Option<i64>> = sqlx::query_scalar(
+                    "SELECT last_check_at FROM v2_server_runtime_state WHERE server_id = $1",
+                )
+                .bind(server_id)
+                .fetch_optional(&self.db)
+                .await?;
+                return Ok(ts.flatten());
+            }
+            Ok(None)
         })
     }
 
     fn delete_cache_key<'a>(&'a self, key: &'a str) -> BoxFuture<'a, AppResult<()>> {
-        Box::pin(async move { self.redis.del(key).await })
+        Box::pin(async move {
+            self.redis.del(key).await;
+            if let Some((_, id_str)) = key.rsplit_once("_LAST_CHECK_AT_")
+                && let Ok(server_id) = id_str.parse::<i64>()
+            {
+                sqlx::query(
+                    "UPDATE v2_server_runtime_state SET last_check_at = NULL, updated_at = NOW() WHERE server_id = $1",
+                )
+                .bind(server_id)
+                .execute(&self.db)
+                .await?;
+            }
+            Ok(())
+        })
     }
 
     fn import_legacy_bundle(
@@ -770,7 +798,7 @@ impl OpsCliService {
 
     pub fn from_pg_redis(
         db: PgPool,
-        redis: RedisPool,
+        redis: RuntimeRedisCache,
         settings: SettingService,
         telegram: TelegramService,
     ) -> Self {

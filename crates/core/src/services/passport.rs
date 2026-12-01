@@ -15,9 +15,9 @@ use crate::crypto::password::{
     validate_new_password, verify_password_async,
 };
 use crate::crypto::{constant_time_eq_str, sha256_hex};
+use crate::db::{pg_kv_del, pg_kv_get, pg_kv_set, pg_kv_take};
 use crate::error::{AppError, AppResult};
 use crate::models::{Plan, User};
-use crate::redis_pool::RedisPool;
 use crate::security::{sanitize_relative_redirect, validate_public_http_url};
 use crate::services::captcha::{CaptchaPayload, CaptchaService};
 use crate::services::guest::{get_email_whitelist_suffixes, plan_transfer_to_bytes};
@@ -188,38 +188,40 @@ pub trait PassportStore: Send + Sync {
     ) -> BoxFuture<'a, AppResult<i64>>;
 }
 
-/// Production PostgreSQL + Redis implementation of `PassportStore`.
+/// Production PostgreSQL implementation of `PassportStore`.
+/// Verification codes, one-time magic/quick-login tokens, send cooldowns, and login failure
+/// counters are always persisted in PostgreSQL `v2_ephemeral_kv` with atomic `DELETE ... RETURNING`
+/// so live toggling of optional Redis caching never invalidates in-flight codes or tokens.
 pub struct PgRedisPassportStore {
     db: PgPool,
-    redis: RedisPool,
 }
 
 impl PgRedisPassportStore {
-    pub fn new(db: PgPool, redis: RedisPool) -> Self {
-        Self { db, redis }
+    pub fn new(db: PgPool) -> Self {
+        Self { db }
     }
 }
 
 impl PassportStore for PgRedisPassportStore {
     fn cache_get(&self, key: &str) -> BoxFuture<'_, AppResult<Option<String>>> {
         let k = key.to_string();
-        Box::pin(async move { self.redis.get_string(&k).await })
+        Box::pin(async move { pg_kv_get(&self.db, &k).await })
     }
 
     fn cache_set(&self, key: &str, value: &str, ttl_secs: u64) -> BoxFuture<'_, AppResult<()>> {
         let k = key.to_string();
         let v = value.to_string();
-        Box::pin(async move { self.redis.set_string(&k, &v, Some(ttl_secs)).await })
+        Box::pin(async move { pg_kv_set(&self.db, &k, &v, ttl_secs).await })
     }
 
     fn cache_del(&self, key: &str) -> BoxFuture<'_, AppResult<()>> {
         let k = key.to_string();
-        Box::pin(async move { self.redis.del(&k).await })
+        Box::pin(async move { pg_kv_del(&self.db, &k).await })
     }
 
     fn cache_take(&self, key: &str) -> BoxFuture<'_, AppResult<Option<String>>> {
         let k = key.to_string();
-        Box::pin(async move { self.redis.get_del(&k).await })
+        Box::pin(async move { pg_kv_take(&self.db, &k).await })
     }
 
     fn user_exists_by_email(&self, email: &str) -> BoxFuture<'_, AppResult<bool>> {

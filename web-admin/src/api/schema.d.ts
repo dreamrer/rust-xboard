@@ -2714,6 +2714,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v2/{secure_path}/system/redisCache": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["system_get_redis_cache"];
+        put?: never;
+        post: operations["system_toggle_redis_cache"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v2/{secure_path}/theme/delete": {
         parameters: {
             query?: never;
@@ -4255,6 +4271,27 @@ export interface components {
                 recentJobs: number;
                 status: boolean;
                 wait: unknown;
+            };
+            error?: unknown;
+            message: string;
+            status: string;
+        };
+        /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
+        ApiEnvelope_RedisCacheStatusDto: {
+            /** @description Admin-facing runtime status for optional Redis caching (`GET/POST /system/redisCache`). */
+            data?: {
+                /** @description Whether `REDIS_URL` is configured in the deployment environment. */
+                configured: boolean;
+                /** @description Whether this instance currently has a healthy active Redis connection. */
+                connected: boolean;
+                /** @description Whether the PostgreSQL `redis_cache_enable` switch is currently enabled. */
+                enabled: boolean;
+                /** @description Optional last redacted connection/runtime error when in `"fallback"` state. */
+                last_error?: string | null;
+                /** @description Human-readable status summary displayed in the admin panel. */
+                message: string;
+                /** @description One of `"disabled"`, `"active"`, or `"fallback"`. */
+                state: string;
             };
             error?: unknown;
             message: string;
@@ -6023,6 +6060,21 @@ export interface components {
             auth_data?: string | null;
             redirect?: string | null;
         };
+        /** @description Admin-facing runtime status for optional Redis caching (`GET/POST /system/redisCache`). */
+        RedisCacheStatusDto: {
+            /** @description Whether `REDIS_URL` is configured in the deployment environment. */
+            configured: boolean;
+            /** @description Whether this instance currently has a healthy active Redis connection. */
+            connected: boolean;
+            /** @description Whether the PostgreSQL `redis_cache_enable` switch is currently enabled. */
+            enabled: boolean;
+            /** @description Optional last redacted connection/runtime error when in `"fallback"` state. */
+            last_error?: string | null;
+            /** @description Human-readable status summary displayed in the admin panel. */
+            message: string;
+            /** @description One of `"disabled"`, `"active"`, or `"fallback"`. */
+            state: string;
+        };
         /** @description Request body for `POST /passport/auth/register`. */
         RegisterRequest: {
             email: string;
@@ -6408,6 +6460,10 @@ export interface components {
         TicketWithdrawRequest: {
             withdraw_account: string;
             withdraw_method: string;
+        };
+        /** @description Request payload for `POST /api/v2/{secure_path}/system/redisCache`. */
+        ToggleRedisCacheRequest: {
+            enabled: boolean;
         };
         TrafficLogDto: {
             /** Format: int64 */
@@ -11363,6 +11419,56 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_SystemStatusDto"];
+                };
+            };
+        };
+    };
+    system_get_redis_cache: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Dynamic admin secure path */
+                secure_path: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Optional Redis cache runtime status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_RedisCacheStatusDto"];
+                };
+            };
+        };
+    };
+    system_toggle_redis_cache: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Dynamic admin secure path */
+                secure_path: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ToggleRedisCacheRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated optional Redis cache runtime status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_RedisCacheStatusDto"];
                 };
             };
         };

@@ -4,6 +4,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use sqlx::PgPool;
 use tracing::warn;
 use uuid::Uuid;
 use xboard_core::error::AppResult;
@@ -20,6 +21,61 @@ pub trait DistributedLock: Send + Sync {
 
     /// Atomically releases `key` only if its stored value still equals `token`.
     fn release(&self, key: &str, token: &str) -> BoxFuture<'_, AppResult<()>>;
+}
+
+/// PostgreSQL-backed distributed lock (`v2_distributed_lock`) guaranteeing `onOneServer()` +
+/// `withoutOverlapping()` semantics identically whether optional Redis caching is enabled or disabled.
+#[derive(Clone)]
+pub struct PgDistributedLock {
+    db: PgPool,
+}
+
+impl PgDistributedLock {
+    pub fn new(db: PgPool) -> Self {
+        Self { db }
+    }
+}
+
+impl DistributedLock for PgDistributedLock {
+    fn acquire(&self, key: &str, ttl_secs: u64) -> BoxFuture<'_, AppResult<Option<String>>> {
+        let key_owned = key.to_string();
+        let token = Uuid::new_v4().to_string();
+        let ttl = i64::try_from(ttl_secs.max(1)).unwrap_or(60) as f64;
+        Box::pin(async move {
+            let acquired: Option<String> = sqlx::query_scalar(
+                r#"
+                INSERT INTO v2_distributed_lock (lock_key, owner_token, expires_at)
+                VALUES ($1, $2, NOW() + make_interval(secs => $3))
+                ON CONFLICT (lock_key) DO UPDATE
+                    SET owner_token = EXCLUDED.owner_token,
+                        expires_at = EXCLUDED.expires_at
+                    WHERE v2_distributed_lock.expires_at <= NOW()
+                RETURNING owner_token
+                "#,
+            )
+            .bind(&key_owned)
+            .bind(&token)
+            .bind(ttl)
+            .fetch_optional(&self.db)
+            .await?;
+            Ok(acquired)
+        })
+    }
+
+    fn release(&self, key: &str, token: &str) -> BoxFuture<'_, AppResult<()>> {
+        let key_owned = key.to_string();
+        let token_owned = token.to_string();
+        Box::pin(async move {
+            sqlx::query(
+                "DELETE FROM v2_distributed_lock WHERE lock_key = $1 AND owner_token = $2",
+            )
+            .bind(&key_owned)
+            .bind(&token_owned)
+            .execute(&self.db)
+            .await?;
+            Ok(())
+        })
+    }
 }
 
 /// Redis-backed distributed lock using `SET key token NX EX ttl` + atomic Lua release.

@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::crypto::{constant_time_eq_str, sha256_hex};
 use crate::error::{AppError, AppResult};
 use crate::models::{Server, ServerMachine, ServerType, User};
-use crate::redis_pool::RedisPool;
+use crate::redis_pool::RuntimeRedisCache;
 use crate::settings::SettingService;
 
 const AUTH_INVALIDATE_CHANNEL: &str = "xboard:auth:invalidate";
@@ -208,7 +208,7 @@ pub struct PgAuthRepository {
     db: PgPool,
     settings: SettingService,
     user_cache: Cache<i64, AuthenticatedUser>,
-    redis: Option<RedisPool>,
+    redis: RuntimeRedisCache,
 }
 
 impl PgAuthRepository {
@@ -221,52 +221,85 @@ impl PgAuthRepository {
             db,
             settings,
             user_cache,
-            redis: None,
+            redis: RuntimeRedisCache::disabled(),
         }
     }
 
-    /// Enables cross-instance L1 cache invalidation via Redis Pub/Sub (`xboard:auth:invalidate`)
-    /// so user bans/privilege changes take effect immediately across all replicas with zero per-request RTT.
-    pub fn with_redis(db: PgPool, settings: SettingService, redis: RedisPool) -> Self {
+    /// Enables live-toggleable cross-instance L1 cache invalidation via Redis Pub/Sub
+    /// (`xboard:auth:invalidate`). When Redis caching is disabled, the background listener stays
+    /// dormant with zero network connections and activates automatically if enabled later.
+    pub fn with_redis(db: PgPool, settings: SettingService, redis: RuntimeRedisCache) -> Self {
         let mut repo = Self::new(db, settings);
         let cache_clone = repo.user_cache.clone();
-        let client = redis.client().clone();
+        let redis_clone = redis.clone();
         tokio::spawn(async move {
             use futures_util::StreamExt;
             loop {
-                match client.get_async_pubsub().await {
-                    Ok(mut pubsub) => {
+                let Some(pool) = redis_clone.active_pool() else {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    continue;
+                };
+                match tokio::time::timeout(
+                    Duration::from_secs(3),
+                    pool.client().get_async_pubsub(),
+                )
+                .await
+                {
+                    Ok(Ok(mut pubsub)) => {
                         if pubsub.subscribe(AUTH_INVALIDATE_CHANNEL).await.is_ok() {
                             let mut stream = pubsub.on_message();
-                            while let Some(msg) = stream.next().await {
-                                if let Ok(payload) = msg.get_payload::<String>()
-                                    && let Ok(uid) = payload.trim().parse::<i64>()
-                                {
-                                    cache_clone.invalidate(&uid).await;
+                            let mut check_tick = tokio::time::interval(Duration::from_secs(5));
+                            check_tick.tick().await;
+                            loop {
+                                tokio::select! {
+                                    maybe_msg = stream.next() => {
+                                        let Some(msg) = maybe_msg else { break; };
+                                        if let Ok(payload) = msg.get_payload::<String>()
+                                            && let Ok(uid) = payload.trim().parse::<i64>()
+                                        {
+                                            cache_clone.invalidate(&uid).await;
+                                        }
+                                    }
+                                    _ = check_tick.tick() => {
+                                        if !redis_clone.is_enabled() {
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "Auth invalidation Redis Pub/Sub disconnected; retrying");
+                    Ok(Err(err)) => {
+                        redis_clone.report_failure(&err);
+                    }
+                    Err(_) => {
+                        redis_clone.report_failure(&"Redis Pub/Sub connect timed out");
                     }
                 }
-                tokio::time::sleep(Duration::from_secs(3)).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
             }
         });
-        repo.redis = Some(redis);
+        repo.redis = redis;
         repo
     }
 
     pub async fn invalidate_user_cache(&self, user_id: i64) {
         self.user_cache.invalidate(&user_id).await;
-        if let Some(ref redis) = self.redis {
-            let mut conn = redis.connection();
-            let _: Result<i64, _> = redis::cmd("PUBLISH")
-                .arg(AUTH_INVALIDATE_CHANNEL)
-                .arg(user_id)
-                .query_async(&mut conn)
-                .await;
+        if let Some(pool) = self.redis.active_pool() {
+            let mut conn = pool.connection();
+            let res = tokio::time::timeout(
+                Duration::from_millis(800),
+                redis::cmd("PUBLISH")
+                    .arg(AUTH_INVALIDATE_CHANNEL)
+                    .arg(user_id)
+                    .query_async::<i64>(&mut conn),
+            )
+            .await;
+            match res {
+                Ok(Ok(_)) => self.redis.report_success(),
+                Ok(Err(err)) => self.redis.report_failure(&err),
+                Err(_) => self.redis.report_failure(&"Redis PUBLISH timed out"),
+            }
         }
     }
 }

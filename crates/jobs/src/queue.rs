@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sqlx::PgPool;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
@@ -194,6 +195,10 @@ impl JobExecutorDeps {
 #[derive(Clone)]
 enum DispatcherBackend {
     InMemory(mpsc::Sender<AsyncJob>),
+    Postgres {
+        db: PgPool,
+        notify: Arc<Notify>,
+    },
     Redis {
         redis: RedisPool,
         notify: Arc<Notify>,
@@ -220,7 +225,7 @@ async fn execute_with_retries(
     worker_idx: usize,
     attempts: usize,
     job: &AsyncJob,
-) {
+) -> Option<String> {
     let queue = job.queue_name();
     let name = job.job_name();
     let started = Instant::now();
@@ -252,10 +257,13 @@ async fn execute_with_retries(
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
     if let Some(err) = last_err {
-        metrics.record_failed(queue, name, &err.to_string(), true);
-        error!(job = name, elapsed_ms, error = %err, "Async job exhausted retries");
+        let msg = err.to_string();
+        metrics.record_failed(queue, name, &msg, true);
+        error!(job = name, elapsed_ms, error = %msg, "Async job exhausted retries");
+        Some(msg)
     } else {
         metrics.record_completed(queue, elapsed_ms);
+        None
     }
 }
 
@@ -327,6 +335,148 @@ impl JobDispatcher {
         (
             Self {
                 backend: DispatcherBackend::InMemory(tx),
+                metrics,
+            },
+            JobWorkerPool {
+                shutdown_tx: Some(shutdown_tx),
+                handles,
+            },
+        )
+    }
+
+    /// Creates a PostgreSQL-backed durable async queue (`v2_async_job` with `FOR UPDATE SKIP LOCKED`)
+    /// so queued jobs survive restarts and scale across multiple replicas without requiring Redis.
+    pub async fn spawn_with_pg(
+        deps: JobExecutorDeps,
+        db: PgPool,
+        metrics: Arc<JobMetricsRegistry>,
+        worker_count: usize,
+        max_attempts: usize,
+    ) -> (Self, JobWorkerPool) {
+        let workers = worker_count.max(1);
+        let attempts = max_attempts.max(1);
+
+        Self::register_default_queues(&metrics, workers);
+
+        // Recover any jobs stranded in `processing` (status=1) from a prior crash
+        match sqlx::query(
+            "UPDATE v2_async_job \
+             SET status = 0, locked_at = NULL, updated_at = NOW() \
+             WHERE status = 1 AND locked_at < NOW() - INTERVAL '5 minutes'",
+        )
+        .execute(&db)
+        .await
+        {
+            Ok(res) if res.rows_affected() > 0 => {
+                warn!(
+                    recovered = res.rows_affected(),
+                    "Recovered stranded PostgreSQL async jobs back to pending queue"
+                );
+            }
+            _ => {}
+        }
+
+        let notify = Arc::new(Notify::new());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut handles = Vec::with_capacity(workers);
+
+        for worker_idx in 0..workers {
+            let db_clone = db.clone();
+            let deps_clone = deps.clone();
+            let metrics_clone = Arc::clone(&metrics);
+            let notify_clone = Arc::clone(&notify);
+            let mut stop_rx = shutdown_rx.clone();
+
+            let handle = tokio::spawn(async move {
+                loop {
+                    if *stop_rx.borrow() {
+                        info!(
+                            worker = worker_idx,
+                            "Durable PostgreSQL job worker draining complete"
+                        );
+                        break;
+                    }
+
+                    let claimed: Result<Option<(i64, sqlx::types::Json<Value>)>, _> =
+                        sqlx::query_as(
+                            r#"
+                            UPDATE v2_async_job
+                            SET status = 1,
+                                locked_at = NOW(),
+                                attempts = attempts + 1,
+                                updated_at = NOW()
+                            WHERE id = (
+                                SELECT id
+                                FROM v2_async_job
+                                WHERE status = 0 AND available_at <= NOW()
+                                ORDER BY id ASC
+                                LIMIT 1
+                                FOR UPDATE SKIP LOCKED
+                            )
+                            RETURNING id, payload
+                            "#,
+                        )
+                        .fetch_optional(&db_clone)
+                        .await;
+
+                    match claimed {
+                        Ok(Some((job_id, sqlx::types::Json(raw_val)))) => {
+                            let err_opt = match serde_json::from_value::<AsyncJob>(raw_val) {
+                                Ok(job) => {
+                                    execute_with_retries(
+                                        &deps_clone,
+                                        &metrics_clone,
+                                        worker_idx,
+                                        attempts,
+                                        &job,
+                                    )
+                                    .await
+                                }
+                                Err(err) => {
+                                    let msg = format!("Corrupted AsyncJob payload: {err}");
+                                    error!(worker = worker_idx, job_id, error = %msg);
+                                    Some(msg)
+                                }
+                            };
+                            let (final_status, last_err): (i16, Option<String>) = match err_opt {
+                                None => (2, None),
+                                Some(msg) => (3, Some(msg)),
+                            };
+                            let _ = sqlx::query(
+                                "UPDATE v2_async_job \
+                                 SET status = $1, last_error = $2, updated_at = NOW() \
+                                 WHERE id = $3",
+                            )
+                            .bind(final_status)
+                            .bind(last_err)
+                            .bind(job_id)
+                            .execute(&db_clone)
+                            .await;
+                        }
+                        Ok(None) => {
+                            tokio::select! {
+                                _ = stop_rx.changed() => {}
+                                _ = notify_clone.notified() => {}
+                                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                            }
+                        }
+                        Err(err) => {
+                            warn!(worker = worker_idx, error = %err, "PostgreSQL job queue poll error");
+                            tokio::select! {
+                                _ = stop_rx.changed() => {}
+                                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                            }
+                        }
+                    }
+                }
+            });
+            handles.push(handle);
+        }
+
+        metrics.mark_workers_started();
+        (
+            Self {
+                backend: DispatcherBackend::Postgres { db, notify },
                 metrics,
             },
             JobWorkerPool {
@@ -468,6 +618,36 @@ impl JobDispatcher {
                     .record_failed(queue, "JobDispatcher", "worker channel closed", true);
                 AppError::Internal(anyhow::anyhow!("Job worker channel is closed"))
             }),
+            DispatcherBackend::Postgres { db, notify } => {
+                let job_name = job.job_name();
+                let payload = serde_json::to_value(&job).map_err(|err| {
+                    AppError::Internal(anyhow::anyhow!("Failed to serialize AsyncJob: {err}"))
+                })?;
+                let res = sqlx::query(
+                    r#"
+                    INSERT INTO v2_async_job (queue_name, job_name, payload, status, created_at, updated_at)
+                    VALUES ($1, $2, $3, 0, NOW(), NOW())
+                    "#,
+                )
+                .bind(queue)
+                .bind(job_name)
+                .bind(sqlx::types::Json(payload))
+                .execute(db)
+                .await;
+                match res {
+                    Ok(_) => {
+                        notify.notify_one();
+                        Ok(())
+                    }
+                    Err(err) => {
+                        self.metrics
+                            .record_failed(queue, job_name, &err.to_string(), true);
+                        Err(AppError::Internal(anyhow::anyhow!(
+                            "Failed to insert AsyncJob into PostgreSQL queue: {err}"
+                        )))
+                    }
+                }
+            }
             DispatcherBackend::Redis { redis, notify } => {
                 let raw = serde_json::to_string(&job).map_err(|err| {
                     AppError::Internal(anyhow::anyhow!("Failed to serialize AsyncJob: {err}"))
@@ -507,11 +687,11 @@ impl JobDispatcher {
                     AppError::Internal(anyhow::anyhow!("Failed to enqueue async job: {err}"))
                 })
             }
-            DispatcherBackend::Redis { .. } => {
+            DispatcherBackend::Postgres { .. } | DispatcherBackend::Redis { .. } => {
                 let this = self.clone();
                 tokio::spawn(async move {
                     if let Err(err) = this.dispatch(job).await {
-                        warn!(error = %err, "Background Redis job enqueue failed");
+                        warn!(error = %err, "Background durable job enqueue failed");
                     }
                 });
                 Ok(())

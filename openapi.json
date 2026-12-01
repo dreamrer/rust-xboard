@@ -7356,6 +7356,86 @@
         ]
       }
     },
+    "/api/v2/{secure_path}/system/redisCache": {
+      "get": {
+        "tags": [
+          "AdminSystem"
+        ],
+        "operationId": "system_get_redis_cache",
+        "parameters": [
+          {
+            "name": "secure_path",
+            "in": "path",
+            "description": "Dynamic admin secure path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Optional Redis cache runtime status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_RedisCacheStatusDto"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "AdminSystem"
+        ],
+        "operationId": "system_toggle_redis_cache",
+        "parameters": [
+          {
+            "name": "secure_path",
+            "in": "path",
+            "description": "Dynamic admin secure path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ToggleRedisCacheRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated optional Redis cache runtime status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_RedisCacheStatusDto"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/api/v2/{secure_path}/theme/delete": {
       "post": {
         "tags": [
@@ -12133,6 +12213,61 @@
                 "type": "boolean"
               },
               "wait": {}
+            }
+          },
+          "error": {},
+          "message": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "ApiEnvelope_RedisCacheStatusDto": {
+        "type": "object",
+        "description": "Standard JSON response envelope aligned with legacy `App\\Helpers\\ApiResponse`.",
+        "required": [
+          "status",
+          "message"
+        ],
+        "properties": {
+          "data": {
+            "type": "object",
+            "description": "Admin-facing runtime status for optional Redis caching (`GET/POST /system/redisCache`).",
+            "required": [
+              "configured",
+              "enabled",
+              "connected",
+              "state",
+              "message"
+            ],
+            "properties": {
+              "configured": {
+                "type": "boolean",
+                "description": "Whether `REDIS_URL` is configured in the deployment environment."
+              },
+              "connected": {
+                "type": "boolean",
+                "description": "Whether this instance currently has a healthy active Redis connection."
+              },
+              "enabled": {
+                "type": "boolean",
+                "description": "Whether the PostgreSQL `redis_cache_enable` switch is currently enabled."
+              },
+              "last_error": {
+                "type": "string",
+                "description": "Optional last redacted connection/runtime error when in `\"fallback\"` state.",
+                "nullable": true
+              },
+              "message": {
+                "type": "string",
+                "description": "Human-readable status summary displayed in the admin panel."
+              },
+              "state": {
+                "type": "string",
+                "description": "One of `\"disabled\"`, `\"active\"`, or `\"fallback\"`."
+              }
             }
           },
           "error": {},
@@ -17582,6 +17717,44 @@
           }
         }
       },
+      "RedisCacheStatusDto": {
+        "type": "object",
+        "description": "Admin-facing runtime status for optional Redis caching (`GET/POST /system/redisCache`).",
+        "required": [
+          "configured",
+          "enabled",
+          "connected",
+          "state",
+          "message"
+        ],
+        "properties": {
+          "configured": {
+            "type": "boolean",
+            "description": "Whether `REDIS_URL` is configured in the deployment environment."
+          },
+          "connected": {
+            "type": "boolean",
+            "description": "Whether this instance currently has a healthy active Redis connection."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether the PostgreSQL `redis_cache_enable` switch is currently enabled."
+          },
+          "last_error": {
+            "type": "string",
+            "description": "Optional last redacted connection/runtime error when in `\"fallback\"` state.",
+            "nullable": true
+          },
+          "message": {
+            "type": "string",
+            "description": "Human-readable status summary displayed in the admin panel."
+          },
+          "state": {
+            "type": "string",
+            "description": "One of `\"disabled\"`, `\"active\"`, or `\"fallback\"`."
+          }
+        }
+      },
       "RegisterRequest": {
         "type": "object",
         "description": "Request body for `POST /passport/auth/register`.",
@@ -18759,6 +18932,18 @@
           },
           "withdraw_method": {
             "type": "string"
+          }
+        }
+      },
+      "ToggleRedisCacheRequest": {
+        "type": "object",
+        "description": "Request payload for `POST /api/v2/{secure_path}/system/redisCache`.",
+        "required": [
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
           }
         }
       },

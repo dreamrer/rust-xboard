@@ -6,7 +6,7 @@ use utoipa::ToSchema;
 
 use crate::error::{AppError, AppResult};
 use crate::models::{Plan, TrafficResetLog, User};
-use crate::redis_pool::RedisPool;
+use crate::redis_pool::RuntimeRedisCache;
 use crate::settings::SettingService;
 
 pub const RESET_METHOD_FIRST_DAY_MONTH: i16 = 0;
@@ -382,15 +382,15 @@ pub struct ManualTrafficResetResult {
 #[derive(Clone)]
 pub struct TrafficResetService {
     db: PgPool,
-    redis: Option<RedisPool>,
+    redis: RuntimeRedisCache,
     settings: SettingService,
 }
 
 impl TrafficResetService {
-    pub fn from_pg_redis(db: PgPool, redis: RedisPool, settings: SettingService) -> Self {
+    pub fn from_pg_redis(db: PgPool, redis: RuntimeRedisCache, settings: SettingService) -> Self {
         Self {
             db,
-            redis: Some(redis),
+            redis,
             settings,
         }
     }
@@ -398,7 +398,7 @@ impl TrafficResetService {
     pub fn from_pg(db: PgPool, settings: SettingService) -> Self {
         Self {
             db,
-            redis: None,
+            redis: RuntimeRedisCache::disabled(),
             settings,
         }
     }
@@ -642,11 +642,13 @@ impl TrafficResetService {
 
         tx.commit().await?;
 
-        if let Some(ref redis) = self.redis {
-            let _ = redis.del(&format!("user_traffic_{}", user.id)).await;
-            let _ = redis.del(&format!("user_reset_status_{}", user.id)).await;
-            let _ = redis.del(&format!("user_subscription_{}", user.token)).await;
-        }
+        self.redis
+            .del_many(&[
+                format!("user_traffic_{}", user.id),
+                format!("user_reset_status_{}", user.id),
+                format!("user_subscription_{}", user.token),
+            ])
+            .await;
 
         Ok(ManualTrafficResetResult {
             user_id: user.id,

@@ -50,3 +50,130 @@ pub async fn run_migrations(pool: &PgPool) -> AppResult<()> {
     info!("PostgreSQL migrations verified and up to date");
     Ok(())
 }
+
+// =============================================================================
+// PostgreSQL Ephemeral KV Helpers (`v2_ephemeral_kv`)
+// Shared source of truth for verification codes, one-time tokens, login fail
+// counters, webhook/reminder dedup, and throttles — immune to Redis toggling.
+// =============================================================================
+
+/// Reads a non-expired value from `v2_ephemeral_kv`.
+pub async fn pg_kv_get(pool: &PgPool, key: &str) -> AppResult<Option<String>> {
+    let val: Option<String> = sqlx::query_scalar(
+        "SELECT value FROM v2_ephemeral_kv WHERE key = $1 AND expires_at > NOW()",
+    )
+    .bind(key)
+    .fetch_optional(pool)
+    .await?;
+    Ok(val)
+}
+
+/// Inserts or updates a key in `v2_ephemeral_kv` with `ttl_secs` expiration.
+pub async fn pg_kv_set(pool: &PgPool, key: &str, value: &str, ttl_secs: u64) -> AppResult<()> {
+    let ttl = i64::try_from(ttl_secs.max(1)).unwrap_or(i64::MAX) as f64;
+    sqlx::query(
+        r#"
+        INSERT INTO v2_ephemeral_kv (key, value, expires_at)
+        VALUES ($1, $2, NOW() + make_interval(secs => $3))
+        ON CONFLICT (key)
+        DO UPDATE SET value = EXCLUDED.value, expires_at = EXCLUDED.expires_at
+        "#,
+    )
+    .bind(key)
+    .bind(value)
+    .bind(ttl)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Deletes a key from `v2_ephemeral_kv`.
+pub async fn pg_kv_del(pool: &PgPool, key: &str) -> AppResult<()> {
+    sqlx::query("DELETE FROM v2_ephemeral_kv WHERE key = $1")
+        .bind(key)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Atomically consumes and returns a non-expired value (`DELETE ... RETURNING`)
+/// preventing concurrent replay of one-time tokens and verification codes.
+pub async fn pg_kv_take(pool: &PgPool, key: &str) -> AppResult<Option<String>> {
+    let val: Option<String> = sqlx::query_scalar(
+        "DELETE FROM v2_ephemeral_kv WHERE key = $1 AND expires_at > NOW() RETURNING value",
+    )
+    .bind(key)
+    .fetch_optional(pool)
+    .await?;
+    Ok(val)
+}
+
+/// Atomically acquires a lease key only if absent or already expired (`SET key val NX EX ttl`).
+/// Returns `true` if this caller newly acquired the key, `false` if still active.
+pub async fn pg_kv_set_nx(
+    pool: &PgPool,
+    key: &str,
+    value: &str,
+    ttl_secs: u64,
+) -> AppResult<bool> {
+    let ttl = i64::try_from(ttl_secs.max(1)).unwrap_or(i64::MAX) as f64;
+    let acquired: Option<String> = sqlx::query_scalar(
+        r#"
+        INSERT INTO v2_ephemeral_kv (key, value, expires_at)
+        VALUES ($1, $2, NOW() + make_interval(secs => $3))
+        ON CONFLICT (key) DO UPDATE
+            SET value = EXCLUDED.value, expires_at = EXCLUDED.expires_at
+            WHERE v2_ephemeral_kv.expires_at <= NOW()
+        RETURNING key
+        "#,
+    )
+    .bind(key)
+    .bind(value)
+    .bind(ttl)
+    .fetch_optional(pool)
+    .await?;
+    Ok(acquired.is_some())
+}
+
+/// Batch version of `pg_kv_set_nx`: returns a `Vec<bool>` aligned with `keys`.
+pub async fn pg_kv_set_nx_batch(
+    pool: &PgPool,
+    keys: &[String],
+    value: &str,
+    ttl_secs: u64,
+) -> AppResult<Vec<bool>> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ttl = i64::try_from(ttl_secs.max(1)).unwrap_or(i64::MAX) as f64;
+    let acquired_keys: Vec<String> = sqlx::query_scalar(
+        r#"
+        INSERT INTO v2_ephemeral_kv (key, value, expires_at)
+        SELECT k, $2, NOW() + make_interval(secs => $3)
+        FROM UNNEST($1::text[]) AS k
+        ON CONFLICT (key) DO UPDATE
+            SET value = EXCLUDED.value, expires_at = EXCLUDED.expires_at
+            WHERE v2_ephemeral_kv.expires_at <= NOW()
+        RETURNING key
+        "#,
+    )
+    .bind(keys)
+    .bind(value)
+    .bind(ttl)
+    .fetch_all(pool)
+    .await?;
+    let acquired_set: std::collections::HashSet<&str> =
+        acquired_keys.iter().map(String::as_str).collect();
+    Ok(keys.iter().map(|k| acquired_set.contains(k.as_str())).collect())
+}
+
+/// Deletes expired rows from `v2_ephemeral_kv` in bounded chunks.
+pub async fn pg_kv_cleanup_expired(pool: &PgPool) -> AppResult<u64> {
+    let res = sqlx::query(
+        "DELETE FROM v2_ephemeral_kv \
+         WHERE ctid IN (SELECT ctid FROM v2_ephemeral_kv WHERE expires_at <= NOW() LIMIT 5000)",
+    )
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}

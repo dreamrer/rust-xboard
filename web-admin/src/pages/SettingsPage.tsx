@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Mail, RotateCcw, Save, Send } from 'lucide-react';
+import { Database, Mail, RotateCcw, Save, Send } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import {
   ApiRequestError,
@@ -206,6 +206,38 @@ export function SettingsPage() {
     },
   });
 
+  const redisCacheQuery = useQuery({
+    queryKey: ['admin', 'redis-cache'],
+    queryFn: async () =>
+      unwrapEnvelope(
+        await apiClient.GET('/api/v2/{secure_path}/system/redisCache', {
+          params: { path: adminPathParams() },
+        }),
+      ),
+    refetchInterval: 15_000,
+  });
+
+  const toggleRedisCacheMutation = useMutation({
+    mutationFn: async (enabled: boolean) =>
+      unwrapEnvelope(
+        await apiClient.POST('/api/v2/{secure_path}/system/redisCache', {
+          params: { path: adminPathParams() },
+          body: { enabled },
+        }),
+      ),
+    onSuccess: (status) => {
+      queryClient.setQueryData(['admin', 'redis-cache'], status);
+      void queryClient.invalidateQueries({ queryKey: ['admin', 'config'] });
+      toast.success(status.message);
+    },
+    onError: (err) => {
+      void queryClient.invalidateQueries({ queryKey: ['admin', 'redis-cache'] });
+      toast.error(
+        err instanceof ApiRequestError ? err.message : 'Redis 连接测试失败，已继续使用 PostgreSQL',
+      );
+    },
+  });
+
   const resetMailTplMutation = useMutation({
     mutationFn: async () =>
       unwrapEnvelope(
@@ -225,8 +257,45 @@ export function SettingsPage() {
       <div>
         <h1 className="text-xl font-semibold text-foreground">系统全局设置</h1>
         <p className="text-xs text-secondary">
-          修改后实时写入 PostgreSQL 并刷新 L1 ArcSwap + L2 Redis 多级配置缓存，无需重启进程。
+          默认仅依赖 PostgreSQL 与进程内缓存；节点或用户增长后可随时开启下方 Redis 缓存开关，无需重启进程。
         </p>
+      </div>
+
+      {/* Optional Redis Cache Live Toggle */}
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-border bg-surface px-5 py-4">
+        <div className="flex items-start gap-3">
+          <div className="mt-0.5 rounded-lg bg-brand-soft p-2 text-brand">
+            <Database className="h-4 w-4" />
+          </div>
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-sm font-semibold text-foreground">启用 Redis 缓存</span>
+              <span
+                className={
+                  redisCacheQuery.data?.state === 'active'
+                    ? 'inline-flex items-center rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-xs font-medium text-emerald-600 dark:text-emerald-400'
+                    : redisCacheQuery.data?.state === 'fallback'
+                      ? 'inline-flex items-center rounded-full bg-amber-500/15 px-2.5 py-0.5 text-xs font-medium text-amber-600 dark:text-amber-400'
+                      : 'inline-flex items-center rounded-full bg-muted px-2.5 py-0.5 text-xs font-medium text-secondary'
+                }
+              >
+                {toggleRedisCacheMutation.isPending
+                  ? '正在测试 REDIS_URL 连接...'
+                  : (redisCacheQuery.data?.message ?? '加载状态中...')}
+              </span>
+            </div>
+            <p className="text-xs text-secondary">
+              {redisCacheQuery.data?.state === 'fallback' && redisCacheQuery.data.last_error
+                ? `最近错误：${redisCacheQuery.data.last_error}`
+                : '开启前将自动测试部署环境变量 REDIS_URL；若 Redis 临时断开将自动回退 PostgreSQL，恢复后自动重连。'}
+            </p>
+          </div>
+        </div>
+        <Switch
+          checked={Boolean(redisCacheQuery.data?.enabled)}
+          disabled={toggleRedisCacheMutation.isPending || redisCacheQuery.isLoading}
+          onCheckedChange={(checked) => toggleRedisCacheMutation.mutate(checked)}
+        />
       </div>
 
       <Tabs defaultValue="site" className="space-y-5">

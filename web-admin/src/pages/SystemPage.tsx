@@ -22,6 +22,17 @@ export function SystemPage() {
       ),
   });
 
+  const redisCacheQuery = useQuery({
+    queryKey: ['admin', 'redis-cache'],
+    queryFn: async () =>
+      unwrapEnvelope(
+        await apiClient.GET('/api/v2/{secure_path}/system/redisCache', {
+          params: { path: adminPathParams() },
+        }),
+      ),
+    refetchInterval: 15_000,
+  });
+
   const queueQuery = useQuery({
     queryKey: ['admin', 'queue-stats'],
     queryFn: async () =>
@@ -161,7 +172,7 @@ export function SystemPage() {
       </div>
 
       {/* Runtime Cards */}
-      <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+      <div className="grid grid-cols-2 gap-4 sm:grid-cols-5">
         <div className="rounded-xl border border-border bg-surface p-4">
           <span className="text-xs text-secondary">Cron 调度器状态</span>
           <p className="mt-1 text-lg font-semibold text-foreground">
@@ -172,6 +183,24 @@ export function SystemPage() {
           <span className="text-xs text-secondary">异步队列消费者</span>
           <p className="mt-1 text-lg font-semibold text-foreground">
             {queueQuery.data?.status ? '在线运行' : '待机'}
+          </p>
+        </div>
+        <div className="rounded-xl border border-border bg-surface p-4">
+          <span className="text-xs text-secondary">Redis 缓存状态</span>
+          <p
+            className={
+              redisCacheQuery.data?.state === 'active'
+                ? 'mt-1 text-lg font-semibold text-emerald-600 dark:text-emerald-400'
+                : redisCacheQuery.data?.state === 'fallback'
+                  ? 'mt-1 text-lg font-semibold text-amber-600 dark:text-amber-400'
+                  : 'mt-1 text-lg font-semibold text-foreground'
+            }
+          >
+            {redisCacheQuery.data?.state === 'active'
+              ? '已启用'
+              : redisCacheQuery.data?.state === 'fallback'
+                ? '已回退 PG'
+                : '未启用（仅 PG）'}
           </p>
         </div>
         <div className="rounded-xl border border-border bg-surface p-4 tabular-nums">

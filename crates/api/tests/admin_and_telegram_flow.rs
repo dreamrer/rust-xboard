@@ -2832,6 +2832,7 @@ fn openapi_3_0_3_spec_contains_all_domains_and_valid_refs() {
     assert!(paths.contains_key("/api/v2/{secure_path}/server/manage/generateEchKey"));
     assert!(paths.contains_key("/api/v2/{secure_path}/gift-card/generate-codes"));
     assert!(paths.contains_key("/api/v2/{secure_path}/traffic-reset/user/{userId}/history"));
+    assert!(paths.contains_key("/api/v2/{secure_path}/system/redisCache"));
 
     let schemas = spec["components"]["schemas"]
         .as_object()
@@ -3095,4 +3096,42 @@ async fn performance_reliability_batching_and_mail_counting_regressions() {
         sent, 1,
         "SMTP-failed recipient must not be counted in mass-mail sent_count"
     );
+
+    // D) Optional Redis cache admin API: defaults disabled, refuses enabling without reachable REDIS_URL,
+    //    and leaves PostgreSQL-only state untouched on failure
+    let (app, _h, admin_jwt, _member_jwt) = build_test_app();
+    let (st_get, body_get) = send_json(
+        &app,
+        Method::GET,
+        "/api/v2/secret-admin-x9/system/redisCache",
+        Some(&admin_jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st_get, StatusCode::OK);
+    assert_eq!(body_get["data"]["state"], "disabled");
+    assert_eq!(body_get["data"]["enabled"], false);
+    assert_eq!(body_get["data"]["configured"], false);
+
+    let (st_enable_fail, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v2/secret-admin-x9/system/redisCache",
+        Some(&admin_jwt),
+        Some(json!({ "enabled": true })),
+    )
+    .await;
+    assert_eq!(st_enable_fail, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (st_disable, body_disable) = send_json(
+        &app,
+        Method::POST,
+        "/api/v2/secret-admin-x9/system/redisCache",
+        Some(&admin_jwt),
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(st_disable, StatusCode::OK);
+    assert_eq!(body_disable["data"]["state"], "disabled");
+    assert_eq!(body_disable["data"]["enabled"], false);
 }

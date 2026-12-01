@@ -131,6 +131,12 @@ pub struct SystemStatusDto {
     pub schedule_last_runtime: Option<i64>,
 }
 
+/// Request payload for `POST /api/v2/{secure_path}/system/redisCache`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct ToggleRedisCacheRequest {
+    pub enabled: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct QueueWorkloadItemDto {
     pub name: String,

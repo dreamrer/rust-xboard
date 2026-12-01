@@ -6,12 +6,14 @@ use serde_json::{Value, json};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 use xboard_core::error::AppError;
+use xboard_core::redis_pool::RedisCacheStatusDto;
 use xboard_core::services::admin::dto::{
     AuditLogPageDto, AuditLogQuery, ConfigFetchQuery, FailedJobsPageDto, FailedJobsQuery,
     MailTemplateDetail, MailTemplateListItem, MailTemplateNameRequest, MailTemplateSaveRequest,
     MailTemplateTestRequest, PluginCodeRequest, PluginConfigUpdateRequest, PluginInfoDto,
     PluginListQuery, PluginTypeDto, QueueStatsDto, QueueWorkloadItemDto, SaveThemeConfigRequest,
     SetTelegramWebhookRequest, SystemStatusDto, ThemeListResponse, ThemeNameRequest,
+    ToggleRedisCacheRequest,
 };
 use xboard_core::services::telegram::SetTelegramWebhookResult;
 
@@ -637,6 +639,49 @@ pub async fn plugin_upgrade(
 
 #[utoipa::path(
     get,
+    path = "/api/v2/{secure_path}/system/redisCache",
+    tag = "AdminSystem",
+    security(("bearer_auth" = [])),
+    params(("secure_path" = String, Path, description = "Dynamic admin secure path")),
+    responses(
+        (status = 200, description = "Optional Redis cache runtime status", body = ApiEnvelope<RedisCacheStatusDto>)
+    )
+)]
+pub async fn system_get_redis_cache(
+    State(state): State<AppState>,
+    Path(_secure_path): Path<String>,
+    AdminUser(_admin): AdminUser,
+) -> ApiResult<Json<ApiEnvelope<RedisCacheStatusDto>>> {
+    let data = state.admin_service()?.get_redis_cache_status().await?;
+    Ok(ApiEnvelope::success(data))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v2/{secure_path}/system/redisCache",
+    tag = "AdminSystem",
+    security(("bearer_auth" = [])),
+    params(("secure_path" = String, Path, description = "Dynamic admin secure path")),
+    request_body = ToggleRedisCacheRequest,
+    responses(
+        (status = 200, description = "Updated optional Redis cache runtime status", body = ApiEnvelope<RedisCacheStatusDto>)
+    )
+)]
+pub async fn system_toggle_redis_cache(
+    State(state): State<AppState>,
+    Path(_secure_path): Path<String>,
+    AdminUser(_admin): AdminUser,
+    FlexibleBody(req): FlexibleBody<ToggleRedisCacheRequest>,
+) -> ApiResult<Json<ApiEnvelope<RedisCacheStatusDto>>> {
+    let data = state
+        .admin_service()?
+        .set_redis_cache_enabled(req.enabled)
+        .await?;
+    Ok(ApiEnvelope::success(data))
+}
+
+#[utoipa::path(
+    get,
     path = "/api/v2/{secure_path}/system/getSystemStatus",
     tag = "AdminSystem",
     security(("bearer_auth" = [])),
@@ -811,6 +856,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(plugin_disable))
         .routes(routes!(plugin_get_config, plugin_update_config))
         .routes(routes!(plugin_upgrade))
+        .routes(routes!(system_get_redis_cache, system_toggle_redis_cache))
         .routes(routes!(system_get_status))
         .routes(routes!(system_get_queue_stats))
         .routes(routes!(system_get_queue_workload))
