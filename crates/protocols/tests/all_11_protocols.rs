@@ -1015,3 +1015,153 @@ fn test_12_virtual_info_nodes_prefixes_filters_and_ua_matching() {
     assert_eq!(names[5], "[vless]JP-VLESS-gRPC");
     assert_eq!(names[6], "[Hy2]JP-Hysteria2");
 }
+
+#[test]
+fn test_13_xray_v26_11_9_vless_xhttp_pqv_encryption_and_finalmask_alignment() {
+    let mut user = sample_user();
+    user.show_info_to_server = false;
+
+    let v26_node = NodeConfig {
+        id: 99,
+        name: "US-VLESS-v26-XHTTP-PQ".to_string(),
+        node_type: "vless".to_string(),
+        host: "v26.xboard.test".to_string(),
+        port: 443,
+        ports: None,
+        password: None,
+        created_at: 1_700_000_000,
+        tags: vec!["v26".to_string()],
+        protocol_settings: json!({
+            "tls": 2,
+            "network": "xhttp",
+            "flow": "xtls-rprx-vision-udp443",
+            "encryption": {
+                "enabled": true,
+                "encryption": "mlkem768x25519plus.native.0rtt.clientPubKey",
+                "decryption": "mlkem768x25519plus.native.600s.serverPrivKey"
+            },
+            "network_settings": {
+                "path": "/xhttp-v26",
+                "host": "cdn.v26.test",
+                "mode": "packet-up",
+                "extra": {
+                    "noGRPCHeader": true,
+                    "xPaddingBytes": "100-1000",
+                    "scMaxEachPostBytes": 1000000
+                }
+            },
+            "reality_settings": {
+                "server_name": "www.microsoft.com",
+                "public_key": "REALITY_PUB_V26",
+                "short_id": "a1b2c3d4",
+                "spider_x": "/v26-spx",
+                "mldsa65Verify": "MLDSA65_VERIFY_PUB_KEY",
+                "allow_insecure": false
+            },
+            "utls": {
+                "enabled": true,
+                "fingerprint": "chrome"
+            },
+            "finalmask": {
+                "tcp": [{
+                    "type": "fragment",
+                    "settings": { "packets": "tlshello" }
+                }]
+            }
+        }),
+    };
+
+    // 1. General (Xray / v2rayN / V2Box share link): pqv, encryption, xhttp mode/extra, spx, fm
+    let general_sub =
+        render_subscription_structured(&user, vec![v26_node.clone()], ClientProtocolFlag::General)
+            .unwrap();
+    let gen_decoded =
+        String::from_utf8(BASE64_STD.decode(general_sub.body.trim()).unwrap()).unwrap();
+    let gen_line = gen_decoded.lines().next().unwrap();
+    let parsed_url = Url::parse(gen_line).expect("valid vless share URI");
+    let qmap: std::collections::HashMap<_, _> = parsed_url.query_pairs().into_owned().collect();
+    assert_eq!(qmap.get("type").map(String::as_str), Some("xhttp"));
+    assert_eq!(qmap.get("mode").map(String::as_str), Some("packet-up"));
+    assert_eq!(qmap.get("security").map(String::as_str), Some("reality"));
+    assert_eq!(
+        qmap.get("encryption").map(String::as_str),
+        Some("mlkem768x25519plus.native.0rtt.clientPubKey")
+    );
+    assert_eq!(
+        qmap.get("flow").map(String::as_str),
+        Some("xtls-rprx-vision-udp443")
+    );
+    assert_eq!(
+        qmap.get("pqv").map(String::as_str),
+        Some("MLDSA65_VERIFY_PUB_KEY")
+    );
+    assert_eq!(qmap.get("spx").map(String::as_str), Some("/v26-spx"));
+    assert_eq!(qmap.get("host").map(String::as_str), Some("cdn.v26.test"));
+    assert_eq!(qmap.get("path").map(String::as_str), Some("/xhttp-v26"));
+    let extra_val: Value = serde_json::from_str(qmap.get("extra").unwrap()).unwrap();
+    assert_eq!(extra_val["noGRPCHeader"], true);
+    let fm_val: Value = serde_json::from_str(qmap.get("fm").unwrap()).unwrap();
+    assert_eq!(fm_val["tcp"][0]["type"], "fragment");
+
+    // 2. ClashMeta / Mihomo: encryption, xhttp-opts kebab-case mapping, reality-opts PQ flag
+    let cm = render_subscription_structured(&user, vec![v26_node.clone()], ClientProtocolFlag::ClashMeta)
+        .unwrap();
+    let cm_yaml: Value = serde_saphyr::from_str(&cm.body).expect("valid Mihomo YAML");
+    let proxy = &cm_yaml["proxies"][0];
+    assert_eq!(
+        proxy["encryption"],
+        "mlkem768x25519plus.native.0rtt.clientPubKey"
+    );
+    assert_eq!(proxy["network"], "xhttp");
+    assert_eq!(proxy["xhttp-opts"]["path"], "/xhttp-v26");
+    assert_eq!(proxy["xhttp-opts"]["host"], "cdn.v26.test");
+    assert_eq!(proxy["xhttp-opts"]["mode"], "packet-up");
+    assert_eq!(proxy["xhttp-opts"]["no-grpc-header"], true);
+    assert_eq!(proxy["xhttp-opts"]["x-padding-bytes"], "100-1000");
+    assert_eq!(proxy["xhttp-opts"]["sc-max-each-post-bytes"], 1_000_000);
+    assert_eq!(proxy["reality-opts"]["support-x25519mlkem768"], true);
+
+    // 3. Shadowrocket: encryption, pqv, obfs=xhttp, mode, extra, fm, xtls=2
+    let sr = render_subscription_structured(
+        &user,
+        vec![v26_node.clone()],
+        ClientProtocolFlag::Shadowrocket,
+    )
+    .unwrap();
+    let sr_decoded = String::from_utf8(BASE64_STD.decode(sr.body.trim()).unwrap()).unwrap();
+    let sr_vless = sr_decoded
+        .lines()
+        .find(|l| l.starts_with("vless://"))
+        .expect("shadowrocket vless line");
+    let sr_url = Url::parse(sr_vless).expect("valid shadowrocket URI");
+    let sr_q: std::collections::HashMap<_, _> = sr_url.query_pairs().into_owned().collect();
+    assert_eq!(sr_q.get("xtls").map(String::as_str), Some("2"));
+    assert_eq!(
+        sr_q.get("encryption").map(String::as_str),
+        Some("mlkem768x25519plus.native.0rtt.clientPubKey")
+    );
+    assert_eq!(
+        sr_q.get("pqv").map(String::as_str),
+        Some("MLDSA65_VERIFY_PUB_KEY")
+    );
+    assert_eq!(sr_q.get("obfs").map(String::as_str), Some("xhttp"));
+    assert_eq!(sr_q.get("mode").map(String::as_str), Some("packet-up"));
+    assert!(sr_q.contains_key("extra"));
+    assert!(sr_q.contains_key("fm"));
+
+    // 4. Stash & Loon: XHTTP transport alignment
+    let stash = render_subscription_structured(&user, vec![v26_node.clone()], ClientProtocolFlag::Stash)
+        .unwrap();
+    let stash_yaml: Value = serde_saphyr::from_str(&stash.body).expect("valid Stash YAML");
+    assert_eq!(stash_yaml["proxies"][0]["network"], "xhttp");
+    assert_eq!(stash_yaml["proxies"][0]["xhttp-opts"]["mode"], "packet-up");
+    assert_eq!(
+        stash_yaml["proxies"][0]["encryption"],
+        "mlkem768x25519plus.native.0rtt.clientPubKey"
+    );
+
+    let loon =
+        render_subscription_structured(&user, vec![v26_node], ClientProtocolFlag::Loon).unwrap();
+    assert!(loon.body.contains("transport=xhttp"));
+    assert!(loon.body.contains("mode=packet-up"));
+}

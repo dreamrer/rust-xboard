@@ -582,3 +582,66 @@ pub fn render_clash_family_yaml(
     serde_saphyr::to_string(&config)
         .map_err(|err| ProtocolError::Serialize(format!("YAML serialize error: {err}")))
 }
+
+// =============================================================================
+// Xray-core v26.x Protocol Extractors (VLESS Encryption, ML-DSA-65, XHTTP, Finalmask)
+// =============================================================================
+
+/// Resolves VLESS client `encryption` string (`"none"` when disabled or blank).
+pub fn extract_vless_encryption(s: &Value) -> &str {
+    if json_bool(s, "/encryption/enabled") {
+        json_str(s, "/encryption/encryption")
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or("none")
+    } else {
+        "none"
+    }
+}
+
+/// Resolves REALITY post-quantum ML-DSA-65 verification key (`mldsa65Verify` -> `pqv`).
+pub fn extract_reality_mldsa65_verify(s: &Value) -> Option<&str> {
+    json_str(s, "/reality_settings/mldsa65Verify")
+        .or_else(|| json_str(s, "/reality_settings/mldsa65_verify"))
+        .or_else(|| json_str(s, "/reality_settings/pqv"))
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+}
+
+/// Resolves optional REALITY `spider_x` / `spiderX` path.
+pub fn extract_reality_spider_x(s: &Value) -> Option<&str> {
+    json_str(s, "/reality_settings/spider_x")
+        .or_else(|| json_str(s, "/reality_settings/spiderX"))
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+}
+
+/// Resolves XHTTP host from `/network_settings/host` or `/network_settings/headers/Host`.
+pub fn extract_xhttp_host(s: &Value) -> Option<&str> {
+    json_str(s, "/network_settings/host")
+        .or_else(|| json_str(s, "/network_settings/headers/Host"))
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+}
+
+/// Resolves non-empty XHTTP `extra` JSON object/array from `/network_settings/extra`.
+pub fn extract_xhttp_extra(s: &Value) -> Option<&Value> {
+    let extra = s.pointer("/network_settings/extra")?;
+    match extra {
+        Value::Object(map) if !map.is_empty() => Some(extra),
+        Value::Array(arr) if !arr.is_empty() => Some(extra),
+        _ => None,
+    }
+}
+
+/// Serializes non-empty Xray v26 `finalmask` config into compact JSON for share-link `fm` parameter.
+pub fn extract_finalmask_json(s: &Value) -> Option<String> {
+    let fm = s
+        .get("finalmask")
+        .or_else(|| s.pointer("/network_settings/finalmask"))?;
+    match fm {
+        Value::Object(map) if !map.is_empty() => serde_json::to_string(fm).ok(),
+        Value::Array(arr) if !arr.is_empty() => serde_json::to_string(fm).ok(),
+        _ => None,
+    }
+}

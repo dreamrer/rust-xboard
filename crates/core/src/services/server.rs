@@ -216,6 +216,10 @@ pub fn build_node_config_json(node: &Server, routes: &[NodeRouteItem]) -> Map<St
         "networkSettings".to_string(),
         non_empty_value(ps.get("network_settings")),
     );
+    let finalmask = non_empty_value(ps.get("finalmask"));
+    if !finalmask.is_null() {
+        cfg.insert("finalmask".to_string(), finalmask);
+    }
 
     match node_type {
         "shadowsocks" => {
@@ -257,11 +261,18 @@ pub fn build_node_config_json(node: &Server, routes: &[NodeRouteItem]) -> Map<St
         }
         "trojan" => {
             let tls = json_int(ps.get("tls"), 1);
-            let sni = ps
-                .pointer("/tls_settings/server_name")
-                .or_else(|| ps.get("server_name"))
-                .cloned()
-                .unwrap_or(Value::Null);
+            let sni = if tls == 2 {
+                ps.pointer("/reality_settings/server_name")
+                    .or_else(|| ps.pointer("/tls_settings/server_name"))
+                    .or_else(|| ps.get("server_name"))
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            } else {
+                ps.pointer("/tls_settings/server_name")
+                    .or_else(|| ps.get("server_name"))
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            };
             let tls_settings = if tls == 2 {
                 ps.get("reality_settings").cloned().unwrap_or(Value::Null)
             } else {
@@ -280,7 +291,10 @@ pub fn build_node_config_json(node: &Server, routes: &[NodeRouteItem]) -> Map<St
             let tls = json_int(ps.get("tls"), 0);
             let decryption = if json_bool(ps.pointer("/encryption/enabled"), false) {
                 ps.pointer("/encryption/decryption")
-                    .cloned()
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| Value::String(s.to_string()))
                     .unwrap_or(Value::Null)
             } else {
                 Value::Null
@@ -1800,5 +1814,84 @@ mod tests {
         assert_eq!(normalize_device_ip("198.51.100.7"), "198.51.100.7");
         assert_eq!(normalize_device_ip("[2001:db8::1]:443"), "2001:db8::1");
         assert_eq!(normalize_device_ip("2001:db8::1"), "2001:db8::1");
+    }
+
+    #[test]
+    fn xray_v26_11_9_uniproxy_config_forwards_finalmask_mldsa65_xhttp_and_decryption() {
+        let mut node = make_sample_node(
+            "vless",
+            json!({
+                "network": "xhttp",
+                "network_settings": {
+                    "path": "/xhttp-v26",
+                    "host": "cdn.example.com",
+                    "mode": "packet-up",
+                    "extra": {
+                        "noGRPCHeader": true,
+                        "scMaxEachPostBytes": 1000000
+                    }
+                },
+                "tls": 2,
+                "flow": "xtls-rprx-vision-udp443",
+                "encryption": {
+                    "enabled": true,
+                    "encryption": "mlkem768x25519plus.native.0rtt.clientPub",
+                    "decryption": "mlkem768x25519plus.native.600s.serverPriv"
+                },
+                "reality_settings": {
+                    "server_name": "www.microsoft.com",
+                    "server_port": 443,
+                    "private_key": "priv_v26",
+                    "public_key": "pub_v26",
+                    "short_id": "a1b2c3d4",
+                    "spider_x": "/v26",
+                    "mldsa65Seed": "seed_mldsa65_priv",
+                    "mldsa65Verify": "verify_mldsa65_pub"
+                },
+                "finalmask": {
+                    "tcp": [{
+                        "type": "fragment",
+                        "settings": { "packets": "tlshello", "length": "10-20", "interval": "10-20" }
+                    }]
+                }
+            }),
+        );
+        node.custom_outbounds = Some(Json(json!([{ "tag": "direct", "protocol": "freedom" }])));
+        node.custom_routes = Some(Json(json!([{ "type": "field", "domain": ["geosite:cn"], "outboundTag": "direct" }])));
+
+        let cfg = build_node_config_json(&node, &[]);
+        assert_eq!(cfg["protocol"], "vless");
+        assert_eq!(cfg["network"], "xhttp");
+        assert_eq!(cfg["networkSettings"]["mode"], "packet-up");
+        assert_eq!(cfg["networkSettings"]["extra"]["noGRPCHeader"], true);
+        assert_eq!(cfg["flow"], "xtls-rprx-vision-udp443");
+        assert_eq!(cfg["decryption"], "mlkem768x25519plus.native.600s.serverPriv");
+        assert_eq!(cfg["tls"], 2);
+        assert_eq!(cfg["tls_settings"]["mldsa65Seed"], "seed_mldsa65_priv");
+        assert_eq!(cfg["tls_settings"]["mldsa65Verify"], "verify_mldsa65_pub");
+        assert_eq!(cfg["finalmask"]["tcp"][0]["type"], "fragment");
+        assert_eq!(cfg["custom_outbounds"][0]["tag"], "direct");
+        assert_eq!(cfg["custom_routes"][0]["outboundTag"], "direct");
+
+        // Trojan Reality falls back to `reality_settings.server_name` and forwards `finalmask`
+        let trojan_node = make_sample_node(
+            "trojan",
+            json!({
+                "network": "xhttp",
+                "tls": 2,
+                "reality_settings": {
+                    "server_name": "reality-trojan.example.com",
+                    "private_key": "priv_tr",
+                    "public_key": "pub_tr",
+                    "short_id": "beef",
+                    "mldsa65Seed": "tr_seed"
+                },
+                "finalmask": { "type": "none" }
+            }),
+        );
+        let tr_cfg = build_node_config_json(&trojan_node, &[]);
+        assert_eq!(tr_cfg["server_name"], "reality-trojan.example.com");
+        assert_eq!(tr_cfg["tls_settings"]["mldsa65Seed"], "tr_seed");
+        assert_eq!(tr_cfg["finalmask"]["type"], "none");
     }
 }

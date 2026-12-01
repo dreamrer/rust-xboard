@@ -269,3 +269,14 @@
 - [x] **后台无重启开关与自动熔断回退**：
   - `RuntimeRedisCache` 内置 3s 连接探测、800ms 单次缓存操作超时与 15s 熔断自动回退机制；10s 后台同步器自动同步多实例间 PostgreSQL `redis_cache_enable` 开关状态并在 Redis 恢复后自动重连
   - 新增 `GET/POST /api/v2/{secure_path}/system/redisCache` 接口、重新导出 `openapi.json` 及双端 SDK，并在管理后台系统设置页提供单一「启用 Redis 缓存」开关与实时状态提示
+
+---
+
+## 十一、 Xray-core v26.11.9 全特性对齐（无内置内核，支持任意外部 Xray v26.11.9 节点后端）
+
+- [x] **UniProxy 节点下发对齐 ([server.rs](file:///d:/机场面板/Xboard/rust-xboard/crates/core/src/services/server.rs))**：`build_node_config_json` 补齐 `finalmask` 透传、VLESS 抗量子 `decryption` 空串规范化、Trojan Reality `server_name` 回退，以及 `reality_settings`（含 `mldsa65Seed`/`mldsa65Verify`/`spider_x`）、`xhttp` `networkSettings`（含 `mode`/`extra`）、`custom_outbounds`/`custom_routes` 完整透传
+- [x] **跨客户端订阅引擎对齐 (`crates/protocols`)**：
+  - `general`（Xray / v2rayN / v2rayNG / V2Box）：补齐 REALITY 后量子验证公钥 `pqv`（`mldsa65Verify`）、自定义 `spx`、VLESS `encryption`、XHTTP `mode`/`extra` 及 `finalmask`（`fm`）
+  - `clash_meta`（Mihomo）：补齐 `xhttp-opts`（自动映射 `noGRPCHeader`/`xPaddingBytes`/`scMaxEachPostBytes`/`downloadSettings`/`xmux` 等 kebab-case 字段）及 `reality-opts.support-x25519mlkem768`
+  - `shadowrocket` / `stash` / `loon`：补齐 `xtls-rprx-vision-udp443`、`encryption`、`pqv`、XHTTP `mode`/`extra` 与 `fm` 参数
+- [x] **管理端节点表单无损升级 ([NodeFormDrawer.tsx](file:///d:/机场面板/Xboard/rust-xboard/web-admin/src/components/nodes/NodeFormDrawer.tsx))**：补齐 VLESS `encryption`/`decryption`、`xtls-rprx-vision-udp443`、XHTTP `mode`/`extra` JSON、REALITY `mldsa65Seed`/`mldsa65Verify`/`spider_x`、`finalmask` JSON 与 `custom_outbounds`/`custom_routes` JSON 校验编辑，并在编辑保存时无损保留其他未知扩展字段

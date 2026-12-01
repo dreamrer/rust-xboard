@@ -2,8 +2,10 @@ use std::collections::BTreeMap;
 
 use crate::helpers::{
     b64_std, b64_url_nopad, build_query_rfc1738, build_query_rfc3986, bytes_to_gb_hundredths,
-    extract_alpn, first_str, format_date_ymd, format_hundredths, get_tls_fingerprint, json_bool,
-    json_i64, json_str, raw_urlencode, subscription_userinfo_value, wrap_ipv6,
+    extract_alpn, extract_finalmask_json, extract_reality_mldsa65_verify, extract_vless_encryption,
+    extract_xhttp_extra, extract_xhttp_host, first_str, format_date_ymd, format_hundredths,
+    get_tls_fingerprint, json_bool, json_i64, json_str, raw_urlencode, subscription_userinfo_value,
+    wrap_ipv6,
 };
 use crate::{ClientProtocolFlag, NodeConfig, ProtocolError, RenderedSubscription, UserSubscriptionInfo};
 
@@ -184,7 +186,7 @@ fn build_vless(uuid: &str, node: &NodeConfig) -> String {
         let xtls_val = match flow {
             "none" => Some("0"),
             "xtls-rprx-direct" => Some("1"),
-            "xtls-rprx-vision" => Some("2"),
+            "xtls-rprx-vision" | "xtls-rprx-vision-udp443" => Some("2"),
             _ => None,
         };
         if let Some(xv) = xtls_val {
@@ -192,6 +194,10 @@ fn build_vless(uuid: &str, node: &NodeConfig) -> String {
             tls_added = true;
             q.push(("xtls", xv.to_string()));
         }
+    }
+    let enc = extract_vless_encryption(s);
+    if enc != "none" {
+        q.push(("encryption", enc.to_string()));
     }
 
     match json_i64(s, "/tls").unwrap_or(0) {
@@ -227,6 +233,9 @@ fn build_vless(uuid: &str, node: &NodeConfig) -> String {
             }
             if let Some(sid) = json_str(s, "/reality_settings/short_id") {
                 q.push(("sid", sid.to_string()));
+            }
+            if let Some(pqv) = extract_reality_mldsa65_verify(s) {
+                q.push(("pqv", pqv.to_string()));
             }
             if let Some(fp) = get_tls_fingerprint(s) {
                 q.push(("fp", fp));
@@ -293,12 +302,21 @@ fn build_vless(uuid: &str, node: &NodeConfig) -> String {
             if let Some(path) = json_str(s, "/network_settings/path") {
                 q.push(("path", path.to_string()));
             }
-            let host = json_str(s, "/network_settings/host").unwrap_or(&node.host);
+            let host = extract_xhttp_host(s).unwrap_or(&node.host);
             q.push(("obfsParam", host.to_string()));
             let mode = json_str(s, "/network_settings/mode").unwrap_or("auto");
             q.push(("mode", mode.to_string()));
+            if let Some(extra) = extract_xhttp_extra(s)
+                && let Ok(extra_str) = serde_json::to_string(extra)
+            {
+                q.push(("extra", extra_str));
+            }
         }
         _ => {}
+    }
+
+    if let Some(fm) = extract_finalmask_json(s) {
+        q.push(("fm", fm));
     }
 
     format!("vless://{userinfo}?{}\r\n", build_query_rfc3986(&q))
@@ -321,6 +339,9 @@ fn build_trojan(password: &str, node: &NodeConfig) -> String {
             }
             if let Some(sni) = json_str(s, "/reality_settings/server_name") {
                 q.push(("sni", sni.to_string()));
+            }
+            if let Some(pqv) = extract_reality_mldsa65_verify(s) {
+                q.push(("pqv", pqv.to_string()));
             }
         }
         _ => {
@@ -379,12 +400,21 @@ fn build_trojan(password: &str, node: &NodeConfig) -> String {
             if let Some(path) = json_str(s, "/network_settings/path") {
                 q.push(("path", path.to_string()));
             }
-            let host = json_str(s, "/network_settings/host").unwrap_or(&node.host);
+            let host = extract_xhttp_host(s).unwrap_or(&node.host);
             q.push(("obfsParam", host.to_string()));
             let mode = json_str(s, "/network_settings/mode").unwrap_or("auto");
             q.push(("mode", mode.to_string()));
+            if let Some(extra) = extract_xhttp_extra(s)
+                && let Ok(extra_str) = serde_json::to_string(extra)
+            {
+                q.push(("extra", extra_str));
+            }
         }
         _ => {}
+    }
+
+    if let Some(fm) = extract_finalmask_json(s) {
+        q.push(("fm", fm));
     }
 
     let query = build_query_rfc1738(&q);

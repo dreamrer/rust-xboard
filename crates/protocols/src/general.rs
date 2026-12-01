@@ -3,9 +3,10 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value, json};
 
 use crate::helpers::{
-    b64_std, b64_url_nopad, build_query_rfc1738, extract_alpn, first_str, get_tls_fingerprint,
-    json_bool, json_i64, json_str, raw_urlencode, string_vec, subscription_userinfo_value,
-    wrap_ipv6,
+    b64_std, b64_url_nopad, build_query_rfc1738, extract_alpn, extract_finalmask_json,
+    extract_reality_mldsa65_verify, extract_reality_spider_x, extract_vless_encryption,
+    extract_xhttp_extra, extract_xhttp_host, first_str, get_tls_fingerprint, json_bool, json_i64,
+    json_str, raw_urlencode, string_vec, subscription_userinfo_value, wrap_ipv6,
 };
 use crate::{ClientProtocolFlag, NodeConfig, ProtocolError, RenderedSubscription, UserSubscriptionInfo};
 
@@ -180,11 +181,7 @@ fn build_vless(uuid: &str, node: &NodeConfig) -> String {
     let addr = wrap_ipv6(&node.host);
     let name = raw_urlencode(&node.name);
 
-    let enc = if json_bool(s, "/encryption/enabled") {
-        json_str(s, "/encryption/encryption").unwrap_or("none")
-    } else {
-        "none"
-    };
+    let enc = extract_vless_encryption(s);
     let net_raw = json_str(s, "/network").unwrap_or("tcp");
     let mut mode = "multi".to_string();
     let mut net_type = net_raw.to_string();
@@ -219,7 +216,13 @@ fn build_vless(uuid: &str, node: &NodeConfig) -> String {
                 tls_pairs.push(("sni", sni.to_string()));
                 tls_pairs.push(("servername", sni.to_string()));
             }
-            tls_pairs.push(("spx", "/".to_string()));
+            tls_pairs.push((
+                "spx",
+                extract_reality_spider_x(s).unwrap_or("/").to_string(),
+            ));
+            if let Some(pqv) = extract_reality_mldsa65_verify(s) {
+                tls_pairs.push(("pqv", pqv.to_string()));
+            }
             if let Some(fp) = get_tls_fingerprint(s) {
                 tls_pairs.push(("fp", fp));
             }
@@ -270,16 +273,13 @@ fn build_vless(uuid: &str, node: &NodeConfig) -> String {
             if let Some(path) = json_str(s, "/network_settings/path") {
                 net_pairs.push(("path", path.to_string()));
             }
-            let host = json_str(s, "/network_settings/host").unwrap_or(&node.host);
+            let host = extract_xhttp_host(s).unwrap_or(&node.host);
             net_pairs.push(("host", host.to_string()));
             mode = json_str(s, "/network_settings/mode")
                 .unwrap_or("auto")
                 .to_string();
-            if let Some(extra) = s.pointer("/network_settings/extra")
-                && (extra.is_object() || extra.is_array())
+            if let Some(extra) = extract_xhttp_extra(s)
                 && let Ok(extra_str) = serde_json::to_string(extra)
-                && extra_str != "{}"
-                && extra_str != "[]"
             {
                 net_pairs.push(("extra", extra_str));
             }
@@ -298,6 +298,9 @@ fn build_vless(uuid: &str, node: &NodeConfig) -> String {
     }
     q.extend(tls_pairs);
     q.extend(net_pairs);
+    if let Some(fm) = extract_finalmask_json(s) {
+        q.push(("fm", fm));
+    }
 
     format!(
         "vless://{uuid}@{addr}:{}?{}#{name}\r\n",
@@ -323,6 +326,9 @@ fn build_trojan(password: &str, node: &NodeConfig) -> String {
             }
             if let Some(sni) = json_str(s, "/reality_settings/server_name") {
                 q.push(("sni", sni.to_string()));
+            }
+            if let Some(pqv) = extract_reality_mldsa65_verify(s) {
+                q.push(("pqv", pqv.to_string()));
             }
             if let Some(fp) = get_tls_fingerprint(s) {
                 q.push(("fp", fp));
@@ -386,20 +392,21 @@ fn build_trojan(password: &str, node: &NodeConfig) -> String {
             if let Some(path) = json_str(s, "/network_settings/path") {
                 q.push(("path", path.to_string()));
             }
-            let host = json_str(s, "/network_settings/host").unwrap_or(&node.host);
+            let host = extract_xhttp_host(s).unwrap_or(&node.host);
             q.push(("host", host.to_string()));
             let mode = json_str(s, "/network_settings/mode").unwrap_or("auto");
             q.push(("mode", mode.to_string()));
-            if let Some(extra) = s.pointer("/network_settings/extra")
-                && (extra.is_object() || extra.is_array())
+            if let Some(extra) = extract_xhttp_extra(s)
                 && let Ok(extra_str) = serde_json::to_string(extra)
-                && extra_str != "{}"
-                && extra_str != "[]"
             {
                 q.push(("extra", extra_str));
             }
         }
         _ => {}
+    }
+
+    if let Some(fm) = extract_finalmask_json(s) {
+        q.push(("fm", fm));
     }
 
     format!(

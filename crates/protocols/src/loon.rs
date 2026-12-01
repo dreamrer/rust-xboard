@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use crate::helpers::{
-    first_str, json_bool, json_i64, json_str, parse_plugin_opts, sanitize_conf_token,
-    subscription_userinfo_value,
+    extract_xhttp_host, first_str, json_bool, json_i64, json_str, parse_plugin_opts,
+    sanitize_conf_token, subscription_userinfo_value,
 };
 use crate::{ClientProtocolFlag, NodeConfig, ProtocolError, RenderedSubscription, UserSubscriptionInfo};
 
@@ -302,6 +302,16 @@ fn build_vless(password: &str, node: &NodeConfig) -> String {
             }
             let host = json_str(s, "/network_settings/host").unwrap_or(&node.host);
             parts.push(format!("host={host}"));
+        }
+        Some("xhttp") => {
+            parts.push("transport=xhttp".to_string());
+            if let Some(path) = json_str(s, "/network_settings/path") {
+                parts.push(format!("path={path}"));
+            }
+            let host = extract_xhttp_host(s).unwrap_or(&node.host);
+            parts.push(format!("host={host}"));
+            let mode = json_str(s, "/network_settings/mode").unwrap_or("auto");
+            parts.push(format!("mode={mode}"));
         }
         _ => {
             parts.push("transport=tcp".to_string());

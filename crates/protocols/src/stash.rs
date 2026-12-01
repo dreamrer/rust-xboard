@@ -3,8 +3,9 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value, json};
 
 use crate::helpers::{
-    extract_alpn, get_tls_fingerprint, json_bool, json_i64, json_str, raw_urlencode,
-    render_clash_family_yaml, string_vec, subscription_userinfo_value,
+    extract_alpn, extract_vless_encryption, extract_xhttp_host, get_tls_fingerprint, json_bool,
+    json_i64, json_str, raw_urlencode, render_clash_family_yaml, string_vec,
+    subscription_userinfo_value,
 };
 use crate::templates::DEFAULT_CLASH_YAML;
 use crate::{ClientProtocolFlag, NodeConfig, ProtocolError, RenderedSubscription, UserSubscriptionInfo};
@@ -167,6 +168,10 @@ fn build_vless(uuid: &str, node: &NodeConfig) -> Value {
     obj.insert("port".to_string(), json!(node.port));
     obj.insert("uuid".to_string(), json!(uuid));
     obj.insert("udp".to_string(), json!(true));
+    let enc = extract_vless_encryption(s);
+    if enc != "none" {
+        obj.insert("encryption".to_string(), json!(enc));
+    }
 
     if let Some(fp) = get_tls_fingerprint(s) {
         obj.insert("client-fingerprint".to_string(), json!(fp));
@@ -264,6 +269,22 @@ fn build_vless(uuid: &str, node: &NodeConfig) -> Value {
                 h2_opts.insert("host".to_string(), json!(hosts));
             }
             obj.insert("h2-opts".to_string(), Value::Object(h2_opts));
+        }
+        Some("xhttp") => {
+            obj.insert("network".to_string(), json!("xhttp"));
+            let mut xhttp_opts = Map::new();
+            if let Some(path) = json_str(s, "/network_settings/path") {
+                xhttp_opts.insert("path".to_string(), json!(path));
+            }
+            if let Some(host) = extract_xhttp_host(s) {
+                xhttp_opts.insert("host".to_string(), json!(host));
+            }
+            if let Some(mode) = json_str(s, "/network_settings/mode") {
+                xhttp_opts.insert("mode".to_string(), json!(mode));
+            }
+            if !xhttp_opts.is_empty() {
+                obj.insert("xhttp-opts".to_string(), Value::Object(xhttp_opts));
+            }
         }
         _ => {}
     }

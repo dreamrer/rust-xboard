@@ -76,14 +76,19 @@ const nodeFormSchema = z.object({
   wsPath: z.string(),
   wsHost: z.string(),
   grpcServiceName: z.string(),
+  xhttpMode: z.string(),
+  xhttpExtraText: z.string(),
 
   // Shadowsocks specific
   ssCipher: z.string(),
   ssPlugin: z.string(),
   ssPluginOpts: z.string(),
 
-  // VLESS specific
+  // VLESS specific (Flow & Xray v26 Post-Quantum VLESS Encryption)
   vlessFlow: z.string(),
+  vlessEncryptionEnabled: z.boolean(),
+  vlessEncryption: z.string(),
+  vlessDecryption: z.string(),
 
   // TLS / Reality / ECH / uTLS
   tlsMode: z.coerce.number().int(),
@@ -103,6 +108,14 @@ const nodeFormSchema = z.object({
   realityPrivateKey: z.string(),
   realityPublicKey: z.string(),
   realityShortId: z.string(),
+  realitySpiderX: z.string(),
+  realityMldsa65Seed: z.string(),
+  realityMldsa65Verify: z.string(),
+
+  // Xray v26 Finalmask & Node Custom Outbounds / Routes (JSON)
+  finalmaskText: z.string(),
+  customOutboundsText: z.string(),
+  customRoutesText: z.string(),
 
   // Hysteria2 specific
   hyVersion: z.coerce.number().int(),
@@ -154,6 +167,36 @@ function readBool(obj: Record<string, unknown>, key: string, fallback = false): 
   return fallback;
 }
 
+function formatOptionalJson(val: unknown): string {
+  if (val === null || val === undefined) return '';
+  if (typeof val === 'string') return val.trim();
+  if (Array.isArray(val) && val.length === 0) return '';
+  if (typeof val === 'object' && Object.keys(val as Record<string, unknown>).length === 0) return '';
+  try {
+    return JSON.stringify(val, null, 2);
+  } catch {
+    return '';
+  }
+}
+
+function parseOptionalJson(raw: string, label: string, expectArray = false): unknown | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    throw new Error(`${label} 必须是合法的 JSON 格式`);
+  }
+  if (expectArray && !Array.isArray(parsed)) {
+    throw new Error(`${label} 必须是 JSON 数组（例如 [...]）`);
+  }
+  if (!expectArray && (typeof parsed !== 'object' || parsed === null)) {
+    throw new Error(`${label} 必须是 JSON 对象或数组`);
+  }
+  return parsed;
+}
+
 function buildDefaultValues(node: Schemas['AdminServerDto'] | null): NodeFormValues {
   if (!node) {
     return {
@@ -175,10 +218,15 @@ function buildDefaultValues(node: Schemas['AdminServerDto'] | null): NodeFormVal
       wsPath: '/',
       wsHost: '',
       grpcServiceName: 'grpc',
+      xhttpMode: 'auto',
+      xhttpExtraText: '',
       ssCipher: '2022-blake3-aes-128-gcm',
       ssPlugin: '',
       ssPluginOpts: '',
       vlessFlow: 'xtls-rprx-vision',
+      vlessEncryptionEnabled: false,
+      vlessEncryption: '',
+      vlessDecryption: '',
       tlsMode: 2,
       tlsServerName: '',
       tlsAllowInsecure: false,
@@ -194,6 +242,12 @@ function buildDefaultValues(node: Schemas['AdminServerDto'] | null): NodeFormVal
       realityPrivateKey: '',
       realityPublicKey: '',
       realityShortId: '',
+      realitySpiderX: '/',
+      realityMldsa65Seed: '',
+      realityMldsa65Verify: '',
+      finalmaskText: '',
+      customOutboundsText: '',
+      customRoutesText: '',
       hyVersion: 2,
       hyUpMbps: 200,
       hyDownMbps: 200,
@@ -213,6 +267,7 @@ function buildDefaultValues(node: Schemas['AdminServerDto'] | null): NodeFormVal
   const tlsSettings = readObj(ps.tls_settings);
   const tlsObj = readObj(ps.tls);
   const realitySettings = readObj(ps.reality_settings);
+  const encryptionObj = readObj(ps.encryption);
   const utlsObj = readObj(ps.utls);
   const echObj = readObj(tlsSettings.ech ?? tlsObj.ech);
   const bwObj = readObj(ps.bandwidth);
@@ -257,10 +312,15 @@ function buildDefaultValues(node: Schemas['AdminServerDto'] | null): NodeFormVal
     wsPath: readStr(netSettings, 'path', '/'),
     wsHost: readStr(netHeaders, 'Host', readStr(netSettings, 'host', '')),
     grpcServiceName: readStr(netSettings, 'serviceName', 'grpc'),
+    xhttpMode: readStr(netSettings, 'mode', 'auto'),
+    xhttpExtraText: formatOptionalJson(netSettings.extra),
     ssCipher: readStr(ps, 'cipher', '2022-blake3-aes-128-gcm'),
     ssPlugin: readStr(ps, 'plugin', ''),
     ssPluginOpts: readStr(ps, 'plugin_opts', ''),
     vlessFlow: readStr(ps, 'flow', ''),
+    vlessEncryptionEnabled: readBool(encryptionObj, 'enabled', false),
+    vlessEncryption: readStr(encryptionObj, 'encryption', ''),
+    vlessDecryption: readStr(encryptionObj, 'decryption', ''),
     tlsMode: readNum(ps, 'tls', normalizedType === 'trojan' ? 1 : 0),
     tlsServerName: readStr(tlsSettings, 'server_name', readStr(tlsObj, 'server_name', '')),
     tlsAllowInsecure: readBool(
@@ -280,6 +340,20 @@ function buildDefaultValues(node: Schemas['AdminServerDto'] | null): NodeFormVal
     realityPrivateKey: readStr(realitySettings, 'private_key', ''),
     realityPublicKey: readStr(realitySettings, 'public_key', ''),
     realityShortId: readStr(realitySettings, 'short_id', ''),
+    realitySpiderX: readStr(realitySettings, 'spider_x', readStr(realitySettings, 'spiderX', '/')),
+    realityMldsa65Seed: readStr(
+      realitySettings,
+      'mldsa65Seed',
+      readStr(realitySettings, 'mldsa65_seed', ''),
+    ),
+    realityMldsa65Verify: readStr(
+      realitySettings,
+      'mldsa65Verify',
+      readStr(realitySettings, 'mldsa65_verify', readStr(realitySettings, 'pqv', '')),
+    ),
+    finalmaskText: formatOptionalJson(ps.finalmask),
+    customOutboundsText: formatOptionalJson(node.custom_outbounds),
+    customRoutesText: formatOptionalJson(node.custom_routes),
     hyVersion: readNum(ps, 'version', 2),
     hyUpMbps: readNum(bwObj, 'up', 200),
     hyDownMbps: readNum(bwObj, 'down', 200),
@@ -293,179 +367,290 @@ function buildDefaultValues(node: Schemas['AdminServerDto'] | null): NodeFormVal
   };
 }
 
-function serializeProtocolSettings(v: NodeFormValues): Record<string, unknown> {
+function serializeProtocolSettings(
+  v: NodeFormValues,
+  existingProtocolSettings: unknown,
+  preserveExisting: boolean,
+): Record<string, unknown> {
+  const base: Record<string, unknown> = preserveExisting
+    ? { ...readObj(existingProtocolSettings) }
+    : {};
+  const existingNetSettings = preserveExisting ? readObj(base.network_settings) : {};
+  const existingTlsSettings = preserveExisting ? readObj(base.tls_settings) : {};
+  const existingTlsObj = preserveExisting ? readObj(base.tls) : {};
+  const existingReality = preserveExisting ? readObj(base.reality_settings) : {};
+  const existingEncryption = preserveExisting ? readObj(base.encryption) : {};
+  const existingUtls = preserveExisting ? readObj(base.utls) : {};
+  const existingBw = preserveExisting ? readObj(base.bandwidth) : {};
+  const existingObfs = preserveExisting ? readObj(base.obfs) : {};
+
   const alpn = v.tlsAlpnText
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
 
+  const parsedFinalmask = parseOptionalJson(v.finalmaskText, 'Finalmask 配置', false);
+
   const buildTransportSettings = () => {
-    if (v.network === 'ws' || v.network === 'httpupgrade' || v.network === 'xhttp') {
-      return {
+    const netBase =
+      preserveExisting && readStr(base, 'network', '') === v.network
+        ? { ...existingNetSettings }
+        : {};
+    if (v.network === 'xhttp') {
+      const parsedExtra = parseOptionalJson(v.xhttpExtraText, 'XHTTP extra 配置', false);
+      const next: Record<string, unknown> = {
+        ...netBase,
         path: v.wsPath.trim() || '/',
-        ...(v.wsHost.trim() ? { headers: { Host: v.wsHost.trim() }, host: v.wsHost.trim() } : {}),
+        mode: v.xhttpMode.trim() || 'auto',
       };
+      if (v.wsHost.trim()) {
+        next.host = v.wsHost.trim();
+        next.headers = { ...readObj(netBase.headers), Host: v.wsHost.trim() };
+      } else {
+        delete next.host;
+      }
+      if (parsedExtra !== null) {
+        next.extra = parsedExtra;
+      } else {
+        delete next.extra;
+      }
+      return next;
+    }
+    if (v.network === 'ws' || v.network === 'httpupgrade') {
+      const next: Record<string, unknown> = {
+        ...netBase,
+        path: v.wsPath.trim() || '/',
+      };
+      if (v.wsHost.trim()) {
+        next.headers = { ...readObj(netBase.headers), Host: v.wsHost.trim() };
+        next.host = v.wsHost.trim();
+      } else {
+        delete next.host;
+      }
+      return next;
     }
     if (v.network === 'grpc') {
       return {
+        ...netBase,
         serviceName: v.grpcServiceName.trim() || 'grpc',
       };
     }
     if (v.network === 'h2') {
-      return {
+      const next: Record<string, unknown> = {
+        ...netBase,
         path: v.wsPath.trim() || '/',
-        ...(v.wsHost.trim() ? { host: [v.wsHost.trim()] } : {}),
       };
+      if (v.wsHost.trim()) {
+        next.host = [v.wsHost.trim()];
+      } else {
+        delete next.host;
+      }
+      return next;
     }
-    return {};
+    return netBase;
   };
 
-  const buildEchBlock = () =>
+  const buildRealityBlock = () => {
+    const next: Record<string, unknown> = {
+      ...existingReality,
+      server_name: v.realityServerName.trim(),
+      server_port: v.realityServerPort,
+      private_key: v.realityPrivateKey.trim(),
+      public_key: v.realityPublicKey.trim(),
+      short_id: v.realityShortId.trim(),
+      allow_insecure: readBool(existingReality, 'allow_insecure', false),
+    };
+    const spiderX = v.realitySpiderX.trim();
+    if (spiderX) {
+      next.spider_x = spiderX;
+    } else {
+      delete next.spider_x;
+    }
+    const seed = v.realityMldsa65Seed.trim();
+    if (seed) {
+      next.mldsa65Seed = seed;
+    } else {
+      delete next.mldsa65Seed;
+      delete next.mldsa65_seed;
+    }
+    const verify = v.realityMldsa65Verify.trim();
+    if (verify) {
+      next.mldsa65Verify = verify;
+    } else {
+      delete next.mldsa65Verify;
+      delete next.mldsa65_verify;
+      delete next.pqv;
+    }
+    return next;
+  };
+
+  const buildEchBlock = (prevEch: unknown) =>
     v.echEnabled
       ? {
+          ...readObj(prevEch),
           enabled: true,
           config: v.echConfig.trim(),
           key: v.echKey.trim(),
         }
-      : { enabled: false };
+      : { ...readObj(prevEch), enabled: false };
+
+  const applyFinalmask = (target: Record<string, unknown>) => {
+    if (parsedFinalmask !== null) {
+      target.finalmask = parsedFinalmask;
+    } else {
+      delete target.finalmask;
+    }
+    return target;
+  };
 
   switch (v.serverType) {
     case 'shadowsocks':
-      return {
+      return applyFinalmask({
+        ...base,
         cipher: v.ssCipher,
         plugin: v.ssPlugin || null,
         plugin_opts: v.ssPlugin ? v.ssPluginOpts.trim() : null,
-      };
+      });
 
     case 'vmess': {
       const tls = v.tlsMode === 1 ? 1 : 0;
-      return {
+      return applyFinalmask({
+        ...base,
         network: v.network,
         network_settings: buildTransportSettings(),
         tls,
         tls_settings:
           tls === 1
             ? {
+                ...existingTlsSettings,
                 server_name: v.tlsServerName.trim(),
                 allow_insecure: v.tlsAllowInsecure,
                 alpn,
-                ech: buildEchBlock(),
+                ech: buildEchBlock(existingTlsSettings.ech),
               }
             : null,
         utls: {
+          ...existingUtls,
           enabled: v.utlsEnabled,
           fingerprint: v.utlsFingerprint,
         },
-      };
+      });
     }
 
     case 'vless': {
-      return {
+      const encBlock: Record<string, unknown> = {
+        ...existingEncryption,
+        enabled: v.vlessEncryptionEnabled,
+      };
+      if (v.vlessEncryptionEnabled) {
+        encBlock.encryption = v.vlessEncryption.trim() || 'none';
+        encBlock.decryption = v.vlessDecryption.trim() || 'none';
+      } else {
+        encBlock.encryption = v.vlessEncryption.trim();
+        encBlock.decryption = v.vlessDecryption.trim();
+      }
+      return applyFinalmask({
+        ...base,
         network: v.network,
         network_settings: buildTransportSettings(),
         flow: v.vlessFlow || null,
+        encryption: encBlock,
         tls: v.tlsMode,
         tls_settings:
           v.tlsMode === 1
             ? {
+                ...existingTlsSettings,
                 server_name: v.tlsServerName.trim(),
                 allow_insecure: v.tlsAllowInsecure,
                 alpn,
-                ech: buildEchBlock(),
+                ech: buildEchBlock(existingTlsSettings.ech),
               }
             : null,
-        reality_settings:
-          v.tlsMode === 2
-            ? {
-                server_name: v.realityServerName.trim(),
-                server_port: v.realityServerPort,
-                private_key: v.realityPrivateKey.trim(),
-                public_key: v.realityPublicKey.trim(),
-                short_id: v.realityShortId.trim(),
-                allow_insecure: false,
-              }
-            : null,
+        reality_settings: v.tlsMode === 2 ? buildRealityBlock() : null,
         utls: {
+          ...existingUtls,
           enabled: v.utlsEnabled,
           fingerprint: v.utlsFingerprint,
         },
-      };
+      });
     }
 
     case 'trojan': {
       const tls = v.tlsMode === 2 ? 2 : 1;
-      return {
+      return applyFinalmask({
+        ...base,
         network: v.network,
         network_settings: buildTransportSettings(),
         tls,
         tls_settings:
           tls === 1
             ? {
+                ...existingTlsSettings,
                 server_name: v.tlsServerName.trim(),
                 allow_insecure: v.tlsAllowInsecure,
                 alpn,
-                ech: buildEchBlock(),
+                ech: buildEchBlock(existingTlsSettings.ech),
               }
             : null,
-        reality_settings:
-          tls === 2
-            ? {
-                server_name: v.realityServerName.trim(),
-                server_port: v.realityServerPort,
-                private_key: v.realityPrivateKey.trim(),
-                public_key: v.realityPublicKey.trim(),
-                short_id: v.realityShortId.trim(),
-                allow_insecure: false,
-              }
-            : null,
+        reality_settings: tls === 2 ? buildRealityBlock() : null,
         utls: {
+          ...existingUtls,
           enabled: v.utlsEnabled,
           fingerprint: v.utlsFingerprint,
         },
-      };
+      });
     }
 
     case 'hysteria':
-      return {
+      return applyFinalmask({
+        ...base,
         version: v.hyVersion,
         bandwidth: {
+          ...existingBw,
           up: v.hyUpMbps,
           down: v.hyDownMbps,
         },
         hop_interval: v.hyHopInterval,
         obfs: {
+          ...existingObfs,
           open: v.hyObfsOpen,
           type: 'salamander',
           password: v.hyObfsPassword.trim(),
         },
         tls: {
+          ...existingTlsObj,
           server_name: v.tlsServerName.trim(),
           allow_insecure: v.tlsAllowInsecure,
           alpn: alpn.length > 0 ? alpn : ['h3'],
-          ech: buildEchBlock(),
+          ech: buildEchBlock(existingTlsObj.ech),
         },
-      };
+      });
 
     case 'tuic':
-      return {
+      return applyFinalmask({
+        ...base,
         version: v.tuicVersion,
         congestion_control: v.tuicCongestion,
         udp_relay_mode: v.tuicUdpRelayMode,
         alpn: alpn.length > 0 ? alpn : ['h3'],
         tls: {
+          ...existingTlsObj,
           server_name: v.tlsServerName.trim(),
           allow_insecure: v.tlsAllowInsecure,
         },
-      };
+      });
 
     case 'anytls':
-      return {
+      return applyFinalmask({
+        ...base,
         tls: {
+          ...existingTlsObj,
           server_name: v.tlsServerName.trim(),
           allow_insecure: v.tlsAllowInsecure,
           alpn,
         },
         utls: {
+          ...existingUtls,
           enabled: v.utlsEnabled,
           fingerprint: v.utlsFingerprint,
         },
@@ -473,7 +658,7 @@ function serializeProtocolSettings(v: NodeFormValues): Record<string, unknown> {
           .split('\n')
           .map((l) => l.trim())
           .filter(Boolean),
-      };
+      });
   }
 }
 
@@ -514,6 +699,7 @@ export function NodeFormDrawer({
   const network = form.watch('network');
   const tlsMode = Number(form.watch('tlsMode'));
   const echEnabled = form.watch('echEnabled');
+  const vlessEncryptionEnabled = form.watch('vlessEncryptionEnabled');
   const hyObfsOpen = form.watch('hyObfsOpen');
   const selectedGroups = form.watch('groupIds');
   const selectedRoutes = form.watch('routeIds');
@@ -550,6 +736,22 @@ export function NodeFormDrawer({
         .split(',')
         .map((t) => t.trim())
         .filter(Boolean);
+      const preserveExisting = editingNode?.type === values.serverType;
+      const protocolSettings = serializeProtocolSettings(
+        values,
+        editingNode?.protocol_settings,
+        preserveExisting,
+      );
+      const customOutbounds = parseOptionalJson(
+        values.customOutboundsText,
+        '自定义出站 (custom_outbounds)',
+        true,
+      );
+      const customRoutes = parseOptionalJson(
+        values.customRoutesText,
+        '自定义路由 (custom_routes)',
+        true,
+      );
 
       return unwrapEnvelope(
         await apiClient.POST('/api/v2/{secure_path}/server/manage/save', {
@@ -568,7 +770,10 @@ export function NodeFormDrawer({
             host: values.host.trim(),
             port: values.port.trim(),
             server_port: values.serverPort,
-            protocol_settings: serializeProtocolSettings(values),
+            protocol_settings: protocolSettings,
+            custom_outbounds: customOutbounds,
+            custom_routes: customRoutes,
+            cert_config: editingNode?.cert_config ?? null,
             show: values.show,
             enabled: values.enabled,
           },
@@ -581,7 +786,13 @@ export function NodeFormDrawer({
       toast.success(editingNode ? '节点配置已保存' : '新节点已创建');
     },
     onError: (err) => {
-      toast.error(err instanceof ApiRequestError ? err.message : '保存节点失败');
+      toast.error(
+        err instanceof ApiRequestError
+          ? err.message
+          : err instanceof Error
+            ? err.message
+            : '保存节点失败',
+      );
     },
   });
 
@@ -831,62 +1042,128 @@ export function NodeFormDrawer({
               </div>
             )}
 
-            {/* 2. VLESS Flow */}
+            {/* 2. VLESS Flow & Post-Quantum VLESS Encryption (Xray v26 vlessenc) */}
             {serverType === 'vless' && (
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <div className="space-y-1.5">
-                  <Label>流控算法 (Flow)</Label>
-                  <Select {...form.register('vlessFlow')}>
-                    <option value="">无流控 (WS / gRPC 推荐)</option>
-                    <option value="xtls-rprx-vision">xtls-rprx-vision (TCP + Reality/TLS)</option>
-                  </Select>
+              <div className="space-y-4">
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <Label>流控算法 (Flow)</Label>
+                    <Select {...form.register('vlessFlow')}>
+                      <option value="">无流控 (XHTTP / WS / gRPC 推荐)</option>
+                      <option value="xtls-rprx-vision">xtls-rprx-vision (TCP + Reality/TLS)</option>
+                      <option value="xtls-rprx-vision-udp443">
+                        xtls-rprx-vision-udp443 (允许 UDP 443)
+                      </option>
+                    </Select>
+                  </div>
+
+                  <div className="flex items-end pb-1">
+                    <label className="inline-flex items-center gap-2 text-xs font-medium text-foreground cursor-pointer">
+                      <Switch
+                        checked={vlessEncryptionEnabled}
+                        onCheckedChange={(v) => form.setValue('vlessEncryptionEnabled', v)}
+                      />
+                      <span>启用 VLESS 抗量子加密 (Xray v26 vlessenc)</span>
+                    </label>
+                  </div>
                 </div>
+
+                {vlessEncryptionEnabled && (
+                  <div className="space-y-3 rounded-xl border border-border bg-subtle/25 p-4">
+                    <p className="text-xs text-secondary">
+                      使用 <code className="font-mono">xray vlessenc</code> 生成服务端解密串与客户端加密串；服务端串通过 UniProxy <code className="font-mono">decryption</code> 下发给节点，客户端串自动编码至订阅。
+                    </p>
+                    <div className="space-y-1.5">
+                      <Label>客户端加密参数 (encryption)</Label>
+                      <Input
+                        className="font-mono text-xs"
+                        placeholder="mlkem768x25519plus.native.0rtt...."
+                        {...form.register('vlessEncryption')}
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label>服务端解密参数 (decryption)</Label>
+                      <Input
+                        className="font-mono text-xs"
+                        placeholder="mlkem768x25519plus.native.600s...."
+                        {...form.register('vlessDecryption')}
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
             {/* 3. Transport Layer (VMess / VLESS / Trojan) */}
             {supportsTransport && (
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-                <div className="space-y-1.5">
-                  <Label>传输层协议 (Network)</Label>
-                  <Select {...form.register('network')}>
-                    <option value="tcp">TCP</option>
-                    <option value="ws">WebSocket (WS)</option>
-                    <option value="grpc">gRPC</option>
-                    <option value="h2">HTTP/2</option>
-                    <option value="httpupgrade">HTTPUpgrade</option>
-                    {serverType === 'vless' && <option value="xhttp">XHTTP (SplitHTTP)</option>}
-                  </Select>
-                </div>
+              <div className="space-y-3">
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                  <div className="space-y-1.5">
+                    <Label>传输层协议 (Network)</Label>
+                    <Select {...form.register('network')}>
+                      <option value="tcp">TCP</option>
+                      <option value="ws">WebSocket (WS)</option>
+                      <option value="grpc">gRPC</option>
+                      <option value="h2">HTTP/2</option>
+                      <option value="httpupgrade">HTTPUpgrade</option>
+                      {(serverType === 'vless' || serverType === 'trojan') && (
+                        <option value="xhttp">XHTTP (SplitHTTP / Xray v26)</option>
+                      )}
+                    </Select>
+                  </div>
 
-                {(network === 'ws' ||
-                  network === 'h2' ||
-                  network === 'httpupgrade' ||
-                  network === 'xhttp') && (
-                  <>
-                    <div className="space-y-1.5">
-                      <Label>传输路径 (Path)</Label>
-                      <Input placeholder="/ws" className="font-mono" {...form.register('wsPath')} />
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label>伪装域名 (Host Header)</Label>
+                  {(network === 'ws' ||
+                    network === 'h2' ||
+                    network === 'httpupgrade' ||
+                    network === 'xhttp') && (
+                    <>
+                      <div className="space-y-1.5">
+                        <Label>传输路径 (Path)</Label>
+                        <Input placeholder="/ws" className="font-mono" {...form.register('wsPath')} />
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label>伪装域名 (Host Header)</Label>
+                        <Input
+                          placeholder="cdn.example.com"
+                          className="font-mono"
+                          {...form.register('wsHost')}
+                        />
+                      </div>
+                    </>
+                  )}
+
+                  {network === 'grpc' && (
+                    <div className="space-y-1.5 sm:col-span-2">
+                      <Label>gRPC ServiceName</Label>
                       <Input
-                        placeholder="cdn.example.com"
+                        placeholder="grpc"
                         className="font-mono"
-                        {...form.register('wsHost')}
+                        {...form.register('grpcServiceName')}
                       />
                     </div>
-                  </>
-                )}
+                  )}
+                </div>
 
-                {network === 'grpc' && (
-                  <div className="space-y-1.5 sm:col-span-2">
-                    <Label>gRPC ServiceName</Label>
-                    <Input
-                      placeholder="grpc"
-                      className="font-mono"
-                      {...form.register('grpcServiceName')}
-                    />
+                {network === 'xhttp' && (
+                  <div className="grid grid-cols-1 gap-3 rounded-xl border border-border bg-subtle/25 p-4 sm:grid-cols-3">
+                    <div className="space-y-1.5">
+                      <Label>XHTTP 模式 (mode)</Label>
+                      <Select {...form.register('xhttpMode')}>
+                        <option value="auto">auto (自动协商)</option>
+                        <option value="packet-up">packet-up (CDN 友好)</option>
+                        <option value="stream-up">stream-up (流式上行)</option>
+                        <option value="stream-one">stream-one (单连接全双工)</option>
+                      </Select>
+                    </div>
+                    <div className="space-y-1.5 sm:col-span-2">
+                      <Label>XHTTP 扩展参数 extra (选填 JSON)</Label>
+                      <Textarea
+                        rows={3}
+                        className="font-mono text-xs"
+                        placeholder='{"noGRPCHeader":true,"xPaddingBytes":"100-1000","scMaxEachPostBytes":1000000}'
+                        {...form.register('xhttpExtraText')}
+                      />
+                    </div>
                   </div>
                 )}
               </div>
@@ -909,12 +1186,16 @@ export function NodeFormDrawer({
                 <div className="space-y-1.5">
                   <Label>uTLS 客户端指纹伪装</Label>
                   <Select {...form.register('utlsFingerprint')}>
-                    <option value="chrome">Chrome</option>
+                    <option value="chrome">Chrome (Xray v26.11.9 含 Chrome 155+)</option>
                     <option value="firefox">Firefox</option>
                     <option value="safari">Safari</option>
                     <option value="ios">iOS</option>
+                    <option value="android">Android</option>
                     <option value="edge">Edge</option>
+                    <option value="360">360</option>
+                    <option value="qq">QQ</option>
                     <option value="random">Random</option>
+                    <option value="randomized">Randomized</option>
                   </Select>
                 </div>
               </div>
@@ -980,6 +1261,30 @@ export function NodeFormDrawer({
                       className="font-mono text-xs"
                       placeholder="8-16 位十六进制"
                       {...form.register('realityShortId')}
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label>SpiderX 路径 (选填)</Label>
+                    <Input
+                      className="font-mono text-xs"
+                      placeholder="/"
+                      {...form.register('realitySpiderX')}
+                    />
+                  </div>
+                  <div className="space-y-1.5 sm:col-span-2">
+                    <Label>ML-DSA-65 服务端签名种子 mldsa65Seed (Xray v26 选填)</Label>
+                    <Input
+                      className="font-mono text-xs"
+                      placeholder="使用 xray mldsa65 生成，仅下发至节点后端"
+                      {...form.register('realityMldsa65Seed')}
+                    />
+                  </div>
+                  <div className="space-y-1.5 sm:col-span-2">
+                    <Label>ML-DSA-65 客户端验证公钥 mldsa65Verify / pqv (选填)</Label>
+                    <Input
+                      className="font-mono text-xs"
+                      placeholder="自动编码至订阅 pqv 参数"
+                      {...form.register('realityMldsa65Verify')}
                     />
                   </div>
                 </div>
@@ -1157,6 +1462,47 @@ export function NodeFormDrawer({
                 )}
               </div>
             )}
+
+            {/* 10. Xray v26 Finalmask & Custom Outbounds / Routes (JSON) */}
+            <div className="space-y-4 rounded-xl border border-border bg-subtle/20 p-4">
+              <div>
+                <h4 className="text-xs font-semibold text-foreground">
+                  Xray v26 高级遮蔽与自定义出站/路由 (选填 JSON)
+                </h4>
+                <p className="text-xs text-secondary">
+                  支持透传 Xray v26.11.9 <code className="font-mono">finalmask</code>、自定义出站（如放行特殊内网目标）与路由规则；留空则不下发，编辑保存时自动保留其他未知扩展字段。
+                </p>
+              </div>
+              <div className="space-y-1.5">
+                <Label>Finalmask 流量遮蔽配置 (finalmask JSON)</Label>
+                <Textarea
+                  rows={3}
+                  className="font-mono text-xs"
+                  placeholder='{"tcp":[{"type":"fragment","settings":{"packets":"tlshello","length":"10-20","interval":"10-20"}}]}'
+                  {...form.register('finalmaskText')}
+                />
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label>自定义出站 (custom_outbounds JSON 数组)</Label>
+                  <Textarea
+                    rows={3}
+                    className="font-mono text-xs"
+                    placeholder='[{"tag":"direct","protocol":"freedom"}]'
+                    {...form.register('customOutboundsText')}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label>自定义路由 (custom_routes JSON 数组)</Label>
+                  <Textarea
+                    rows={3}
+                    className="font-mono text-xs"
+                    placeholder='[{"type":"field","domain":["geosite:cn"],"outboundTag":"direct"}]'
+                    {...form.register('customRoutesText')}
+                  />
+                </div>
+              </div>
+            </div>
           </div>
 
           {/* Footer Switches & Submit */}
