@@ -1,0 +1,213 @@
+name: Docker Package (GHCR)
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional extra image tag (e.g. latest or v0.1.0)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  build:
+    name: Build (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Prepare image variables
+        id: vars
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo_lower="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          platform_pair="${{ matrix.platform }}"
+          platform_pair="${platform_pair//\//-}"
+          echo "image=${REGISTRY}/${repo_lower}" >> "${GITHUB_OUTPUT}"
+          echo "platform_pair=${platform_pair}" >> "${GITHUB_OUTPUT}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata labels
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.vars.outputs.image }}
+          labels: |
+            org.opencontainers.image.title=Xboard Rust
+            org.opencontainers.image.description=High-performance Rust + PostgreSQL + React 19 proxy panel
+            org.opencontainers.image.licenses=MIT
+
+      - name: Build and push by digest
+        id: build
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ steps.vars.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+          provenance: false
+          cache-from: type=gha,scope=docker-${{ steps.vars.outputs.platform_pair }}
+          cache-to: type=gha,mode=max,scope=docker-${{ steps.vars.outputs.platform_pair }}
+
+      - name: Build smoke test (PR)
+        if: github.event_name == 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          push: false
+          provenance: false
+          cache-from: type=gha,scope=docker-${{ steps.vars.outputs.platform_pair }}
+
+      - name: Export image digest
+        if: github.event_name != 'pull_request'
+        shell: bash
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [ -z "${IMAGE_DIGEST}" ]; then
+            echo "::error::Missing image digest from docker/build-push-action"
+            exit 1
+          fi
+          mkdir -p /tmp/digests
+          touch "/tmp/digests/${IMAGE_DIGEST#sha256:}"
+
+      - name: Upload image digest artifact
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ steps.vars.outputs.platform_pair }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: Publish Multi-Arch Manifest
+    runs-on: ubuntu-24.04
+    needs: build
+    if: github.event_name != 'pull_request'
+    steps:
+      - name: Download image digests
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute multi-arch tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository }}
+          flavor: |
+            latest=auto
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern=v{{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+            type=raw,value=edge,enable=${{ github.ref == 'refs/heads/main' }}
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.tag == '' }}
+            type=raw,value=${{ inputs.tag || 'custom' }},enable=${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' }}
+
+      - name: Create and push multi-arch manifest list
+        shell: bash
+        env:
+          METADATA_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          repo_lower="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          image="${REGISTRY}/${repo_lower}"
+
+          tag_args=()
+          first_tag=""
+          while IFS= read -r tag; do
+            if [ -n "${tag}" ]; then
+              tag_args+=(-t "${tag}")
+              if [ -z "${first_tag}" ]; then
+                first_tag="${tag}"
+              fi
+            fi
+          done <<< "${METADATA_TAGS}"
+
+          if [ "${#tag_args[@]}" -eq 0 ]; then
+            echo "::error::No image tags computed by docker/metadata-action"
+            exit 1
+          fi
+
+          sources=()
+          for file in /tmp/digests/*; do
+            digest="$(basename "${file}")"
+            sources+=("${image}@sha256:${digest}")
+          done
+
+          if [ "${#sources[@]}" -eq 0 ]; then
+            echo "::error::No per-platform image digests found"
+            exit 1
+          fi
+
+          docker buildx imagetools create \
+            --annotation "index:org.opencontainers.image.title=Xboard Rust" \
+            --annotation "index:org.opencontainers.image.description=High-performance Rust + PostgreSQL + React 19 proxy panel" \
+            --annotation "index:org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --annotation "index:org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --annotation "index:org.opencontainers.image.licenses=MIT" \
+            "${tag_args[@]}" \
+            "${sources[@]}"
+
+          docker buildx imagetools inspect "${first_tag}"

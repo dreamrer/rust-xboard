@@ -1,0 +1,246 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.1.0)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark release as prerelease"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Resolve Release Metadata
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Determine tag and prerelease flag
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tag="${GITHUB_REF_NAME}"
+          else
+            tag="$(echo "${INPUT_TAG}" | xargs)"
+          fi
+
+          if [ -z "${tag}" ]; then
+            echo "::error::Release tag cannot be empty"
+            exit 1
+          fi
+
+          prerelease="false"
+          if [ "${INPUT_PRERELEASE}" = "true" ] || [[ "${tag}" == *-* ]]; then
+            prerelease="true"
+          fi
+
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "prerelease=${prerelease}" >> "${GITHUB_OUTPUT}"
+
+  build-frontend:
+    name: Build Frontend Assets
+    runs-on: ubuntu-24.04
+    needs: prepare
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build web-user
+        working-directory: web-user
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run gen:api
+          pnpm run typecheck
+          pnpm build
+
+      - name: Build web-admin
+        working-directory: web-admin
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run gen:api
+          pnpm run typecheck
+          pnpm build
+
+      - name: Package frontend dist archive
+        run: tar -czf frontend-dist.tar.gz web-user/dist web-admin/dist
+
+      - name: Upload frontend dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend-dist.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  build-backend:
+    name: Build Release Archive (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    needs:
+      - prepare
+      - build-frontend
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: linux-amd64
+            runner: ubuntu-24.04
+          - arch: linux-arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure native build tools
+        run: |
+          if ! command -v cmake >/dev/null 2>&1 || ! command -v pkg-config >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends cmake pkg-config
+          fi
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: release-${{ matrix.arch }}
+
+      - name: Build release binaries
+        run: cargo build --release --locked --package xboard-api --bin xboard-api --bin xboard-cli
+
+      - name: Strip release binaries
+        run: strip target/release/xboard-api target/release/xboard-cli
+
+      - name: Download frontend dist archive
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: .
+
+      - name: Assemble release tarball
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          bundle="xboard-rust-${RELEASE_TAG}-${ARCH}"
+          mkdir -p "staging/${bundle}"
+
+          cp target/release/xboard-api "staging/${bundle}/xboard-api"
+          cp target/release/xboard-cli "staging/${bundle}/xboard-cli"
+          chmod +x "staging/${bundle}/xboard-api" "staging/${bundle}/xboard-cli"
+
+          tar -xzf frontend-dist.tar.gz -C "staging/${bundle}"
+          cp -r migrations "staging/${bundle}/migrations"
+          cp -r rules "staging/${bundle}/rules"
+          cp docker-compose.yml .env.example README.md LICENSE "staging/${bundle}/"
+
+          mkdir -p release-out
+          tar -C staging -czf "release-out/${bundle}.tar.gz" "${bundle}"
+          ls -lh "release-out/${bundle}.tar.gz"
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.arch }}
+          path: release-out/*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish GitHub Release
+    runs-on: ubuntu-24.04
+    needs:
+      - prepare
+      - build-backend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download all release archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-release
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist-release
+        run: |
+          sha256sum *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Generate release description
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          repo_lower="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          cat <<'EOF' > release-notes.md
+          ### Docker 镜像 (GHCR Multi-Arch: `linux/amd64`, `linux/arm64`)
+
+          ```bash
+          docker pull ghcr.io/__REPO__:__TAG__
+          # 或拉取最新稳定版
+          docker pull ghcr.io/__REPO__:latest
+          ```
+
+          ### 预编译压缩包内容
+          每个归档包均包含 `xboard-api`、`xboard-cli`、已构建的 `web-user/dist` 与 `web-admin/dist`、`migrations/`、`rules/`、`docker-compose.yml` 及 `.env.example`。
+
+          ```bash
+          # 校验下载完整性
+          sha256sum -c SHA256SUMS.txt
+          ```
+
+          ---
+          EOF
+          sed -i "s|__REPO__|${repo_lower}|g; s|__TAG__|${RELEASE_TAG}|g" release-notes.md
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: Xboard Rust ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          body_path: release-notes.md
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist-release/*.tar.gz
+            dist-release/SHA256SUMS.txt

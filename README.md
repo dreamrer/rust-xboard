@@ -64,7 +64,14 @@ openssl rand -hex 32   # -> JWT_SECRET
 
 ### 2. 启动服务
 
-默认模式（仅 PostgreSQL + 面板，无需 Redis）：
+默认模式（仅 PostgreSQL + 面板，无需 Redis，直接拉取 GHCR 预构建多架构镜像 `linux/amd64` / `linux/arm64`）：
+
+```bash
+docker compose pull
+docker compose up -d
+```
+
+如需从本地源码自行构建镜像：
 
 ```bash
 docker compose up -d --build
@@ -86,6 +93,25 @@ docker compose --profile redis up -d
 
 ```bash
 docker compose exec xboard-rust xboard-cli install --email admin@example.com --password 'YourStrongPassword123!'
+```
+
+---
+
+## CI/CD、Releases 与 Docker Packages（GitHub Actions）
+
+仓库内置三套 GitHub Actions 工作流（位于 `.github/workflows/`）：
+
+| 工作流 | 文件 | 触发方式 | 产物 |
+|---|---|---|---|
+| **CI** | `.github/workflows/ci.yml` | Push / PR (`main`)、手动触发 | Rust `clippy`（零警告）+ 全工作区测试 + `web-user` / `web-admin` 类型检查与构建 |
+| **Docker Package (GHCR)** | `.github/workflows/docker.yml` | Push (`main` / `v*` tag)、PR、手动触发 | 原生并行构建 `linux/amd64` + `linux/arm64` 多架构镜像并推送至 `ghcr.io/huangming774/rust-xboard` |
+| **Release** | `.github/workflows/release.yml` | Push `v*` tag、手动触发（指定版本号） | 发布 GitHub Release，附带 `linux-amd64` / `linux-arm64` 完整预编译压缩包与 `SHA256SUMS.txt` |
+
+发版示例（推送 `v*` 标签将同时自动发布 GitHub Release 与对应版本的 GHCR 多架构镜像）：
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
 ```
 
 ---

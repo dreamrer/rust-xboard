@@ -39,7 +39,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: xboard-rust:latest
+    image: ${XBOARD_IMAGE:-ghcr.io/huangming774/rust-xboard:latest}
     container_name: xboard-rust
     restart: unless-stopped
     depends_on:
