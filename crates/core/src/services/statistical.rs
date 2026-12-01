@@ -612,7 +612,7 @@ impl StatisticalStore for PgStatisticalStore {
                     .fetch_one(&self.db)
                     .await?;
             let rows: Vec<StatUser> = sqlx::query_as(
-                "SELECT * FROM v2_stat_user WHERE user_id = $1 ORDER BY record_at DESC LIMIT $2 OFFSET $3",
+                "SELECT * FROM v2_stat_user WHERE user_id = $1 ORDER BY record_at DESC, id DESC LIMIT $2 OFFSET $3",
             )
             .bind(user_id)
             .bind(safe_size)

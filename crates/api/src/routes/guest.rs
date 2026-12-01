@@ -89,7 +89,7 @@ async fn handle_payment_notify(
     match outcome {
         NotifyOutcome::Ignored { custom_result } => Ok(custom_result.into_response()),
         NotifyOutcome::Verified(verified) => {
-            state
+            let paid_outcome = state
                 .order_service()?
                 .mark_paid_and_open_verified(
                     &verified.trade_no,
@@ -97,6 +97,24 @@ async fn handle_payment_notify(
                     verified.paid_amount_cents,
                 )
                 .await?;
+            if matches!(
+                paid_outcome,
+                xboard_core::services::order::PaidOutcome::Opened { .. }
+            ) && let Some(ref dispatcher) = state.job_dispatcher
+            {
+                let _ = dispatcher.try_dispatch(xboard_jobs::queue::AsyncJob::OrderHandle {
+                    trade_no: verified.trade_no.clone(),
+                });
+                let amount_yuan =
+                    xboard_core::services::telegram::cents_to_yuan_string(verified.paid_amount_cents);
+                let _ = dispatcher.try_dispatch(xboard_jobs::queue::AsyncJob::SendTelegramAdmin {
+                    text: format!(
+                        "💰成功收款{amount_yuan}元\n———————————————\n支付接口：{method}\n本站订单：`{}`",
+                        verified.trade_no
+                    ),
+                    include_staff: true,
+                });
+            }
             let reply = verified.custom_result.unwrap_or_else(|| "success".to_string());
             Ok(reply.into_response())
         }

@@ -188,7 +188,7 @@ impl TicketStore for PgTicketStore {
     fn list_user_tickets(&self, user_id: i64) -> BoxFuture<'_, AppResult<Vec<Ticket>>> {
         Box::pin(async move {
             let rows: Vec<Ticket> = sqlx::query_as(
-                "SELECT * FROM v2_ticket WHERE user_id = $1 ORDER BY created_at DESC",
+                "SELECT * FROM v2_ticket WHERE user_id = $1 ORDER BY created_at DESC, id DESC LIMIT 500",
             )
             .bind(user_id)
             .fetch_all(&self.db)
@@ -376,8 +376,8 @@ impl TicketStore for PgTicketStore {
             let now = Utc::now();
             let ticket_msg: TicketMessage = sqlx::query_as(
                 r#"
-                INSERT INTO v2_ticket_message (user_id, ticket_id, message, created_at, updated_at)
-                VALUES ($1, $2, $3, $4, $4)
+                INSERT INTO v2_ticket_message (user_id, ticket_id, message, is_admin, created_at, updated_at)
+                VALUES ($1, $2, $3, TRUE, $4, $4)
                 RETURNING *
                 "#,
             )

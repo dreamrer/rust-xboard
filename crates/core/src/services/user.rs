@@ -965,7 +965,7 @@ impl UserCenterStore for PgRedisUserCenterStore {
                 r#"
                 SELECT * FROM v2_commission_log
                 WHERE invite_user_id = $1 AND get_amount > 0
-                ORDER BY created_at DESC
+                ORDER BY created_at DESC, id DESC
                 LIMIT $2 OFFSET $3
                 "#,
             )
@@ -1066,7 +1066,8 @@ impl UserCenterStore for PgRedisUserCenterStore {
                 r#"
                 SELECT * FROM v2_stat_user
                 WHERE user_id = $1 AND record_at >= $2
-                ORDER BY record_at DESC
+                ORDER BY record_at DESC, id DESC
+                LIMIT 500
                 "#,
             )
             .bind(user_id)

@@ -230,3 +230,27 @@
 - [x] **高危项 (`H1–H10`)**：双层 `governor` IP 限流中间件；白名单严格 CORS 与移除 URL Query 凭证参数；`TRUSTED_PROXIES` 右向左防伪造 `ClientIp`；固定 `app_url` 防 Host/Origin 投毒；`token2Login` 防开放重定向；Telegram 工单回复强制管理员/客服权限校验；支付宝当面付禁用 SHA-1 `RSA` 仅允许 `RSA2`；有界 WebSocket 通道与连接数上限；Argon2 `Semaphore + spawn_blocking` 异步隔离与长度上限；出站网关与配置 DNS Rebinding / 内网 SSRF 拦截
 - [x] **中低危、数据库与性能项 (`M1–M16`、`B1–B8`、`C1–C6`)**：`20261201000002_security_and_constraints.sql` 补齐优惠券唯一索引、跨订单 `(payment_id, callback_no)` 防重放唯一索引、`v2_order.plan_id` 外键、`v2_ticket_message.is_admin` 与余额/流量非负 `CHECK` 约束；Redis Lua 原子 `GETDEL` 防一次性令牌并发重放；`x25519-dalek` 替代手写曲线算术；SHA-256 定长常量时间比较；CSV 公式注入转义与 `LIKE` 通配符转义；订阅协议 AST 级防模板/行注入；`CatchPanicLayer` 与安全响应头；`mget` 管道化与连接池 `statement_timeout` 加固
 - [x] **安全回归测试套件**：新增 `crates/api/tests/security_audit_regressions.rs` 及支付/电商/Telegram 专项安全回归用例，全工作区 73 项测试套件 100% 通过
+
+---
+
+## 九、 性能、N+1、持久化队列与多实例可靠性深度重构（20 项）
+
+- [x] **设备状态 Redis 管道化与在线数批量落库**：`DeviceStore` 新增分片 `redis::pipe()` 批量 `HGETALL`（`load_users_entries_batch`）与批量 `SET NX EX` 节流 + 单条 PostgreSQL `UNNEST` 更新 `v2_user.online_count`（`sync_users_online_count_batch`）；`process_alive` / `process_online` / WS `node_ws_alive:*` 全链路批处理化
+- [x] **WebSocket 设备同步按权限组精准广播与非阻塞解耦**：`broadcast_device_sync_for_node_groups` 仅向与源节点存在权限组交集的在线 WS 节点推送 `sync.devices`，按唯一权限组去重查询用户列表并单次管道化读取 Redis 设备，同时在 `ws.rs` 中以 `tokio::spawn` 异步化，避免阻塞 WS 读循环
+- [x] **订阅热路径两级缓存**：`ClientService::from_pg` 新增 `moka` TTL 缓存（权限组节点列表 5s、自定义订阅模板 30s），降低高频订阅拉取对数据库的重复查询压力
+- [x] **核心业务 SQL N+1 与逐行写全量消除**：
+  - 佣金结算 `settle_commissions` 改为按分佣层级批量预加载邀请人（`find_users_by_ids` + `WHERE id = ANY($1)`，200 单最多 3 次查询并带循环邀请防护）
+  - 订单巡检新增 `list_actionable_orders(pending_cutoff, limit)` 避免未过期 `pending` 单占满配额；`cancel_expired_pending_orders_tx` 对零余额过期单执行单条 SQL 批量取消
+  - 后台工单分页（`query_tickets`）、流量重置扫描（`list_due_users` / `list_logs`）、用户礼品卡历史（`list_user_history`）全量改为 `ANY($1)` / `JOIN` 批量查询
+  - 批量生成用户（`generate_users` + `create_generated_users`）、批量生成礼品码、套餐/支付/公告/知识库排序均改为并发哈希（8 路 `buffered(8)`）与 `UNNEST` 单条批量 SQL
+  - `ban_users_by_scope` 与 `ops_cli::rotate_all_user_credentials` 改为 500/1000 行键集游标分批事务，避免长事务锁整表；`PgTicketStore::reply_admin_ticket_tx` 补齐 `is_admin = TRUE`
+- [x] **巡检、群发邮件、到期提醒与日志清理加固**：
+  - 后台离线节点巡检（`list_offline_servers`）改为单次 `MGET` + 管道化 `SET NX EX`
+  - 后台群发邮件（`send_mass_mail`）与定时提醒（`run_send_remind`）改为 8 路并发 `buffer_unordered(8)`，严格仅在 `Ok(None)`（SMTP 真实投递成功）时递增成功计数，并新增到期提醒 24h Redis 去重键（`check_and_mark_expire_reminded`）
+  - 流量超限/提醒 SQL 强制 `::numeric` 防止 `BIGINT * 100` 溢出并增加 `ORDER BY id ASC LIMIT 2000`；`cleanup_historical_logs` 改为每批 `LIMIT 5000` 的 `ctid` 分批删除防止触发 `statement_timeout`
+- [x] **分页溢出防护与稳定次级排序**：全后台/用户端分页 `offset` 改为 `.max(1).saturating_sub(1).saturating_mul(per_page)` 防止 `overflow-checks = true` 下恶意超大页码 panic；收紧高 `per_page` 上限至 `<= 200`；补齐所有分页查询的 `, id DESC/ASC` 稳定次级排序，并为用户订单/工单/流量日志列表增加安全上限
+- [x] **Redis 持久化异步队列、优雅停机、限流器 GC 与多实例一致性**：
+  - `JobDispatcher::spawn_with_redis` 基于 Redis `xboard:jobs:pending` + `xboard:jobs:processing`（`LPUSH` / `LMOVE` / `LREM` + 启动残留恢复）持久化异步任务；`AppState` 接入 `job_dispatcher` 并在支付回调与后台标记已付路径主动投递 `AsyncJob::OrderHandle` 与 `AsyncJob::SendTelegramAdmin`
+  - `main.rs` 监听 `SIGINT` + Unix `SIGTERM` 信号，停机时调用 `JobRunner::shutdown()` 执行 15 秒优雅排空（`JobWorkerPool::drain`）；后台每 5 分钟执行 `ApiRateLimiter::cleanup_stale()`（`retain_recent` + `shrink_to_fit`）回收过期 IP 状态
+  - 多实例一致性：`PgAuthRepository` 通过 Redis Pub/Sub（`xboard:auth:invalidate`）跨副本广播用户认证 L1 缓存失效；`PgTelegramStore` 通过 Redis `SET tg:webhook:update:{id} 1 NX EX 600` 实现跨实例 Webhook 去重
+- [x] **回归验证**：补齐佣金批量预加载、可处理订单筛选、群发邮件精确计数、WS 权限组定向广播、`AsyncJob` 序列化与优雅排空、到期提醒去重、限流器 GC 与极端分页防溢出回归测试，全工作区 `cargo clippy -- -D warnings` 零告警、77/77 测试全绿、`cargo build --release` 通过

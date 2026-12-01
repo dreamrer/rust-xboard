@@ -433,28 +433,53 @@ impl OpsCliStore for PgRedisOpsCliStore {
 
     fn rotate_all_user_credentials(&self) -> BoxFuture<'_, AppResult<Vec<String>>> {
         Box::pin(async move {
-            let mut tx = self.db.begin().await?;
-            let users: Vec<(i64, String)> =
-                sqlx::query_as("SELECT id, email FROM v2_user ORDER BY id ASC FOR UPDATE")
-                    .fetch_all(&mut *tx)
-                    .await?;
+            const CHUNK_SIZE: i64 = 500;
+            let mut last_id: i64 = 0;
+            let mut emails = Vec::new();
 
-            let mut emails = Vec::with_capacity(users.len());
-            for (uid, email) in users {
-                let new_uuid = Uuid::new_v4();
-                let new_token = random_hex_32();
-                sqlx::query(
-                    "UPDATE v2_user SET uuid = $1, token = $2, updated_at = NOW() WHERE id = $3",
+            loop {
+                let mut tx = self.db.begin().await?;
+                let users: Vec<(i64, String)> = sqlx::query_as(
+                    "SELECT id, email FROM v2_user WHERE id > $1 ORDER BY id ASC LIMIT $2 FOR UPDATE",
                 )
-                .bind(new_uuid)
-                .bind(&new_token)
-                .bind(uid)
+                .bind(last_id)
+                .bind(CHUNK_SIZE)
+                .fetch_all(&mut *tx)
+                .await?;
+
+                if users.is_empty() {
+                    tx.rollback().await?;
+                    break;
+                }
+
+                let mut uids = Vec::with_capacity(users.len());
+                let mut uuids = Vec::with_capacity(users.len());
+                let mut tokens = Vec::with_capacity(users.len());
+                for (uid, email) in users {
+                    last_id = uid;
+                    uids.push(uid);
+                    uuids.push(Uuid::new_v4());
+                    tokens.push(random_hex_32());
+                    emails.push(email);
+                }
+
+                sqlx::query(
+                    r#"
+                    UPDATE v2_user AS u
+                    SET uuid = batch.new_uuid, token = batch.new_token, updated_at = NOW()
+                    FROM UNNEST($1::bigint[], $2::uuid[], $3::text[]) AS batch(uid, new_uuid, new_token)
+                    WHERE u.id = batch.uid
+                    "#,
+                )
+                .bind(&uids)
+                .bind(&uuids)
+                .bind(&tokens)
                 .execute(&mut *tx)
                 .await?;
-                emails.push(email);
+
+                tx.commit().await?;
             }
 
-            tx.commit().await?;
             Ok(emails)
         })
     }

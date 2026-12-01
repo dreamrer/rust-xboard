@@ -1284,11 +1284,12 @@ impl OrderStore for PgOrderStore {
     ) -> BoxFuture<'_, AppResult<Vec<String>>> {
         Box::pin(async move {
             let cutoff = now - Duration::seconds(timeout_secs.max(0));
-            let candidates: Vec<String> = sqlx::query_scalar(
+            let candidates: Vec<(i64, String, i64)> = sqlx::query_as(
                 r#"
-                SELECT trade_no FROM v2_order
+                SELECT id, trade_no, COALESCE(balance_amount, 0)::BIGINT
+                FROM v2_order
                 WHERE status = 0 AND created_at <= $1
-                ORDER BY created_at ASC
+                ORDER BY created_at ASC, id ASC
                 LIMIT 200
                 "#,
             )
@@ -1296,8 +1297,37 @@ impl OrderStore for PgOrderStore {
             .fetch_all(&self.db)
             .await?;
 
+            let mut zero_balance_ids = Vec::new();
+            let mut refund_trade_nos = Vec::new();
+            for (id, trade_no, bal) in candidates {
+                if bal <= 0 {
+                    zero_balance_ids.push(id);
+                } else {
+                    refund_trade_nos.push(trade_no);
+                }
+            }
+
             let mut cancelled = Vec::new();
-            for trade_no in candidates {
+            // Bulk-cancel all zero-balance expired pending orders in a single SQL statement
+            if !zero_balance_ids.is_empty() {
+                let bulk_cancelled: Vec<String> = sqlx::query_scalar(
+                    r#"
+                    UPDATE v2_order
+                    SET status = 2, updated_at = NOW()
+                    WHERE id = ANY($1)
+                      AND status = 0
+                      AND COALESCE(balance_amount, 0) = 0
+                    RETURNING trade_no
+                    "#,
+                )
+                .bind(&zero_balance_ids)
+                .fetch_all(&self.db)
+                .await?;
+                cancelled.extend(bulk_cancelled);
+            }
+
+            // Orders with deducted user balance stay per-order transactional for isolated row locks
+            for trade_no in refund_trade_nos {
                 if let Ok(true) = self.cancel_order_tx(trade_no.clone(), None).await {
                     cancelled.push(trade_no);
                 }
@@ -1317,7 +1347,8 @@ impl OrderStore for PgOrderStore {
                     r#"
                     SELECT * FROM v2_order
                     WHERE user_id = $1 AND status = $2
-                    ORDER BY created_at DESC
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT 500
                     "#,
                 )
                 .bind(user_id)
@@ -1329,7 +1360,8 @@ impl OrderStore for PgOrderStore {
                     r#"
                     SELECT * FROM v2_order
                     WHERE user_id = $1
-                    ORDER BY created_at DESC
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT 500
                     "#,
                 )
                 .bind(user_id)

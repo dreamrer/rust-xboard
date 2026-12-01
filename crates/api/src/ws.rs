@@ -205,11 +205,12 @@ async fn handle_node_socket(mut socket: WebSocket, state: AppState, initial_quer
             srv_svc
                 .registry()
                 .register_machine(*machine_id, node_ids.clone(), conn_id, tx.clone());
+            let alive_batch: Vec<(String, Value, u64)> = node_ids
+                .iter()
+                .map(|&nid| (format!("node_ws_alive:{nid}"), json!(true), 86_400))
+                .collect();
+            let _ = srv_svc.store().set_cache_json_batch(&alive_batch).await;
             for &nid in node_ids {
-                let _ = srv_svc
-                    .store()
-                    .set_cache_json(&format!("node_ws_alive:{nid}"), &json!(true), 86_400)
-                    .await;
                 let _ = srv_svc.devices().clear_all_node_devices(nid).await;
             }
 
@@ -266,12 +267,11 @@ async fn handle_node_socket(mut socket: WebSocket, state: AppState, initial_quer
         match &identity {
             WsSessionIdentity::Machine { node_ids, .. } => {
                 if frame.event == "pong" {
-                    for &nid in node_ids {
-                        let _ = srv_svc
-                            .store()
-                            .set_cache_json(&format!("node_ws_alive:{nid}"), &json!(true), 86_400)
-                            .await;
-                    }
+                    let alive_batch: Vec<(String, Value, u64)> = node_ids
+                        .iter()
+                        .map(|&nid| (format!("node_ws_alive:{nid}"), json!(true), 86_400))
+                        .collect();
+                    let _ = srv_svc.store().set_cache_json_batch(&alive_batch).await;
                     continue;
                 }
                 let target_nid = frame
@@ -301,26 +301,32 @@ async fn handle_node_socket(mut socket: WebSocket, state: AppState, initial_quer
             if let Ok(affected) = srv_svc.devices().clear_all_node_devices(node_id).await
                 && !affected.is_empty()
             {
-                for peer_nid in srv_svc.registry().connected_node_ids() {
-                    let _ = srv_svc.push_device_state_to_node(peer_nid).await;
-                }
+                let srv_clone = srv_svc.clone();
+                tokio::spawn(async move {
+                    let _ = srv_clone
+                        .broadcast_device_sync_for_node_ids(&[node_id])
+                        .await;
+                });
             }
             debug!(node_id, "Node WebSocket disconnected");
         }
         WsSessionIdentity::Machine { machine_id, .. } => {
             let removed = srv_svc.registry().unregister_machine(machine_id, conn_id);
-            let mut any_affected = false;
+            let mut affected_nodes = Vec::new();
             for nid in removed {
                 if let Ok(affected) = srv_svc.devices().clear_all_node_devices(nid).await
                     && !affected.is_empty()
                 {
-                    any_affected = true;
+                    affected_nodes.push(nid);
                 }
             }
-            if any_affected {
-                for peer_nid in srv_svc.registry().connected_node_ids() {
-                    let _ = srv_svc.push_device_state_to_node(peer_nid).await;
-                }
+            if !affected_nodes.is_empty() {
+                let srv_clone = srv_svc.clone();
+                tokio::spawn(async move {
+                    let _ = srv_clone
+                        .broadcast_device_sync_for_node_ids(&affected_nodes)
+                        .await;
+                });
             }
             debug!(machine_id, "Machine WebSocket disconnected");
         }
@@ -381,9 +387,12 @@ async fn dispatch_ws_node_event(
                 .await
                 .is_ok()
             {
-                for peer_nid in srv_svc.registry().connected_node_ids() {
-                    let _ = srv_svc.push_device_state_to_node(peer_nid).await;
-                }
+                let srv_clone = srv_svc.clone();
+                tokio::spawn(async move {
+                    let _ = srv_clone
+                        .broadcast_device_sync_for_node_ids(&[node_id])
+                        .await;
+                });
             }
         }
         "request.devices" => {

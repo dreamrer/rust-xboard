@@ -101,6 +101,13 @@ pub trait JobMaintenanceStore: Send + Sync {
         user_id: i64,
         ttl_secs: u64,
     ) -> BoxFuture<'_, AppResult<bool>>;
+    fn check_and_mark_expire_reminded(
+        &self,
+        _user_id: i64,
+        _ttl_secs: u64,
+    ) -> BoxFuture<'_, AppResult<bool>> {
+        Box::pin(async { Ok(true) })
+    }
     fn cleanup_historical_logs(
         &self,
         now: DateTime<Utc>,
@@ -159,7 +166,7 @@ impl JobMaintenanceStore for PgRedisJobMaintenanceStore {
                  FROM v2_user \
                  WHERE id = ANY($1) \
                    AND transfer_enable > 0 \
-                   AND (u + d) >= transfer_enable",
+                   AND (u::numeric + d::numeric) >= transfer_enable::numeric",
             )
             .bind(&ids)
             .fetch_all(&self.db)
@@ -214,7 +221,9 @@ impl JobMaintenanceStore for PgRedisJobMaintenanceStore {
                    AND banned = FALSE \
                    AND expired_at IS NOT NULL \
                    AND expired_at > $1 \
-                   AND expired_at <= $2",
+                   AND expired_at <= $2 \
+                 ORDER BY id ASC \
+                 LIMIT 2000",
             )
             .bind(now)
             .bind(horizon)
@@ -232,8 +241,10 @@ impl JobMaintenanceStore for PgRedisJobMaintenanceStore {
                  WHERE remind_traffic = TRUE \
                    AND banned = FALSE \
                    AND transfer_enable > 0 \
-                   AND (u + d) < transfer_enable \
-                   AND (u + d) * 100 >= transfer_enable * 80",
+                   AND (u::numeric + d::numeric) < transfer_enable::numeric \
+                   AND (u::numeric + d::numeric) * 100 >= transfer_enable::numeric * 80 \
+                 ORDER BY id ASC \
+                 LIMIT 2000",
             )
             .fetch_all(&self.db)
             .await?;
@@ -248,18 +259,17 @@ impl JobMaintenanceStore for PgRedisJobMaintenanceStore {
     ) -> BoxFuture<'_, AppResult<bool>> {
         let key = cache_keys::last_send_email_remind_traffic(user_id);
         let ttl = ttl_secs.max(60);
-        Box::pin(async move {
-            let mut conn = self.redis.connection();
-            let res: Option<String> = redis::cmd("SET")
-                .arg(&key)
-                .arg("1")
-                .arg("NX")
-                .arg("EX")
-                .arg(ttl)
-                .query_async(&mut conn)
-                .await?;
-            Ok(res.as_deref() == Some("OK"))
-        })
+        Box::pin(async move { self.redis.set_nx_ex(&key, "1", ttl).await })
+    }
+
+    fn check_and_mark_expire_reminded(
+        &self,
+        user_id: i64,
+        ttl_secs: u64,
+    ) -> BoxFuture<'_, AppResult<bool>> {
+        let key = format!("LAST_SEND_EMAIL_REMIND_EXPIRE_{user_id}");
+        let ttl = ttl_secs.max(60);
+        Box::pin(async move { self.redis.set_nx_ex(&key, "1", ttl).await })
     }
 
     fn cleanup_historical_logs(
@@ -270,37 +280,53 @@ impl JobMaintenanceStore for PgRedisJobMaintenanceStore {
         let three_months_ago = now - Duration::days(90);
         let thirty_days_ago = now - Duration::days(30);
         Box::pin(async move {
-            let stat_user_deleted =
-                sqlx::query("DELETE FROM v2_stat_user WHERE record_at < $1")
-                    .bind(two_months_ago)
-                    .execute(&self.db)
-                    .await?
-                    .rows_affected();
-            let stat_server_deleted =
-                sqlx::query("DELETE FROM v2_stat_server WHERE record_at < $1")
-                    .bind(two_months_ago)
-                    .execute(&self.db)
-                    .await?
-                    .rows_affected();
-            let audit_log_deleted =
-                sqlx::query("DELETE FROM v2_admin_audit_log WHERE created_at < $1")
-                    .bind(three_months_ago)
-                    .execute(&self.db)
-                    .await?
-                    .rows_affected();
-            let mail_log_deleted =
-                sqlx::query("DELETE FROM v2_mail_log WHERE created_at < $1")
-                    .bind(three_months_ago)
-                    .execute(&self.db)
-                    .await?
-                    .rows_affected();
-            let machine_load_deleted = sqlx::query(
-                "DELETE FROM v2_server_machine_load_history WHERE recorded_at < $1",
+            // Chunked deletes (`LIMIT 5000` per batch) prevent large tables from tripping `statement_timeout = 25s`.
+            async fn delete_in_chunks(
+                db: &PgPool,
+                sql: &'static str,
+                cutoff: DateTime<Utc>,
+            ) -> AppResult<u64> {
+                let mut total = 0_u64;
+                for _ in 0..200 {
+                    let deleted = sqlx::query(sql).bind(cutoff).execute(db).await?.rows_affected();
+                    total = total.saturating_add(deleted);
+                    if deleted < 5000 {
+                        break;
+                    }
+                }
+                Ok(total)
+            }
+
+            let stat_user_deleted = delete_in_chunks(
+                &self.db,
+                "DELETE FROM v2_stat_user WHERE ctid IN (SELECT ctid FROM v2_stat_user WHERE record_at < $1 LIMIT 5000)",
+                two_months_ago,
             )
-            .bind(thirty_days_ago)
-            .execute(&self.db)
-            .await?
-            .rows_affected();
+            .await?;
+            let stat_server_deleted = delete_in_chunks(
+                &self.db,
+                "DELETE FROM v2_stat_server WHERE ctid IN (SELECT ctid FROM v2_stat_server WHERE record_at < $1 LIMIT 5000)",
+                two_months_ago,
+            )
+            .await?;
+            let audit_log_deleted = delete_in_chunks(
+                &self.db,
+                "DELETE FROM v2_admin_audit_log WHERE ctid IN (SELECT ctid FROM v2_admin_audit_log WHERE created_at < $1 LIMIT 5000)",
+                three_months_ago,
+            )
+            .await?;
+            let mail_log_deleted = delete_in_chunks(
+                &self.db,
+                "DELETE FROM v2_mail_log WHERE ctid IN (SELECT ctid FROM v2_mail_log WHERE created_at < $1 LIMIT 5000)",
+                three_months_ago,
+            )
+            .await?;
+            let machine_load_deleted = delete_in_chunks(
+                &self.db,
+                "DELETE FROM v2_server_machine_load_history WHERE ctid IN (SELECT ctid FROM v2_server_machine_load_history WHERE recorded_at < $1 LIMIT 5000)",
+                thirty_days_ago,
+            )
+            .await?;
             let expired_gift_cards_marked = sqlx::query(
                 "UPDATE v2_gift_card_code \
                  SET status = 2, updated_at = NOW() \
@@ -330,39 +356,61 @@ impl JobMaintenanceStore for PgRedisJobMaintenanceStore {
             let servers: Vec<OfflineServerInfo> = sqlx::query_as(
                 "SELECT id, type AS server_type, name, host \
                  FROM v2_server \
-                 WHERE show = TRUE AND COALESCE(enabled, TRUE) = TRUE",
+                 WHERE show = TRUE AND COALESCE(enabled, TRUE) = TRUE \
+                 ORDER BY id ASC",
             )
             .fetch_all(&self.db)
             .await?;
 
-            let mut conn = self.redis.connection();
-            let mut offline = Vec::new();
-            for srv in servers {
-                let check_key = cache_keys::server_last_check_at(&srv.server_type, srv.id);
-                let last_check: Option<i64> = redis::cmd("GET")
-                    .arg(&check_key)
-                    .query_async(&mut conn)
-                    .await
-                    .unwrap_or(None);
-
-                if let Some(last_ts) = last_check
-                    && last_ts < offline_before_ts
-                {
-                    let alert_key = format!("SERVER_OFFLINE_ALERTED_{}", srv.id);
-                    let newly_alerted: Option<String> = redis::cmd("SET")
-                        .arg(&alert_key)
-                        .arg("1")
-                        .arg("NX")
-                        .arg("EX")
-                        .arg(1800_u64)
-                        .query_async(&mut conn)
-                        .await
-                        .unwrap_or(None);
-                    if newly_alerted.as_deref() == Some("OK") {
-                        offline.push(srv);
-                    }
-                }
+            if servers.is_empty() {
+                return Ok(Vec::new());
             }
+
+            // Batch-read all heartbeat timestamps in a single `MGET` round-trip instead of N `GET`s
+            let check_keys: Vec<String> = servers
+                .iter()
+                .map(|srv| cache_keys::server_last_check_at(&srv.server_type, srv.id))
+                .collect();
+            let check_vals = self
+                .redis
+                .mget_strings(&check_keys)
+                .await
+                .unwrap_or_else(|_| vec![None; servers.len()]);
+
+            let candidates: Vec<OfflineServerInfo> = servers
+                .into_iter()
+                .zip(check_vals)
+                .filter_map(|(srv, raw_opt)| {
+                    let last_ts = raw_opt.and_then(|s| s.trim().parse::<i64>().ok())?;
+                    (last_ts < offline_before_ts).then_some(srv)
+                })
+                .collect();
+
+            if candidates.is_empty() {
+                return Ok(Vec::new());
+            }
+
+            // Pipeline `SET NX EX 1800` dedup alerts for offline candidates
+            let mut conn = self.redis.connection();
+            let mut pipe = redis::pipe();
+            for srv in &candidates {
+                pipe.cmd("SET")
+                    .arg(format!("SERVER_OFFLINE_ALERTED_{}", srv.id))
+                    .arg("1")
+                    .arg("NX")
+                    .arg("EX")
+                    .arg(1800_u64);
+            }
+            let alert_res: Vec<Option<String>> = pipe
+                .query_async(&mut conn)
+                .await
+                .unwrap_or_else(|_| vec![None; candidates.len()]);
+
+            let offline = candidates
+                .into_iter()
+                .zip(alert_res)
+                .filter_map(|(srv, newly)| (newly.as_deref() == Some("OK")).then_some(srv))
+                .collect();
             Ok(offline)
         })
     }
@@ -597,89 +645,132 @@ impl ScheduledTasks {
                 return Ok(summary);
             }
 
+            use futures_util::stream::{self, StreamExt};
+
             let expiring = self.store.list_expiring_remind_users(now, 24).await?;
-            for user in expiring {
-                if mail_enabled {
-                    let mut vars = HashMap::new();
-                    vars.insert("name".to_string(), app_name.clone());
-                    vars.insert("url".to_string(), app_url.clone());
-                    let req = SendMailRequest {
-                        email: user.email.clone(),
-                        subject: format!("{app_name} - 服务即将到期"),
-                        template_name: "remindExpire".to_string(),
-                        template_vars: vars,
-                    };
-                    match self.mail.send_email(req).await {
-                        Ok(_) => summary.expire_emails_sent += 1,
-                        Err(err) => {
-                            warn!(user_id = user.id, error = %err, "Failed to send expire reminder email");
+            let expire_outcomes: Vec<(u64, u64)> = stream::iter(expiring)
+                .map(|user| {
+                    let store = Arc::clone(&self.store);
+                    let mail = self.mail.clone();
+                    let telegram = self.telegram.clone();
+                    let app_name = app_name.clone();
+                    let app_url = app_url.clone();
+                    async move {
+                        if !store
+                            .check_and_mark_expire_reminded(user.id, 86_400)
+                            .await
+                            .unwrap_or(false)
+                        {
+                            return (0_u64, 0_u64);
                         }
-                    }
-                }
-                if tg_enabled
-                    && let Some(tg_id) = user.telegram_id
-                {
-                    let msg = format!(
-                        "⏰ *到期提醒*\n您的 {app_name} 订阅将在 24 小时内到期，如需继续使用请及时续费。"
-                    );
-                    match self
-                        .telegram
-                        .send_message(tg_id, &msg, Some("markdown"))
-                        .await
-                    {
-                        Ok(_) => summary.expire_telegram_sent += 1,
-                        Err(err) => {
-                            warn!(user_id = user.id, error = %err, "Failed to send expire Telegram reminder");
+                        let mut mail_sent = 0_u64;
+                        let mut tg_sent = 0_u64;
+                        if mail_enabled {
+                            let mut vars = HashMap::new();
+                            vars.insert("name".to_string(), app_name.clone());
+                            vars.insert("url".to_string(), app_url.clone());
+                            let req = SendMailRequest {
+                                email: user.email.clone(),
+                                subject: format!("{app_name} - 服务即将到期"),
+                                template_name: "remindExpire".to_string(),
+                                template_vars: vars,
+                            };
+                            match mail.send_email(req).await {
+                                Ok(None) => mail_sent = 1,
+                                Ok(Some(smtp_err)) => {
+                                    warn!(user_id = user.id, error = %smtp_err, "Expire reminder SMTP delivery failed");
+                                }
+                                Err(err) => {
+                                    warn!(user_id = user.id, error = %err, "Failed to send expire reminder email");
+                                }
+                            }
                         }
+                        if tg_enabled
+                            && let Some(tg_id) = user.telegram_id
+                        {
+                            let msg = format!(
+                                "⏰ *到期提醒*\n您的 {app_name} 订阅将在 24 小时内到期，如需继续使用请及时续费。"
+                            );
+                            match telegram.send_message(tg_id, &msg, Some("markdown")).await {
+                                Ok(_) => tg_sent = 1,
+                                Err(err) => {
+                                    warn!(user_id = user.id, error = %err, "Failed to send expire Telegram reminder");
+                                }
+                            }
+                        }
+                        (mail_sent, tg_sent)
                     }
-                }
+                })
+                .buffer_unordered(8)
+                .collect()
+                .await;
+            for (m, t) in expire_outcomes {
+                summary.expire_emails_sent += m;
+                summary.expire_telegram_sent += t;
             }
 
             let high_traffic = self.store.list_traffic_remind_users().await?;
-            for user in high_traffic {
-                if !self
-                    .store
-                    .check_and_mark_traffic_reminded(user.id, 86_400)
-                    .await?
-                {
-                    continue;
-                }
-                if mail_enabled {
-                    let mut vars = HashMap::new();
-                    vars.insert("name".to_string(), app_name.clone());
-                    vars.insert("url".to_string(), app_url.clone());
-                    let req = SendMailRequest {
-                        email: user.email.clone(),
-                        subject: format!("{app_name} - 流量使用提醒"),
-                        template_name: "remindTraffic".to_string(),
-                        template_vars: vars,
-                    };
-                    match self.mail.send_email(req).await {
-                        Ok(_) => summary.traffic_emails_sent += 1,
-                        Err(err) => {
-                            warn!(user_id = user.id, error = %err, "Failed to send traffic reminder email");
+            let traffic_outcomes: Vec<(u64, u64)> = stream::iter(high_traffic)
+                .map(|user| {
+                    let store = Arc::clone(&self.store);
+                    let mail = self.mail.clone();
+                    let telegram = self.telegram.clone();
+                    let app_name = app_name.clone();
+                    let app_url = app_url.clone();
+                    async move {
+                        if !store
+                            .check_and_mark_traffic_reminded(user.id, 86_400)
+                            .await
+                            .unwrap_or(false)
+                        {
+                            return (0_u64, 0_u64);
                         }
-                    }
-                }
-                if tg_enabled
-                    && let Some(tg_id) = user.telegram_id
-                {
-                    let used = format_traffic_bytes(user.u.saturating_add(user.d));
-                    let total = format_traffic_bytes(user.transfer_enable);
-                    let msg = format!(
-                        "📊 *流量预警*\n您的 {app_name} 订阅流量使用已超过 80%（已用 {used} / 总计 {total}），请注意流量余量。"
-                    );
-                    match self
-                        .telegram
-                        .send_message(tg_id, &msg, Some("markdown"))
-                        .await
-                    {
-                        Ok(_) => summary.traffic_telegram_sent += 1,
-                        Err(err) => {
-                            warn!(user_id = user.id, error = %err, "Failed to send traffic Telegram reminder");
+                        let mut mail_sent = 0_u64;
+                        let mut tg_sent = 0_u64;
+                        if mail_enabled {
+                            let mut vars = HashMap::new();
+                            vars.insert("name".to_string(), app_name.clone());
+                            vars.insert("url".to_string(), app_url.clone());
+                            let req = SendMailRequest {
+                                email: user.email.clone(),
+                                subject: format!("{app_name} - 流量使用提醒"),
+                                template_name: "remindTraffic".to_string(),
+                                template_vars: vars,
+                            };
+                            match mail.send_email(req).await {
+                                Ok(None) => mail_sent = 1,
+                                Ok(Some(smtp_err)) => {
+                                    warn!(user_id = user.id, error = %smtp_err, "Traffic reminder SMTP delivery failed");
+                                }
+                                Err(err) => {
+                                    warn!(user_id = user.id, error = %err, "Failed to send traffic reminder email");
+                                }
+                            }
                         }
+                        if tg_enabled
+                            && let Some(tg_id) = user.telegram_id
+                        {
+                            let used = format_traffic_bytes(user.u.saturating_add(user.d));
+                            let total = format_traffic_bytes(user.transfer_enable);
+                            let msg = format!(
+                                "📊 *流量预警*\n您的 {app_name} 订阅流量使用已超过 80%（已用 {used} / 总计 {total}），请注意流量余量。"
+                            );
+                            match telegram.send_message(tg_id, &msg, Some("markdown")).await {
+                                Ok(_) => tg_sent = 1,
+                                Err(err) => {
+                                    warn!(user_id = user.id, error = %err, "Failed to send traffic Telegram reminder");
+                                }
+                            }
+                        }
+                        (mail_sent, tg_sent)
                     }
-                }
+                })
+                .buffer_unordered(8)
+                .collect()
+                .await;
+            for (m, t) in traffic_outcomes {
+                summary.traffic_emails_sent += m;
+                summary.traffic_telegram_sent += t;
             }
 
             Ok(summary)

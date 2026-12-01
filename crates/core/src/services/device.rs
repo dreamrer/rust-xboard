@@ -50,6 +50,24 @@ pub trait DeviceStore: Send + Sync {
     /// Returns all `(field, unix_timestamp)` pairs for a user (`field` = `"{node_id}:{ip}"`).
     fn load_user_entries(&self, user_id: i64) -> BoxFuture<'_, AppResult<HashMap<String, i64>>>;
 
+    /// Batch-loads `(field, unix_timestamp)` pairs for multiple users using Redis pipelines.
+    fn load_users_entries_batch(
+        &self,
+        user_ids: &[i64],
+    ) -> BoxFuture<'_, AppResult<HashMap<i64, HashMap<String, i64>>>> {
+        let ids = user_ids.to_vec();
+        Box::pin(async move {
+            let mut out = HashMap::with_capacity(ids.len());
+            for uid in ids {
+                let entries = self.load_user_entries(uid).await?;
+                if !entries.is_empty() {
+                    out.insert(uid, entries);
+                }
+            }
+            Ok(out)
+        })
+    }
+
     /// Replaces `node_id`'s entries for `user_id` with `ips` at `now_ts` and refreshes TTL.
     fn replace_user_node_ips<'a>(
         &'a self,
@@ -67,6 +85,21 @@ pub trait DeviceStore: Send + Sync {
 
     /// Updates `v2_user.online_count` and `last_online_at` (with optional throttle).
     fn sync_user_online_count(&self, user_id: i64, count: u32) -> BoxFuture<'_, AppResult<()>>;
+
+    /// Batch-updates `v2_user.online_count` and `last_online_at` for multiple users using
+    /// pipelined Redis throttle checks and a single PostgreSQL `UNNEST` `UPDATE`.
+    fn sync_users_online_count_batch(
+        &self,
+        counts: &[(i64, u32)],
+    ) -> BoxFuture<'_, AppResult<()>> {
+        let list = counts.to_vec();
+        Box::pin(async move {
+            for (uid, cnt) in list {
+                self.sync_user_online_count(uid, cnt).await?;
+            }
+            Ok(())
+        })
+    }
 }
 
 /// Production Redis + PostgreSQL implementation of `DeviceStore`.
@@ -95,6 +128,33 @@ impl DeviceStore for PgRedisDeviceStore {
             let mut conn = self.redis.connection();
             let raw: HashMap<String, i64> = conn.hgetall(Self::user_key(user_id)).await?;
             Ok(raw)
+        })
+    }
+
+    fn load_users_entries_batch(
+        &self,
+        user_ids: &[i64],
+    ) -> BoxFuture<'_, AppResult<HashMap<i64, HashMap<String, i64>>>> {
+        let ids = user_ids.to_vec();
+        Box::pin(async move {
+            if ids.is_empty() {
+                return Ok(HashMap::new());
+            }
+            let mut conn = self.redis.connection();
+            let mut out = HashMap::with_capacity(ids.len());
+            for chunk in ids.chunks(256) {
+                let mut pipe = redis::pipe();
+                for &uid in chunk {
+                    pipe.cmd("HGETALL").arg(Self::user_key(uid));
+                }
+                let results: Vec<HashMap<String, i64>> = pipe.query_async(&mut conn).await?;
+                for (&uid, map) in chunk.iter().zip(results) {
+                    if !map.is_empty() {
+                        out.insert(uid, map);
+                    }
+                }
+            }
+            Ok(out)
         })
     }
 
@@ -141,19 +201,24 @@ impl DeviceStore for PgRedisDeviceStore {
             let mut conn = self.redis.connection();
             // Secondary set `node_device_users:{node_id}` avoids expensive `KEYS user_devices:*` blocking Redis!
             let user_ids: Vec<i64> = conn.smembers(Self::node_users_index_key(node_id)).await?;
+            if user_ids.is_empty() {
+                return Ok(BTreeMap::new());
+            }
+            let entries_map = self.load_users_entries_batch(&user_ids).await?;
             let prefix = format!("{node_id}:");
             let mut out = BTreeMap::new();
 
             for uid in user_ids {
-                let data: HashMap<String, i64> = conn.hgetall(Self::user_key(uid)).await?;
-                let mut ips = Vec::new();
-                for field in data.keys() {
-                    if let Some(ip) = field.strip_prefix(&prefix) {
-                        ips.push(ip.to_string());
+                if let Some(data) = entries_map.get(&uid) {
+                    let mut ips = Vec::new();
+                    for field in data.keys() {
+                        if let Some(ip) = field.strip_prefix(&prefix) {
+                            ips.push(ip.to_string());
+                        }
                     }
-                }
-                if !ips.is_empty() {
-                    out.insert(uid, ips);
+                    if !ips.is_empty() {
+                        out.insert(uid, ips);
+                    }
                 }
             }
             Ok(out)
@@ -180,23 +245,53 @@ impl DeviceStore for PgRedisDeviceStore {
 
     fn sync_user_online_count(&self, user_id: i64, count: u32) -> BoxFuture<'_, AppResult<()>> {
         Box::pin(async move {
-            let throttle_key = format!("device:db_throttle:{user_id}");
-            let mut conn = self.redis.connection();
-            let acquired: Option<String> = redis::cmd("SET")
-                .arg(&throttle_key)
-                .arg("1")
-                .arg("NX")
-                .arg("EX")
-                .arg(DB_THROTTLE_SECS)
-                .query_async(&mut conn)
-                .await?;
+            self.sync_users_online_count_batch(&[(user_id, count)]).await
+        })
+    }
 
-            if acquired.is_some() {
+    fn sync_users_online_count_batch(
+        &self,
+        counts: &[(i64, u32)],
+    ) -> BoxFuture<'_, AppResult<()>> {
+        let list = counts.to_vec();
+        Box::pin(async move {
+            if list.is_empty() {
+                return Ok(());
+            }
+            let mut conn = self.redis.connection();
+            let mut allowed_uids = Vec::with_capacity(list.len());
+            let mut allowed_cnts = Vec::with_capacity(list.len());
+
+            for chunk in list.chunks(256) {
+                let mut pipe = redis::pipe();
+                for &(uid, _) in chunk {
+                    pipe.cmd("SET")
+                        .arg(format!("device:db_throttle:{uid}"))
+                        .arg("1")
+                        .arg("NX")
+                        .arg("EX")
+                        .arg(DB_THROTTLE_SECS);
+                }
+                let results: Vec<Option<String>> = pipe.query_async(&mut conn).await?;
+                for (&(uid, cnt), acquired) in chunk.iter().zip(results) {
+                    if acquired.is_some() {
+                        allowed_uids.push(uid);
+                        allowed_cnts.push(i32::try_from(cnt).unwrap_or(i32::MAX));
+                    }
+                }
+            }
+
+            if !allowed_uids.is_empty() {
                 sqlx::query(
-                    "UPDATE v2_user SET online_count = $1, last_online_at = NOW() WHERE id = $2",
+                    r#"
+                    UPDATE v2_user AS u
+                    SET online_count = batch.cnt, last_online_at = NOW()
+                    FROM UNNEST($1::bigint[], $2::int4[]) AS batch(uid, cnt)
+                    WHERE u.id = batch.uid
+                    "#,
                 )
-                .bind(i32::try_from(count).unwrap_or(i32::MAX))
-                .bind(user_id)
+                .bind(&allowed_uids)
+                .bind(&allowed_cnts)
                 .execute(&self.db)
                 .await?;
             }
@@ -325,73 +420,175 @@ impl DeviceStateService {
     pub async fn clear_all_node_devices(&self, node_id: i64) -> AppResult<Vec<i64>> {
         let old = self.store.load_node_devices(node_id).await?;
         let affected: Vec<i64> = old.keys().copied().collect();
+        if affected.is_empty() {
+            return Ok(affected);
+        }
         for &uid in &affected {
             self.store.remove_user_node_ips(node_id, uid).await?;
-            let total = self.get_device_count(uid).await?;
-            self.store.sync_user_online_count(uid, total).await?;
         }
+        let entries_map = self.store.load_users_entries_batch(&affected).await?;
+        let now_ts = Utc::now().timestamp();
+        let counts: Vec<(i64, u32)> = affected
+            .iter()
+            .map(|&uid| {
+                let cnt = entries_map
+                    .get(&uid)
+                    .map(|m| Self::count_active_ips(m, now_ts))
+                    .unwrap_or(0);
+                (uid, cnt)
+            })
+            .collect();
+        self.store.sync_users_online_count_batch(&counts).await?;
         Ok(affected)
     }
 
-    /// Applies a full per-node device snapshot diff (`NodeEventHandlers::handleDeviceReport`).
+    /// Applies a full per-node device snapshot diff (`NodeEventHandlers::handleDeviceReport`)
+    /// using batched Redis reads and a single bulk DB online-count update.
     pub async fn apply_node_device_snapshot(
         &self,
         node_id: i64,
         reported: &BTreeMap<i64, Vec<String>>,
     ) -> AppResult<()> {
         let old = self.store.load_node_devices(node_id).await?;
+        let now_ts = Utc::now().timestamp();
+        let mut affected = BTreeSet::new();
+
         for &old_uid in old.keys() {
             if !reported.contains_key(&old_uid) {
-                self.remove_node_devices(node_id, old_uid).await?;
+                self.store.remove_user_node_ips(node_id, old_uid).await?;
+                affected.insert(old_uid);
             }
         }
-        for (&uid, ips) in reported {
-            self.set_devices(uid, node_id, ips).await?;
+        for (&uid, raw_ips) in reported {
+            let normalized = Self::normalize_ip_slice(raw_ips);
+            self.store
+                .replace_user_node_ips(uid, node_id, &normalized, now_ts)
+                .await?;
+            affected.insert(uid);
+        }
+        if !affected.is_empty() {
+            let uid_list: Vec<i64> = affected.into_iter().collect();
+            let entries_map = self.store.load_users_entries_batch(&uid_list).await?;
+            let counts: Vec<(i64, u32)> = uid_list
+                .iter()
+                .map(|&uid| {
+                    let cnt = entries_map
+                        .get(&uid)
+                        .map(|m| Self::count_active_ips(m, now_ts))
+                        .unwrap_or(0);
+                    (uid, cnt)
+                })
+                .collect();
+            self.store.sync_users_online_count_batch(&counts).await?;
         }
         Ok(())
+    }
+
+    /// Batch-updates active IPs for multiple users reported by HTTP `POST /UniProxy/alive`.
+    pub async fn set_devices_batch(
+        &self,
+        node_id: i64,
+        reported: &[(i64, Vec<String>)],
+    ) -> AppResult<()> {
+        if reported.is_empty() {
+            return Ok(());
+        }
+        let now_ts = Utc::now().timestamp();
+        let mut uids = Vec::with_capacity(reported.len());
+        for (uid, raw_ips) in reported {
+            let normalized = Self::normalize_ip_slice(raw_ips);
+            self.store
+                .replace_user_node_ips(*uid, node_id, &normalized, now_ts)
+                .await?;
+            uids.push(*uid);
+        }
+        let entries_map = self.store.load_users_entries_batch(&uids).await?;
+        let counts: Vec<(i64, u32)> = uids
+            .iter()
+            .map(|&uid| {
+                let cnt = entries_map
+                    .get(&uid)
+                    .map(|m| Self::count_active_ips(m, now_ts))
+                    .unwrap_or(0);
+                (uid, cnt)
+            })
+            .collect();
+        self.store.sync_users_online_count_batch(&counts).await
+    }
+
+    fn normalize_ip_slice(raw_ips: &[String]) -> Vec<String> {
+        let mut deduped = BTreeSet::new();
+        for ip in raw_ips.iter().take(64) {
+            let norm = normalize_device_ip(ip);
+            if !norm.is_empty()
+                && norm.len() <= 64
+                && !norm
+                    .bytes()
+                    .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+            {
+                deduped.insert(norm);
+            }
+        }
+        deduped.into_iter().collect()
+    }
+
+    fn count_active_ips(entries: &HashMap<String, i64>, now_ts: i64) -> u32 {
+        let mut unique_ips = BTreeSet::new();
+        for (field, &ts) in entries {
+            if now_ts.saturating_sub(ts) <= DEVICE_TTL_SECS
+                && let Some((_, ip)) = field.split_once(':')
+                && !ip.is_empty()
+            {
+                unique_ips.insert(ip);
+            }
+        }
+        u32::try_from(unique_ips.len()).unwrap_or(u32::MAX)
     }
 
     /// Deduplicated active IP count across all nodes within the 300s TTL window.
     pub async fn get_device_count(&self, user_id: i64) -> AppResult<u32> {
         let entries = self.store.load_user_entries(user_id).await?;
         let now_ts = Utc::now().timestamp();
-        let mut unique_ips = BTreeSet::new();
-
-        for (field, ts) in entries {
-            if now_ts.saturating_sub(ts) <= DEVICE_TTL_SECS
-                && let Some((_, ip)) = field.split_once(':')
-                && !ip.is_empty()
-            {
-                unique_ips.insert(ip.to_string());
-            }
-        }
-        Ok(u32::try_from(unique_ips.len()).unwrap_or(u32::MAX))
+        Ok(Self::count_active_ips(&entries, now_ts))
     }
 
-    /// Builds the `alive` map for `GET alivelist` (using `BTreeMap<String, u32>` so empty = `{}`).
+    /// Builds the `alive` map for `GET alivelist` (pipelined batch load across all `user_ids`).
     pub async fn get_alive_list(&self, user_ids: &[i64]) -> AppResult<BTreeMap<String, u32>> {
+        if user_ids.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let entries_map = self.store.load_users_entries_batch(user_ids).await?;
+        let now_ts = Utc::now().timestamp();
         let mut out = BTreeMap::new();
         for &uid in user_ids {
-            let cnt = self.get_device_count(uid).await?;
-            if cnt > 0 {
-                out.insert(uid.to_string(), cnt);
+            if let Some(entries) = entries_map.get(&uid) {
+                let cnt = Self::count_active_ips(entries, now_ts);
+                if cnt > 0 {
+                    out.insert(uid.to_string(), cnt);
+                }
             }
         }
         Ok(out)
     }
 
-    /// Builds `{user_id -> [ip1, ip2, ...]}` for WS `sync.devices` broadcasts.
+    /// Builds `{user_id -> [ip1, ip2, ...]}` for WS `sync.devices` broadcasts (pipelined batch load).
     pub async fn get_users_devices(
         &self,
         user_ids: &[i64],
     ) -> AppResult<BTreeMap<String, Vec<String>>> {
+        if user_ids.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let entries_map = self.store.load_users_entries_batch(user_ids).await?;
         let now_ts = Utc::now().timestamp();
         let mut out = BTreeMap::new();
 
         for &uid in user_ids {
-            let entries = self.store.load_user_entries(uid).await?;
+            let Some(entries) = entries_map.get(&uid) else {
+                continue;
+            };
             let mut ips = BTreeSet::new();
-            for (field, ts) in entries {
+            for (field, &ts) in entries {
                 if now_ts.saturating_sub(ts) <= DEVICE_TTL_SECS
                     && let Some((_, ip)) = field.split_once(':')
                     && !ip.is_empty()

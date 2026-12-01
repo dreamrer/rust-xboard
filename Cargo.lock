@@ -4027,6 +4027,7 @@ dependencies = [
  "chrono",
  "dashmap",
  "dotenvy",
+ "futures-util",
  "hex",
  "hmac",
  "jsonwebtoken",
@@ -4059,6 +4060,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "futures-util",
  "redis",
  "serde",
  "serde_json",

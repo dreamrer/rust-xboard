@@ -408,14 +408,15 @@ impl TrafficResetService {
         filter: &TrafficResetLogFilter,
     ) -> AppResult<TrafficResetLogsResponse> {
         let page = filter.page.unwrap_or(1).max(1);
-        let per_page = filter.per_page.unwrap_or(20).clamp(1, 10_000);
-        let offset = (page - 1) * per_page;
+        let per_page = filter.per_page.unwrap_or(20).clamp(1, 200);
+        let offset = page.saturating_sub(1).saturating_mul(per_page);
 
         let mut count_qb: QueryBuilder<Postgres> = QueryBuilder::new(
             "SELECT COUNT(*)::bigint FROM v2_traffic_reset_logs l LEFT JOIN v2_user u ON u.id = l.user_id WHERE 1=1",
         );
         let mut data_qb: QueryBuilder<Postgres> = QueryBuilder::new(
-            "SELECT l.* FROM v2_traffic_reset_logs l LEFT JOIN v2_user u ON u.id = l.user_id WHERE 1=1",
+            "SELECT l.*, COALESCE(u.email, 'N/A') AS user_email \
+             FROM v2_traffic_reset_logs l LEFT JOIN v2_user u ON u.id = l.user_id WHERE 1=1",
         );
 
         if let Some(uid) = filter.user_id {
@@ -425,9 +426,18 @@ impl TrafficResetService {
         if let Some(ref email) = filter.user_email
             && !email.trim().is_empty()
         {
-            let pat = format!("%{}%", email.trim().to_lowercase());
-            count_qb.push(" AND u.email ILIKE ").push_bind(pat.clone());
-            data_qb.push(" AND u.email ILIKE ").push_bind(pat);
+            let pat = format!(
+                "%{}%",
+                crate::security::escape_like_pattern(&email.trim().to_lowercase())
+            );
+            count_qb
+                .push(" AND u.email ILIKE ")
+                .push_bind(pat.clone())
+                .push(" ESCAPE '\\'");
+            data_qb
+                .push(" AND u.email ILIKE ")
+                .push_bind(pat)
+                .push(" ESCAPE '\\'");
         }
         if let Some(ref rtype) = filter.reset_type
             && !rtype.trim().is_empty()
@@ -452,23 +462,24 @@ impl TrafficResetService {
 
         let total: i64 = count_qb.build_query_scalar().fetch_one(&self.db).await?;
         data_qb
-            .push(" ORDER BY l.reset_time DESC LIMIT ")
+            .push(" ORDER BY l.reset_time DESC, l.id DESC LIMIT ")
             .push_bind(per_page)
             .push(" OFFSET ")
             .push_bind(offset);
-        let logs: Vec<TrafficResetLog> = data_qb.build_query_as().fetch_all(&self.db).await?;
 
-        let mut data = Vec::with_capacity(logs.len());
-        for log in logs {
-            let email: Option<String> =
-                sqlx::query_scalar("SELECT email FROM v2_user WHERE id = $1")
-                    .bind(log.user_id)
-                    .fetch_optional(&self.db)
-                    .await?;
-            data.push(Self::format_log_item(&log, email.unwrap_or_else(|| "N/A".to_string())));
+        #[derive(sqlx::FromRow)]
+        struct JoinedResetLog {
+            #[sqlx(flatten)]
+            log: TrafficResetLog,
+            user_email: String,
         }
+        let rows: Vec<JoinedResetLog> = data_qb.build_query_as().fetch_all(&self.db).await?;
+        let data = rows
+            .into_iter()
+            .map(|r| Self::format_log_item(&r.log, r.user_email))
+            .collect();
 
-        let last_page = ((total + per_page - 1) / per_page).max(1);
+        let last_page = (total.max(0).saturating_add(per_page - 1) / per_page).max(1);
         Ok(TrafficResetLogsResponse {
             data,
             pagination: TrafficResetPaginationDto {

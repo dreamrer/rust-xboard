@@ -92,7 +92,14 @@ impl JobRunner {
             server_node: Some(self.ctx.server_node.clone()),
             stats: self.ctx.stats.clone(),
         };
-        let (dispatcher, pool) = JobDispatcher::spawn(deps, Arc::clone(&self.metrics), 1024, 4, 3);
+        let (dispatcher, pool) = JobDispatcher::spawn_with_redis(
+            deps,
+            self.ctx.redis.clone(),
+            Arc::clone(&self.metrics),
+            4,
+            3,
+        )
+        .await;
         self.dispatcher = Some(dispatcher);
         self.worker_pool = Some(pool);
 
@@ -102,18 +109,18 @@ impl JobRunner {
         self.tasks.touch_heartbeat(Utc::now()).await;
         self.scheduler = Some(sched);
 
-        info!("xboard-jobs cron scheduler and async worker pool started");
+        info!("xboard-jobs cron scheduler and Redis-backed async worker pool started");
         Ok(())
     }
 
-    /// Gracefully stops the cron scheduler and aborts idle workers.
+    /// Gracefully stops the cron scheduler and drains in-flight async workers (up to 15s timeout).
     pub async fn shutdown(&mut self) -> anyhow::Result<()> {
         if let Some(mut sched) = self.scheduler.take() {
             sched.shutdown().await?;
         }
         self.dispatcher.take();
         if let Some(pool) = self.worker_pool.take() {
-            pool.abort_all();
+            pool.drain(std::time::Duration::from_secs(15)).await;
         }
         self.metrics.mark_shutdown();
         info!("xboard-jobs scheduler and worker pool stopped");
@@ -810,6 +817,7 @@ mod tests {
         expiring_users: Mutex<Vec<RemindUser>>,
         traffic_users: Mutex<Vec<RemindUser>>,
         reminded_set: Mutex<HashSet<i64>>,
+        reminded_expire_set: Mutex<HashSet<i64>>,
         offline_servers: Mutex<Vec<OfflineServerInfo>>,
         heartbeat_ts: Mutex<Option<i64>>,
     }
@@ -878,6 +886,15 @@ mod tests {
             _ttl_secs: u64,
         ) -> BoxFuture<'_, AppResult<bool>> {
             let inserted = self.reminded_set.lock().unwrap().insert(user_id);
+            Box::pin(async move { Ok(inserted) })
+        }
+
+        fn check_and_mark_expire_reminded(
+            &self,
+            user_id: i64,
+            _ttl_secs: u64,
+        ) -> BoxFuture<'_, AppResult<bool>> {
+            let inserted = self.reminded_expire_set.lock().unwrap().insert(user_id);
             Box::pin(async move { Ok(inserted) })
         }
 
@@ -1105,6 +1122,8 @@ mod tests {
         assert_eq!(remind_first.traffic_telegram_sent, 1);
 
         let remind_second = tasks.run_send_remind(now).await.unwrap().unwrap();
+        assert_eq!(remind_second.expire_emails_sent, 0);
+        assert_eq!(remind_second.expire_telegram_sent, 0);
         assert_eq!(remind_second.traffic_emails_sent, 0);
         assert_eq!(remind_second.traffic_telegram_sent, 0);
 
@@ -1121,7 +1140,7 @@ mod tests {
         assert_eq!(frame["data"]["users"][0]["id"], 42);
         assert_eq!(frame["data"]["users"][0]["uuid"], exceeded_uuid.to_string());
 
-        assert_eq!(mail_tx.sent.lock().unwrap().len(), 3);
+        assert_eq!(mail_tx.sent.lock().unwrap().len(), 2);
         assert!(
             tg_tx
                 .messages
@@ -1200,5 +1219,80 @@ mod tests {
         let mut sched = build_cron_scheduler(tasks).await.unwrap();
         sched.start().await.unwrap();
         sched.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn async_job_redis_serialization_and_graceful_drain() {
+        // 1. All AsyncJob variants must survive lossless JSON serialization for Redis queue durability
+        let samples = vec![
+            AsyncJob::OrderHandle {
+                trade_no: "2026120100001".into(),
+            },
+            AsyncJob::SendEmail(xboard_core::services::mail::SendMailRequest {
+                email: "user@example.com".into(),
+                subject: "Welcome".into(),
+                template_name: "notify".into(),
+                template_vars: HashMap::from([("name".into(), "XBoard".into())]),
+            }),
+            AsyncJob::SendTelegram {
+                chat_id: 123456,
+                text: "hello".into(),
+                parse_mode: Some("HTML".into()),
+            },
+            AsyncJob::SendTelegramAdmin {
+                text: "paid".into(),
+                include_staff: true,
+            },
+            AsyncJob::NodeUserSync {
+                node_ids: vec![1, 2],
+                action: "add".into(),
+                users: vec![json!({"id": 7})],
+            },
+            AsyncJob::TrafficFetch {
+                server_id: 5,
+                traffic: HashMap::from([("101".into(), json!([1024, 2048]))]),
+            },
+            AsyncJob::StatDaily {
+                target_date: Utc::now(),
+            },
+        ];
+        for job in &samples {
+            let serialized = serde_json::to_string(job).expect("AsyncJob must serialize");
+            let decoded: AsyncJob =
+                serde_json::from_str(&serialized).expect("AsyncJob must deserialize");
+            assert_eq!(decoded.queue_name(), job.queue_name());
+            assert_eq!(decoded.job_name(), job.job_name());
+        }
+
+        // 2. JobWorkerPool::drain completes cleanly even while a JobDispatcher clone is still alive
+        let (_tasks, _lock, _maint, _mail_tx, tg_tx, _stat, _registry, metrics, deps) =
+            build_harness();
+        let (dispatcher, pool) = JobDispatcher::spawn(deps, Arc::clone(&metrics), 32, 2, 1);
+        dispatcher
+            .dispatch(AsyncJob::SendTelegram {
+                chat_id: 888,
+                text: "drain-me".into(),
+                parse_mode: None,
+            })
+            .await
+            .unwrap();
+
+        // Keep `dispatcher` alive during `drain()` (mirrors AppState holding dispatcher at shutdown)
+        let started = std::time::Instant::now();
+        pool.drain(std::time::Duration::from_secs(3)).await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "drain() must exit immediately after draining instead of hitting timeout"
+        );
+        drop(dispatcher);
+
+        assert!(
+            tg_tx
+                .messages
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(c, t)| *c == 888 && t == "drain-me")
+        );
     }
 }

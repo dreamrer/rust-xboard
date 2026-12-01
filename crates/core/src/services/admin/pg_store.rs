@@ -534,7 +534,7 @@ impl AdminStore for PgRedisAdminStore {
         Box::pin(async move {
             let current = q.current.unwrap_or(1).max(1);
             let page_size = q.page_size.unwrap_or(10).clamp(10, 200);
-            let offset = (current - 1) * page_size;
+            let offset = current.saturating_sub(1).saturating_mul(page_size);
 
             let mut count_qb: QueryBuilder<Postgres> =
                 QueryBuilder::new("SELECT COUNT(*)::BIGINT FROM v2_admin_audit_log a WHERE 1=1");
@@ -1486,15 +1486,24 @@ impl AdminStore for PgRedisAdminStore {
     fn sort_plans(&self, ids: &[i64]) -> BoxFuture<'_, AppResult<bool>> {
         let list = ids.to_vec();
         Box::pin(async move {
-            let mut tx = self.db.begin().await?;
-            for (idx, &id) in list.iter().enumerate() {
-                sqlx::query("UPDATE v2_plan SET sort = $1, updated_at = NOW() WHERE id = $2")
-                    .bind(i32::try_from(idx + 1).unwrap_or(i32::MAX))
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await?;
+            if list.is_empty() {
+                return Ok(true);
             }
-            tx.commit().await?;
+            let sorts: Vec<i32> = (1..=list.len())
+                .map(|i| i32::try_from(i).unwrap_or(i32::MAX))
+                .collect();
+            sqlx::query(
+                r#"
+                UPDATE v2_plan AS t
+                SET sort = batch.sort_val, updated_at = NOW()
+                FROM UNNEST($1::bigint[], $2::int4[]) AS batch(id, sort_val)
+                WHERE t.id = batch.id
+                "#,
+            )
+            .bind(&list)
+            .bind(&sorts)
+            .execute(&self.db)
+            .await?;
             Ok(true)
         })
     }
@@ -1510,7 +1519,7 @@ impl AdminStore for PgRedisAdminStore {
         Box::pin(async move {
             let current = q.current.unwrap_or(1).max(1);
             let page_size = q.page_size.unwrap_or(10).clamp(1, 200);
-            let offset = (current - 1) * page_size;
+            let offset = current.saturating_sub(1).saturating_mul(page_size);
 
             let mut count_qb: QueryBuilder<Postgres> =
                 QueryBuilder::new("SELECT COUNT(*)::BIGINT FROM v2_order o WHERE 1=1");
@@ -1540,6 +1549,8 @@ impl AdminStore for PgRedisAdminStore {
             }
             if !sorted {
                 data_qb.push(" ORDER BY o.created_at DESC, o.id DESC");
+            } else {
+                data_qb.push(", o.id DESC");
             }
             data_qb.push(" LIMIT ");
             data_qb.push_bind(page_size);
@@ -1640,7 +1651,7 @@ impl AdminStore for PgRedisAdminStore {
         Box::pin(async move {
             let current = q.current.unwrap_or(1).max(1);
             let page_size = q.page_size.unwrap_or(10).clamp(1, 200);
-            let offset = (current - 1) * page_size;
+            let offset = current.saturating_sub(1).saturating_mul(page_size);
 
             let base_from = "FROM v2_user u \
                 LEFT JOIN v2_plan p ON p.id = u.plan_id \
@@ -1729,6 +1740,24 @@ impl AdminStore for PgRedisAdminStore {
                 .fetch_optional(&self.db)
                 .await?;
             Ok(row)
+        })
+    }
+
+    fn find_existing_emails(
+        &self,
+        emails: &[String],
+    ) -> BoxFuture<'_, AppResult<std::collections::HashSet<String>>> {
+        let normalized: Vec<String> = emails.iter().map(|e| normalize_email(e)).collect();
+        Box::pin(async move {
+            if normalized.is_empty() {
+                return Ok(std::collections::HashSet::new());
+            }
+            let rows: Vec<String> =
+                sqlx::query_scalar("SELECT email FROM v2_user WHERE email = ANY($1)")
+                    .bind(&normalized)
+                    .fetch_all(&self.db)
+                    .await?;
+            Ok(rows.into_iter().collect())
         })
     }
 
@@ -1846,37 +1875,75 @@ impl AdminStore for PgRedisAdminStore {
     ) -> BoxFuture<'_, AppResult<Vec<User>>> {
         let list = specs.to_vec();
         Box::pin(async move {
-            let mut tx = self.db.begin().await?;
-            let mut created = Vec::with_capacity(list.len());
-            for s in &list {
-                let row: User = sqlx::query_as(
-                    r#"
-                    INSERT INTO v2_user (
-                        email, password, uuid, token, plan_id, group_id,
-                        transfer_enable, speed_limit, device_limit, expired_at,
-                        remind_expire, remind_traffic, created_at, updated_at
-                    )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW(), NOW())
-                    RETURNING *
-                    "#,
-                )
-                .bind(&s.email)
-                .bind(&s.password_hash)
-                .bind(s.uuid)
-                .bind(&s.token)
-                .bind(s.plan_id)
-                .bind(s.group_id)
-                .bind(s.transfer_enable)
-                .bind(s.speed_limit)
-                .bind(s.device_limit)
-                .bind(s.expired_at)
-                .bind(s.remind_expire)
-                .bind(s.remind_traffic)
-                .fetch_one(&mut *tx)
-                .await?;
-                created.push(row);
+            if list.is_empty() {
+                return Ok(Vec::new());
             }
-            tx.commit().await?;
+            let mut emails = Vec::with_capacity(list.len());
+            let mut passwords = Vec::with_capacity(list.len());
+            let mut uuids = Vec::with_capacity(list.len());
+            let mut tokens = Vec::with_capacity(list.len());
+            let mut plan_ids = Vec::with_capacity(list.len());
+            let mut group_ids = Vec::with_capacity(list.len());
+            let mut transfer_enables = Vec::with_capacity(list.len());
+            let mut speed_limits = Vec::with_capacity(list.len());
+            let mut device_limits = Vec::with_capacity(list.len());
+            let mut expired_ats = Vec::with_capacity(list.len());
+            let mut remind_expires = Vec::with_capacity(list.len());
+            let mut remind_traffics = Vec::with_capacity(list.len());
+
+            for s in &list {
+                emails.push(s.email.clone());
+                passwords.push(s.password_hash.clone());
+                uuids.push(s.uuid);
+                tokens.push(s.token.clone());
+                plan_ids.push(s.plan_id);
+                group_ids.push(s.group_id);
+                transfer_enables.push(s.transfer_enable);
+                speed_limits.push(s.speed_limit);
+                device_limits.push(s.device_limit);
+                expired_ats.push(s.expired_at);
+                remind_expires.push(s.remind_expire);
+                remind_traffics.push(s.remind_traffic);
+            }
+
+            let created: Vec<User> = sqlx::query_as(
+                r#"
+                INSERT INTO v2_user (
+                    email, password, uuid, token, plan_id, group_id,
+                    transfer_enable, speed_limit, device_limit, expired_at,
+                    remind_expire, remind_traffic, created_at, updated_at
+                )
+                SELECT
+                    b.email, b.password, b.uuid, b.token, b.plan_id, b.group_id,
+                    b.transfer_enable, b.speed_limit, b.device_limit, b.expired_at,
+                    b.remind_expire, b.remind_traffic, NOW(), NOW()
+                FROM UNNEST(
+                    $1::text[], $2::text[], $3::uuid[], $4::text[],
+                    $5::bigint[], $6::bigint[], $7::bigint[], $8::int4[],
+                    $9::int4[], $10::timestamptz[], $11::bool[], $12::bool[]
+                ) AS b(
+                    email, password, uuid, token, plan_id, group_id,
+                    transfer_enable, speed_limit, device_limit, expired_at,
+                    remind_expire, remind_traffic
+                )
+                RETURNING *
+                "#,
+            )
+            .bind(&emails)
+            .bind(&passwords)
+            .bind(&uuids)
+            .bind(&tokens)
+            .bind(&plan_ids)
+            .bind(&group_ids)
+            .bind(&transfer_enables)
+            .bind(&speed_limits)
+            .bind(&device_limits)
+            .bind(&expired_ats)
+            .bind(&remind_expires)
+            .bind(&remind_traffics)
+            .fetch_all(&self.db)
+            .await?;
+
             Ok(created)
         })
     }
@@ -1888,37 +1955,62 @@ impl AdminStore for PgRedisAdminStore {
     ) -> BoxFuture<'_, AppResult<Vec<i64>>> {
         let r = req.clone();
         Box::pin(async move {
-            let mut tx = self.db.begin().await?;
-            let mut sel: QueryBuilder<Postgres> = QueryBuilder::new(
-                "SELECT u.id FROM v2_user u \
-                 LEFT JOIN v2_plan p ON p.id = u.plan_id \
-                 LEFT JOIN v2_user inv ON inv.id = u.invite_user_id WHERE 1=1",
-            );
-            match scope {
-                BulkScope::Selected => {
-                    sel.push(" AND u.id = ANY(");
-                    sel.push_bind(r.user_ids);
-                    sel.push(")");
+            const CHUNK_SIZE: i64 = 1000;
+            let mut last_id: i64 = 0;
+            let mut all_banned_ids = Vec::new();
+
+            loop {
+                let mut tx = self.db.begin().await?;
+                let mut sel: QueryBuilder<Postgres> = QueryBuilder::new(
+                    "SELECT u.id FROM v2_user u \
+                     LEFT JOIN v2_plan p ON p.id = u.plan_id \
+                     LEFT JOIN v2_user inv ON inv.id = u.invite_user_id \
+                     WHERE u.id > ",
+                );
+                sel.push_bind(last_id);
+                match scope {
+                    BulkScope::Selected => {
+                        sel.push(" AND u.id = ANY(");
+                        sel.push_bind(r.user_ids.clone());
+                        sel.push(")");
+                    }
+                    BulkScope::Filtered => {
+                        push_user_filters(&mut sel, &r.filter);
+                    }
+                    BulkScope::All => {}
                 }
-                BulkScope::Filtered => {
-                    push_user_filters(&mut sel, &r.filter);
+                sel.push(" ORDER BY u.id ASC LIMIT ");
+                sel.push_bind(CHUNK_SIZE);
+                sel.push(" FOR UPDATE OF u");
+
+                let ids: Vec<i64> = sel.build_query_scalar().fetch_all(&mut *tx).await?;
+                if ids.is_empty() {
+                    tx.rollback().await?;
+                    break;
                 }
-                BulkScope::All => {}
-            }
-            sel.push(" FOR UPDATE OF u");
-            let ids: Vec<i64> = sel.build_query_scalar().fetch_all(&mut *tx).await?;
-            if !ids.is_empty() {
-                sqlx::query("UPDATE v2_user SET banned = TRUE, updated_at = NOW() WHERE id = ANY($1)")
-                    .bind(&ids)
-                    .execute(&mut *tx)
-                    .await?;
+                if let Some(&max_id) = ids.last() {
+                    last_id = max_id;
+                }
+
+                sqlx::query(
+                    "UPDATE v2_user SET banned = TRUE, updated_at = NOW() WHERE id = ANY($1)",
+                )
+                .bind(&ids)
+                .execute(&mut *tx)
+                .await?;
                 sqlx::query("DELETE FROM personal_access_tokens WHERE tokenable_id = ANY($1)")
                     .bind(&ids)
                     .execute(&mut *tx)
                     .await?;
+                tx.commit().await?;
+
+                let chunk_len = ids.len();
+                all_banned_ids.extend(ids);
+                if (chunk_len as i64) < CHUNK_SIZE {
+                    break;
+                }
             }
-            tx.commit().await?;
-            Ok(ids)
+            Ok(all_banned_ids)
         })
     }
 
@@ -1979,7 +2071,7 @@ impl AdminStore for PgRedisAdminStore {
         Box::pin(async move {
             let current = q.current.unwrap_or(1).max(1);
             let page_size = q.page_size.unwrap_or(10).clamp(1, 200);
-            let offset = (current - 1) * page_size;
+            let offset = current.saturating_sub(1).saturating_mul(page_size);
 
             let mut count_qb: QueryBuilder<Postgres> =
                 QueryBuilder::new("SELECT COUNT(*)::BIGINT FROM v2_coupon WHERE 1=1");
@@ -2007,7 +2099,7 @@ impl AdminStore for PgRedisAdminStore {
             push_coupon_filters!(&mut data_qb);
 
             let total: i64 = count_qb.build_query_scalar().fetch_one(&self.db).await?;
-            data_qb.push(" ORDER BY created_at DESC LIMIT ");
+            data_qb.push(" ORDER BY created_at DESC, id DESC LIMIT ");
             data_qb.push_bind(page_size);
             data_qb.push(" OFFSET ");
             data_qb.push_bind(offset);
@@ -2175,8 +2267,8 @@ impl AdminStore for PgRedisAdminStore {
         let q = query.clone();
         Box::pin(async move {
             let page = q.page.unwrap_or(1).max(1);
-            let per_page = q.per_page.unwrap_or(15).clamp(1, 1000);
-            let offset = (page - 1) * per_page;
+            let per_page = q.per_page.unwrap_or(15).clamp(1, 200);
+            let offset = page.saturating_sub(1).saturating_mul(per_page);
 
             let mut count_qb: QueryBuilder<Postgres> =
                 QueryBuilder::new("SELECT COUNT(*)::BIGINT FROM v2_gift_card_template t WHERE 1=1");
@@ -2202,7 +2294,7 @@ impl AdminStore for PgRedisAdminStore {
             }
 
             let total: i64 = count_qb.build_query_scalar().fetch_one(&self.db).await?;
-            data_qb.push(" ORDER BY t.sort ASC, t.created_at DESC LIMIT ");
+            data_qb.push(" ORDER BY t.sort ASC, t.created_at DESC, t.id DESC LIMIT ");
             data_qb.push_bind(per_page);
             data_qb.push(" OFFSET ");
             data_qb.push_bind(offset);
@@ -2366,28 +2458,44 @@ impl AdminStore for PgRedisAdminStore {
     ) -> BoxFuture<'_, AppResult<Vec<GiftCardCode>>> {
         let list = codes.to_vec();
         Box::pin(async move {
-            let mut tx = self.db.begin().await?;
-            let mut inserted = Vec::with_capacity(list.len());
-            for c in &list {
-                let row: GiftCardCode = sqlx::query_as(
-                    r#"
-                    INSERT INTO v2_gift_card_code (
-                        template_id, code, batch_id, status, expires_at, max_usage, created_at, updated_at
-                    )
-                    VALUES ($1, $2, $3, 0, $4, $5, NOW(), NOW())
-                    RETURNING *
-                    "#,
-                )
-                .bind(c.template_id)
-                .bind(&c.code)
-                .bind(&c.batch_id)
-                .bind(c.expires_at)
-                .bind(c.max_usage)
-                .fetch_one(&mut *tx)
-                .await?;
-                inserted.push(row);
+            if list.is_empty() {
+                return Ok(Vec::new());
             }
-            tx.commit().await?;
+            let mut template_ids = Vec::with_capacity(list.len());
+            let mut code_strs = Vec::with_capacity(list.len());
+            let mut batch_ids = Vec::with_capacity(list.len());
+            let mut expires_ats = Vec::with_capacity(list.len());
+            let mut max_usages = Vec::with_capacity(list.len());
+
+            for c in &list {
+                template_ids.push(c.template_id);
+                code_strs.push(c.code.clone());
+                batch_ids.push(c.batch_id.clone());
+                expires_ats.push(c.expires_at);
+                max_usages.push(c.max_usage);
+            }
+
+            let inserted: Vec<GiftCardCode> = sqlx::query_as(
+                r#"
+                INSERT INTO v2_gift_card_code (
+                    template_id, code, batch_id, status, expires_at, max_usage, created_at, updated_at
+                )
+                SELECT
+                    b.template_id, b.code, b.batch_id, 0, b.expires_at, b.max_usage, NOW(), NOW()
+                FROM UNNEST(
+                    $1::bigint[], $2::text[], $3::text[], $4::timestamptz[], $5::int4[]
+                ) AS b(template_id, code, batch_id, expires_at, max_usage)
+                RETURNING *
+                "#,
+            )
+            .bind(&template_ids)
+            .bind(&code_strs)
+            .bind(&batch_ids)
+            .bind(&expires_ats)
+            .bind(&max_usages)
+            .fetch_all(&self.db)
+            .await?;
+
             Ok(inserted)
         })
     }
@@ -2399,8 +2507,8 @@ impl AdminStore for PgRedisAdminStore {
         let q = query.clone();
         Box::pin(async move {
             let page = q.page.unwrap_or(1).max(1);
-            let per_page = q.per_page.unwrap_or(15).clamp(1, 500);
-            let offset = (page - 1) * per_page;
+            let per_page = q.per_page.unwrap_or(15).clamp(1, 200);
+            let offset = page.saturating_sub(1).saturating_mul(per_page);
 
             let mut count_qb: QueryBuilder<Postgres> =
                 QueryBuilder::new("SELECT COUNT(*)::BIGINT FROM v2_gift_card_code c WHERE 1=1");
@@ -2433,7 +2541,7 @@ impl AdminStore for PgRedisAdminStore {
             }
 
             let total: i64 = count_qb.build_query_scalar().fetch_one(&self.db).await?;
-            data_qb.push(" ORDER BY c.created_at DESC LIMIT ");
+            data_qb.push(" ORDER BY c.created_at DESC, c.id DESC LIMIT ");
             data_qb.push_bind(per_page);
             data_qb.push(" OFFSET ");
             data_qb.push_bind(offset);
@@ -2463,7 +2571,7 @@ impl AdminStore for PgRedisAdminStore {
         let bid = batch_id.to_string();
         Box::pin(async move {
             let codes: Vec<String> = sqlx::query_scalar(
-                "SELECT code FROM v2_gift_card_code WHERE batch_id = $1 ORDER BY created_at ASC",
+                "SELECT code FROM v2_gift_card_code WHERE batch_id = $1 ORDER BY created_at ASC, id ASC",
             )
             .bind(&bid)
             .fetch_all(&self.db)
@@ -2549,8 +2657,8 @@ impl AdminStore for PgRedisAdminStore {
         let q = query.clone();
         Box::pin(async move {
             let page = q.page.unwrap_or(1).max(1);
-            let per_page = q.per_page.unwrap_or(15).clamp(1, 500);
-            let offset = (page - 1) * per_page;
+            let per_page = q.per_page.unwrap_or(15).clamp(1, 200);
+            let offset = page.saturating_sub(1).saturating_mul(per_page);
 
             let mut count_qb: QueryBuilder<Postgres> =
                 QueryBuilder::new("SELECT COUNT(*)::BIGINT FROM v2_gift_card_usage u WHERE 1=1");
@@ -2578,7 +2686,7 @@ impl AdminStore for PgRedisAdminStore {
             }
 
             let total: i64 = count_qb.build_query_scalar().fetch_one(&self.db).await?;
-            data_qb.push(" ORDER BY u.created_at DESC LIMIT ");
+            data_qb.push(" ORDER BY u.created_at DESC, u.id DESC LIMIT ");
             data_qb.push_bind(per_page);
             data_qb.push(" OFFSET ");
             data_qb.push_bind(offset);
@@ -2700,7 +2808,7 @@ impl AdminStore for PgRedisAdminStore {
         Box::pin(async move {
             let current = q.current.unwrap_or(1).max(1);
             let page_size = q.page_size.unwrap_or(10).clamp(1, 200);
-            let offset = (current - 1) * page_size;
+            let offset = current.saturating_sub(1).saturating_mul(page_size);
 
             let mut count_qb: QueryBuilder<Postgres> = QueryBuilder::new(
                 "SELECT COUNT(*)::BIGINT FROM v2_ticket tk LEFT JOIN v2_user u ON u.id = tk.user_id WHERE 1=1",
@@ -2745,15 +2853,42 @@ impl AdminStore for PgRedisAdminStore {
             push_tk_filters!(&mut data_qb);
 
             let total: i64 = count_qb.build_query_scalar().fetch_one(&self.db).await?;
-            data_qb.push(" ORDER BY tk.updated_at DESC LIMIT ");
+            data_qb.push(" ORDER BY tk.updated_at DESC, tk.id DESC LIMIT ");
             data_qb.push_bind(page_size);
             data_qb.push(" OFFSET ");
             data_qb.push_bind(offset);
 
             let tickets: Vec<Ticket> = data_qb.build_query_as().fetch_all(&self.db).await?;
+            if tickets.is_empty() {
+                return Ok((Vec::new(), total));
+            }
+            let mut uids: Vec<i64> = tickets.iter().map(|t| t.user_id).collect();
+            uids.sort_unstable();
+            uids.dedup();
+            let user_rows: Vec<JoinedUserRow> = sqlx::query_as(
+                r#"
+                SELECT u.*, p.name AS plan_name, g.name AS group_name, inv.email AS invite_user_email
+                FROM v2_user u
+                LEFT JOIN v2_plan p ON p.id = u.plan_id
+                LEFT JOIN v2_server_group g ON g.id = u.group_id
+                LEFT JOIN v2_user inv ON inv.id = u.invite_user_id
+                WHERE u.id = ANY($1)
+                "#,
+            )
+            .bind(&uids)
+            .fetch_all(&self.db)
+            .await?;
+            let user_map: std::collections::HashMap<i64, UserWithRelations> = user_rows
+                .into_iter()
+                .map(|r| {
+                    let rel: UserWithRelations = r.into();
+                    (rel.user.id, rel)
+                })
+                .collect();
+
             let mut out = Vec::with_capacity(tickets.len());
             for tk in tickets {
-                let user = self.find_user_by_id(tk.user_id).await?;
+                let user = user_map.get(&tk.user_id).cloned();
                 out.push(TicketWithUser { ticket: tk, user });
             }
             Ok((out, total))
@@ -2885,15 +3020,24 @@ impl AdminStore for PgRedisAdminStore {
     fn sort_payments(&self, ids: &[i64]) -> BoxFuture<'_, AppResult<bool>> {
         let list = ids.to_vec();
         Box::pin(async move {
-            let mut tx = self.db.begin().await?;
-            for (idx, &id) in list.iter().enumerate() {
-                sqlx::query("UPDATE v2_payment SET sort = $1, updated_at = NOW() WHERE id = $2")
-                    .bind(i32::try_from(idx + 1).unwrap_or(i32::MAX))
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await?;
+            if list.is_empty() {
+                return Ok(true);
             }
-            tx.commit().await?;
+            let sorts: Vec<i32> = (1..=list.len())
+                .map(|i| i32::try_from(i).unwrap_or(i32::MAX))
+                .collect();
+            sqlx::query(
+                r#"
+                UPDATE v2_payment AS t
+                SET sort = batch.sort_val, updated_at = NOW()
+                FROM UNNEST($1::bigint[], $2::int4[]) AS batch(id, sort_val)
+                WHERE t.id = batch.id
+                "#,
+            )
+            .bind(&list)
+            .bind(&sorts)
+            .execute(&self.db)
+            .await?;
             Ok(true)
         })
     }
@@ -2978,15 +3122,24 @@ impl AdminStore for PgRedisAdminStore {
     fn sort_notices(&self, ids: &[i64]) -> BoxFuture<'_, AppResult<bool>> {
         let list = ids.to_vec();
         Box::pin(async move {
-            let mut tx = self.db.begin().await?;
-            for (idx, &id) in list.iter().enumerate() {
-                sqlx::query("UPDATE v2_notice SET sort = $1, updated_at = NOW() WHERE id = $2")
-                    .bind(i32::try_from(idx + 1).unwrap_or(i32::MAX))
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await?;
+            if list.is_empty() {
+                return Ok(true);
             }
-            tx.commit().await?;
+            let sorts: Vec<i32> = (1..=list.len())
+                .map(|i| i32::try_from(i).unwrap_or(i32::MAX))
+                .collect();
+            sqlx::query(
+                r#"
+                UPDATE v2_notice AS t
+                SET sort = batch.sort_val, updated_at = NOW()
+                FROM UNNEST($1::bigint[], $2::int4[]) AS batch(id, sort_val)
+                WHERE t.id = batch.id
+                "#,
+            )
+            .bind(&list)
+            .bind(&sorts)
+            .execute(&self.db)
+            .await?;
             Ok(true)
         })
     }
@@ -3090,15 +3243,24 @@ impl AdminStore for PgRedisAdminStore {
     fn sort_knowledge(&self, ids: &[i64]) -> BoxFuture<'_, AppResult<bool>> {
         let list = ids.to_vec();
         Box::pin(async move {
-            let mut tx = self.db.begin().await?;
-            for (idx, &id) in list.iter().enumerate() {
-                sqlx::query("UPDATE v2_knowledge SET sort = $1 WHERE id = $2")
-                    .bind(i32::try_from(idx + 1).unwrap_or(i32::MAX))
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await?;
+            if list.is_empty() {
+                return Ok(true);
             }
-            tx.commit().await?;
+            let sorts: Vec<i32> = (1..=list.len())
+                .map(|i| i32::try_from(i).unwrap_or(i32::MAX))
+                .collect();
+            sqlx::query(
+                r#"
+                UPDATE v2_knowledge AS t
+                SET sort = batch.sort_val
+                FROM UNNEST($1::bigint[], $2::int4[]) AS batch(id, sort_val)
+                WHERE t.id = batch.id
+                "#,
+            )
+            .bind(&list)
+            .bind(&sorts)
+            .execute(&self.db)
+            .await?;
             Ok(true)
         })
     }

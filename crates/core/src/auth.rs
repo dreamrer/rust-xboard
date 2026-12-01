@@ -13,7 +13,10 @@ use uuid::Uuid;
 use crate::crypto::{constant_time_eq_str, sha256_hex};
 use crate::error::{AppError, AppResult};
 use crate::models::{Server, ServerMachine, ServerType, User};
+use crate::redis_pool::RedisPool;
 use crate::settings::SettingService;
+
+const AUTH_INVALIDATE_CHANNEL: &str = "xboard:auth:invalidate";
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -199,11 +202,13 @@ pub trait AuthRepository: Send + Sync {
     fn touch_machine_seen(&self, machine_id: i64) -> BoxFuture<'_, AppResult<()>>;
 }
 
-/// Production PostgreSQL + `SettingService` implementation of `AuthRepository`.
+/// Production PostgreSQL + `SettingService` implementation of `AuthRepository`,
+/// with optional Redis Pub/Sub cross-instance L1 cache eviction (`Extra #13`).
 pub struct PgAuthRepository {
     db: PgPool,
     settings: SettingService,
     user_cache: Cache<i64, AuthenticatedUser>,
+    redis: Option<RedisPool>,
 }
 
 impl PgAuthRepository {
@@ -216,11 +221,53 @@ impl PgAuthRepository {
             db,
             settings,
             user_cache,
+            redis: None,
         }
+    }
+
+    /// Enables cross-instance L1 cache invalidation via Redis Pub/Sub (`xboard:auth:invalidate`)
+    /// so user bans/privilege changes take effect immediately across all replicas with zero per-request RTT.
+    pub fn with_redis(db: PgPool, settings: SettingService, redis: RedisPool) -> Self {
+        let mut repo = Self::new(db, settings);
+        let cache_clone = repo.user_cache.clone();
+        let client = redis.client().clone();
+        tokio::spawn(async move {
+            use futures_util::StreamExt;
+            loop {
+                match client.get_async_pubsub().await {
+                    Ok(mut pubsub) => {
+                        if pubsub.subscribe(AUTH_INVALIDATE_CHANNEL).await.is_ok() {
+                            let mut stream = pubsub.on_message();
+                            while let Some(msg) = stream.next().await {
+                                if let Ok(payload) = msg.get_payload::<String>()
+                                    && let Ok(uid) = payload.trim().parse::<i64>()
+                                {
+                                    cache_clone.invalidate(&uid).await;
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "Auth invalidation Redis Pub/Sub disconnected; retrying");
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        });
+        repo.redis = Some(redis);
+        repo
     }
 
     pub async fn invalidate_user_cache(&self, user_id: i64) {
         self.user_cache.invalidate(&user_id).await;
+        if let Some(ref redis) = self.redis {
+            let mut conn = redis.connection();
+            let _: Result<i64, _> = redis::cmd("PUBLISH")
+                .arg(AUTH_INVALIDATE_CHANNEL)
+                .arg(user_id)
+                .query_async(&mut conn)
+                .await;
+        }
     }
 }
 

@@ -475,6 +475,21 @@ pub struct UserTrafficDelta {
 
 pub trait ServerNodeStore: Send + Sync {
     fn find_server_by_id(&self, node_id: i64) -> BoxFuture<'_, AppResult<Option<Server>>>;
+
+    /// Batch-loads servers by IDs (used to scope WS device sync broadcasts without N+1 queries).
+    fn find_servers_by_ids(&self, node_ids: &[i64]) -> BoxFuture<'_, AppResult<Vec<Server>>> {
+        let ids = node_ids.to_vec();
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(ids.len());
+            for nid in ids {
+                if let Some(srv) = self.find_server_by_id(nid).await? {
+                    out.push(srv);
+                }
+            }
+            Ok(out)
+        })
+    }
+
     fn list_servers_by_group(&self, group_id: i64) -> BoxFuture<'_, AppResult<Vec<Server>>>;
     fn list_machine_nodes(&self, machine_id: i64) -> BoxFuture<'_, AppResult<Vec<Server>>>;
     fn authenticate_machine<'a>(
@@ -507,6 +522,20 @@ pub trait ServerNodeStore: Send + Sync {
         ttl_secs: u64,
     ) -> BoxFuture<'a, AppResult<()>>;
 
+    /// Batch-writes multiple `(key, json_value, ttl_secs)` entries via Redis pipeline.
+    fn set_cache_json_batch(
+        &self,
+        entries: &[(String, Value, u64)],
+    ) -> BoxFuture<'_, AppResult<()>> {
+        let owned = entries.to_vec();
+        Box::pin(async move {
+            for (k, v, ttl) in &owned {
+                self.set_cache_json(k, v, *ttl).await?;
+            }
+            Ok(())
+        })
+    }
+
     fn save_machine_status<'a>(
         &'a self,
         machine_id: i64,
@@ -536,6 +565,20 @@ impl ServerNodeStore for PgRedisServerNodeStore {
                 .fetch_optional(&self.db)
                 .await?;
             Ok(srv)
+        })
+    }
+
+    fn find_servers_by_ids(&self, node_ids: &[i64]) -> BoxFuture<'_, AppResult<Vec<Server>>> {
+        let ids = node_ids.to_vec();
+        Box::pin(async move {
+            if ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let rows: Vec<Server> = sqlx::query_as("SELECT * FROM v2_server WHERE id = ANY($1)")
+                .bind(&ids)
+                .fetch_all(&self.db)
+                .await?;
+            Ok(rows)
         })
     }
 
@@ -794,6 +837,26 @@ impl ServerNodeStore for PgRedisServerNodeStore {
         })
     }
 
+    fn set_cache_json_batch(
+        &self,
+        entries: &[(String, Value, u64)],
+    ) -> BoxFuture<'_, AppResult<()>> {
+        let encoded: Vec<(String, String, u64)> = entries
+            .iter()
+            .map(|(k, v, ttl)| {
+                (
+                    k.clone(),
+                    serde_json::to_string(v).unwrap_or_else(|_| "null".to_string()),
+                    *ttl,
+                )
+            })
+            .collect();
+        Box::pin(async move {
+            let _ = self.redis.set_strings_ex_batch(&encoded).await;
+            Ok(())
+        })
+    }
+
     fn save_machine_status<'a>(
         &'a self,
         machine_id: i64,
@@ -1041,29 +1104,108 @@ impl ServerNodeService {
         self.devices.get_alive_list(&limited_ids).await
     }
 
-    /// Processes `POST /UniProxy/alive` and broadcasts updated device state to connected WS nodes.
+    /// Processes `POST /UniProxy/alive` and broadcasts updated device state to peer WS nodes
+    /// sharing permission groups with `node`.
     pub async fn process_alive(
         &self,
         node: &Server,
         alive_map: &BTreeMap<String, Vec<String>>,
     ) -> AppResult<()> {
+        let mut batch = Vec::with_capacity(alive_map.len());
         for (uid_str, ips) in alive_map {
-            if let Ok(uid) = uid_str.trim().parse::<i64>() {
-                self.devices.set_devices(uid, node.id, ips).await?;
+            if let Ok(uid) = uid_str.trim().parse::<i64>()
+                && uid > 0
+            {
+                batch.push((uid, ips.clone()));
             }
         }
+        self.devices.set_devices_batch(node.id, &batch).await?;
         self.broadcast_device_sync_for_node_groups(node).await
     }
 
-    /// Broadcasts `sync.devices` to all currently connected WS nodes sharing groups with `source_node`.
+    /// Broadcasts `sync.devices` ONLY to connected WS nodes sharing at least one permission group
+    /// with `source_node`, deduplicating SQL user lookups and pipelining Redis device reads once.
     pub async fn broadcast_device_sync_for_node_groups(&self, source_node: &Server) -> AppResult<()> {
-        if self.registry.node_count() == 0 {
+        let source_groups = extract_server_group_ids(source_node);
+        self.broadcast_device_sync_for_groups(&source_groups).await
+    }
+
+    /// Convenience helper for WS handlers given a `source_node_id` (or list of disconnected `node_ids`).
+    pub async fn broadcast_device_sync_for_node_ids(&self, source_node_ids: &[i64]) -> AppResult<()> {
+        if self.registry.node_count() == 0 || source_node_ids.is_empty() {
             return Ok(());
         }
-        for nid in self.registry.connected_node_ids() {
-            let _ = self.push_device_state_to_node(nid).await;
+        let sources = self.store.find_servers_by_ids(source_node_ids).await?;
+        let mut group_set = std::collections::BTreeSet::new();
+        for srv in &sources {
+            for gid in extract_server_group_ids(srv) {
+                group_set.insert(gid);
+            }
         }
-        let _ = source_node;
+        let groups: Vec<i64> = group_set.into_iter().collect();
+        self.broadcast_device_sync_for_groups(&groups).await
+    }
+
+    async fn broadcast_device_sync_for_groups(&self, source_groups: &[i64]) -> AppResult<()> {
+        let connected_ids = self.registry.connected_node_ids();
+        if connected_ids.is_empty() {
+            return Ok(());
+        }
+
+        let connected_servers = self.store.find_servers_by_ids(&connected_ids).await?;
+        let source_group_set: std::collections::HashSet<i64> =
+            source_groups.iter().copied().collect();
+
+        // Filter peer nodes to those overlapping with `source_groups` (if `source_groups` is non-empty)
+        let mut targets: Vec<(i64, Vec<i64>)> = Vec::new();
+        let mut unique_groups = std::collections::BTreeSet::new();
+        for srv in connected_servers {
+            let gids = extract_server_group_ids(&srv);
+            let overlaps = source_group_set.is_empty()
+                || gids.iter().any(|g| source_group_set.contains(g));
+            if overlaps && !gids.is_empty() {
+                for &g in &gids {
+                    unique_groups.insert(g);
+                }
+                targets.push((srv.id, gids));
+            }
+        }
+        if targets.is_empty() {
+            return Ok(());
+        }
+
+        // Fetch available user IDs once per unique group (not once per peer node!)
+        let mut users_by_group: HashMap<i64, Vec<i64>> = HashMap::with_capacity(unique_groups.len());
+        let mut all_user_ids = std::collections::BTreeSet::new();
+        for gid in unique_groups {
+            let users = self.store.fetch_available_users(&[gid]).await?;
+            let uids: Vec<i64> = users.into_iter().map(|u| u.id).collect();
+            for &uid in &uids {
+                all_user_ids.insert(uid);
+            }
+            users_by_group.insert(gid, uids);
+        }
+
+        // Pipelined single-pass Redis read for ALL unique user IDs across all target peers!
+        let all_uid_vec: Vec<i64> = all_user_ids.into_iter().collect();
+        let all_devices = self.devices.get_users_devices(&all_uid_vec).await?;
+
+        // Slice in memory per peer node and send via bounded channel
+        for (peer_nid, peer_groups) in targets {
+            let mut peer_devices = BTreeMap::new();
+            for gid in peer_groups {
+                if let Some(uids) = users_by_group.get(&gid) {
+                    for &uid in uids {
+                        let key = uid.to_string();
+                        if let Some(ips) = all_devices.get(&key) {
+                            peer_devices.insert(key, ips.clone());
+                        }
+                    }
+                }
+            }
+            self.registry
+                .send_to_node(peer_nid, "sync.devices", json!({ "users": peer_devices }));
+        }
         Ok(())
     }
 
@@ -1138,25 +1280,29 @@ impl ServerNodeService {
             .await
     }
 
-    /// Processes per-user connection counts (`ServerService::processOnline`).
+    /// Processes per-user connection counts (`ServerService::processOnline`) using a Redis pipeline.
     pub async fn process_online(
         &self,
         node: &Server,
         online: &BTreeMap<String, i64>,
     ) -> AppResult<()> {
+        if online.is_empty() {
+            return Ok(());
+        }
         let push_interval = self.settings.get_i64("server_push_interval", 60).await?;
         let ttl = u64::try_from((push_interval.saturating_mul(3)).max(300)).unwrap_or(300);
 
-        for (uid, conn_cnt) in online {
-            let key = format!(
-                "USER_ONLINE_CONN_{}_{}_{}",
-                node.server_type, node.id, uid
-            );
-            self.store
-                .set_cache_json(&key, &json!((*conn_cnt).max(0)), ttl)
-                .await?;
-        }
-        Ok(())
+        let entries: Vec<(String, Value, u64)> = online
+            .iter()
+            .map(|(uid, conn_cnt)| {
+                (
+                    format!("USER_ONLINE_CONN_{}_{}_{}", node.server_type, node.id, uid),
+                    json!((*conn_cnt).max(0)),
+                    ttl,
+                )
+            })
+            .collect();
+        self.store.set_cache_json_batch(&entries).await
     }
 
     /// Processes runtime metrics from WS `node.status` or V2 `/server/report` (`ServerService::updateMetrics`).

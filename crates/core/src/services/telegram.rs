@@ -16,6 +16,7 @@ use utoipa::ToSchema;
 use crate::crypto::constant_time_eq_str;
 use crate::error::{AppError, AppResult};
 use crate::models::{Order, Payment, Plan, Ticket, User};
+use crate::redis_pool::RedisPool;
 use crate::security::validate_public_http_url;
 use crate::services::random_hex_32;
 use crate::settings::SettingService;
@@ -424,15 +425,33 @@ pub trait TelegramStore: Send + Sync {
     fn list_admin_telegram_ids(&self, include_staff: bool) -> BoxFuture<'_, AppResult<Vec<i64>>>;
     fn find_plan_by_id(&self, plan_id: i64) -> BoxFuture<'_, AppResult<Option<Plan>>>;
     fn load_plugin_config(&self, code: &str) -> BoxFuture<'_, AppResult<Option<Value>>>;
+    /// Atomically claims a Telegram `update_id` in shared distributed storage (Redis `SET NX EX`).
+    /// Returns `Ok(Some(true))` if claimed for the first time, `Ok(Some(false))` if duplicate,
+    /// or `Ok(None)` when no shared cache is configured (falling back to process-local `DashMap`).
+    fn claim_update_id(
+        &self,
+        _update_id: i64,
+        _ttl_secs: u64,
+    ) -> BoxFuture<'_, AppResult<Option<bool>>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 pub struct PgTelegramStore {
     db: PgPool,
+    redis: Option<RedisPool>,
 }
 
 impl PgTelegramStore {
     pub fn new(db: PgPool) -> Self {
-        Self { db }
+        Self { db, redis: None }
+    }
+
+    pub fn with_redis(db: PgPool, redis: RedisPool) -> Self {
+        Self {
+            db,
+            redis: Some(redis),
+        }
     }
 }
 
@@ -507,6 +526,27 @@ impl TelegramStore for PgTelegramStore {
             Ok(cfg.flatten().map(|j| j.0))
         })
     }
+
+    fn claim_update_id(
+        &self,
+        update_id: i64,
+        ttl_secs: u64,
+    ) -> BoxFuture<'_, AppResult<Option<bool>>> {
+        let redis = self.redis.clone();
+        Box::pin(async move {
+            let Some(pool) = redis else {
+                return Ok(None);
+            };
+            let key = format!("tg:webhook:update:{update_id}");
+            match pool.set_nx_ex(&key, "1", ttl_secs).await {
+                Ok(claimed) => Ok(Some(claimed)),
+                Err(err) => {
+                    warn!(update_id, error = %err, "Redis Telegram update dedup failed, falling back to local map");
+                    Ok(None)
+                }
+            }
+        })
+    }
 }
 
 // =============================================================================
@@ -546,6 +586,21 @@ impl TelegramService {
         let transport = Arc::new(ReqwestTelegramTransport::with_default_client()?);
         Ok(Self::new(
             Arc::new(PgTelegramStore::new(db)),
+            transport,
+            settings,
+            tickets,
+        ))
+    }
+
+    pub fn from_pg_redis(
+        db: PgPool,
+        redis: RedisPool,
+        settings: SettingService,
+        tickets: Option<Arc<dyn TelegramTicketReplier>>,
+    ) -> AppResult<Self> {
+        let transport = Arc::new(ReqwestTelegramTransport::with_default_client()?);
+        Ok(Self::new(
+            Arc::new(PgTelegramStore::with_redis(db, redis)),
             transport,
             settings,
             tickets,
@@ -781,16 +836,22 @@ impl TelegramService {
             }
         }
 
-        // Deduplicate `update_id` within a 10-minute rolling window (`M9`)
+        // Deduplicate `update_id` across instances via Redis `SET NX EX 600` (with local DashMap fallback, `M9` / `Extra #13`)
         if let Some(uid) = update.update_id {
-            let now_ts = Utc::now().timestamp();
-            if self.seen_updates.len() > 4096 {
-                self.seen_updates.retain(|_, ts| now_ts - *ts <= 600);
-            }
-            if let Some(prev_ts) = self.seen_updates.insert(uid, now_ts)
-                && now_ts - prev_ts <= 600
-            {
-                return Ok(());
+            match self.store.claim_update_id(uid, 600).await? {
+                Some(true) => {}
+                Some(false) => return Ok(()),
+                None => {
+                    let now_ts = Utc::now().timestamp();
+                    if self.seen_updates.len() > 4096 {
+                        self.seen_updates.retain(|_, ts| now_ts - *ts <= 600);
+                    }
+                    if let Some(prev_ts) = self.seen_updates.insert(uid, now_ts)
+                        && now_ts - prev_ts <= 600
+                    {
+                        return Ok(());
+                    }
+                }
             }
         }
 

@@ -900,7 +900,7 @@ impl GiftCardStore for PgGiftCardStore {
                 r#"
                 SELECT * FROM v2_gift_card_usage
                 WHERE user_id = $1
-                ORDER BY created_at DESC
+                ORDER BY created_at DESC, id DESC
                 LIMIT $2 OFFSET $3
                 "#,
             )
@@ -910,18 +910,36 @@ impl GiftCardStore for PgGiftCardStore {
             .fetch_all(&self.db)
             .await?;
 
+            if usages.is_empty() {
+                return Ok((Vec::new(), total));
+            }
+
+            let mut code_ids: Vec<i64> = usages.iter().map(|u| u.code_id).collect();
+            code_ids.sort_unstable();
+            code_ids.dedup();
+            let codes: Vec<GiftCardCode> =
+                sqlx::query_as("SELECT * FROM v2_gift_card_code WHERE id = ANY($1)")
+                    .bind(&code_ids)
+                    .fetch_all(&self.db)
+                    .await?;
+            let code_map: std::collections::HashMap<i64, GiftCardCode> =
+                codes.into_iter().map(|c| (c.id, c)).collect();
+
+            let mut template_ids: Vec<i64> = usages.iter().map(|u| u.template_id).collect();
+            template_ids.sort_unstable();
+            template_ids.dedup();
+            let templates: Vec<GiftCardTemplate> =
+                sqlx::query_as("SELECT * FROM v2_gift_card_template WHERE id = ANY($1)")
+                    .bind(&template_ids)
+                    .fetch_all(&self.db)
+                    .await?;
+            let template_map: std::collections::HashMap<i64, GiftCardTemplate> =
+                templates.into_iter().map(|t| (t.id, t)).collect();
+
             let mut out = Vec::with_capacity(usages.len());
             for usage in usages {
-                let code: Option<GiftCardCode> =
-                    sqlx::query_as("SELECT * FROM v2_gift_card_code WHERE id = $1")
-                        .bind(usage.code_id)
-                        .fetch_optional(&self.db)
-                        .await?;
-                let template: Option<GiftCardTemplate> =
-                    sqlx::query_as("SELECT * FROM v2_gift_card_template WHERE id = $1")
-                        .bind(usage.template_id)
-                        .fetch_optional(&self.db)
-                        .await?;
+                let code = code_map.get(&usage.code_id).cloned();
+                let template = template_map.get(&usage.template_id).cloned();
                 out.push(GiftCardUsageRow {
                     usage,
                     code,

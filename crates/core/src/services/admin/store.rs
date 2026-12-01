@@ -349,6 +349,22 @@ pub trait AdminStore: Send + Sync {
     ) -> BoxFuture<'_, AppResult<Vec<UserWithRelations>>>;
     fn find_user_by_id(&self, id: i64) -> BoxFuture<'_, AppResult<Option<UserWithRelations>>>;
     fn find_user_by_email(&self, email: &str) -> BoxFuture<'_, AppResult<Option<User>>>;
+    /// Batch-checks which normalized emails already exist in `v2_user` (avoids N+1 checks in `generate_users`).
+    fn find_existing_emails(
+        &self,
+        emails: &[String],
+    ) -> BoxFuture<'_, AppResult<std::collections::HashSet<String>>> {
+        let list = emails.to_vec();
+        Box::pin(async move {
+            let mut found = std::collections::HashSet::new();
+            for email in list {
+                if self.find_user_by_email(&email).await?.is_some() {
+                    found.insert(email);
+                }
+            }
+            Ok(found)
+        })
+    }
     fn update_user(&self, spec: &NormalizedUserUpdate, revoke_sessions: bool)
         -> BoxFuture<'_, AppResult<bool>>;
     fn create_generated_users(

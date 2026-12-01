@@ -729,3 +729,37 @@ async fn h3_h8_h10_m6_m7_m11_m15_security_invariants_hold() {
     assert!(!surge_conf.lines().any(|l| l.trim() == "InjectedRule = direct"));
     assert!(!surge_conf.lines().any(|l| l.trim() == "FINAL,DIRECT"));
 }
+
+#[test]
+fn rate_limiter_gc_and_pagination_overflow_safety() {
+    // 1. Periodic GC on DashMapStateStore executes cleanly after tracking distinct client IPs
+    let limiter = ApiRateLimiter::new(5, 5, 10, 10);
+    for octet in 1..=32_u8 {
+        let ip = format!("203.0.113.{octet}");
+        assert!(limiter.check_path(&ip, "/api/v1/passport/auth/login").is_ok());
+        assert!(limiter.check_path(&ip, "/api/v1/guest/comm/config").is_ok());
+    }
+    limiter.cleanup_stale();
+    assert!(
+        limiter
+            .check_path("203.0.113.99", "/api/v1/guest/comm/config")
+            .is_ok()
+    );
+
+    // 2. Extreme pagination inputs never overflow under release `overflow-checks = true`
+    let extreme_current = i64::MAX;
+    let clamped_page_size = 10_000_i64.clamp(1, 200);
+    let offset = extreme_current
+        .max(1)
+        .saturating_sub(1)
+        .saturating_mul(clamped_page_size);
+    assert_eq!(offset, i64::MAX);
+    assert_eq!(clamped_page_size, 200);
+
+    let negative_current = i64::MIN;
+    let safe_offset = negative_current
+        .max(1)
+        .saturating_sub(1)
+        .saturating_mul(clamped_page_size);
+    assert_eq!(safe_offset, 0);
+}

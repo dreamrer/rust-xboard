@@ -20,7 +20,7 @@ use crate::settings::SettingService;
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Outgoing email dispatch request (`App\Services\MailService::sendEmail`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SendMailRequest {
     pub email: String,
     pub subject: String,

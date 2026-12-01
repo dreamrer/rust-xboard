@@ -130,6 +130,21 @@ pub trait AdminOpsStore: Send + Sync {
     fn find_order_by_trade_no(&self, trade_no: &str) -> BoxFuture<'_, AppResult<Option<Order>>>;
     fn find_user_by_email(&self, normalized_email: &str) -> BoxFuture<'_, AppResult<Option<User>>>;
     fn find_user_by_id(&self, user_id: i64) -> BoxFuture<'_, AppResult<Option<User>>>;
+    fn find_users_by_ids(
+        &self,
+        user_ids: &[i64],
+    ) -> BoxFuture<'_, AppResult<HashMap<i64, User>>> {
+        let ids = user_ids.to_vec();
+        Box::pin(async move {
+            let mut out = HashMap::with_capacity(ids.len());
+            for uid in ids {
+                if let Some(u) = self.find_user_by_id(uid).await? {
+                    out.insert(uid, u);
+                }
+            }
+            Ok(out)
+        })
+    }
     fn find_plan_by_id(&self, plan_id: i64) -> BoxFuture<'_, AppResult<Option<Plan>>>;
     fn has_incomplete_order(&self, user_id: i64) -> BoxFuture<'_, AppResult<bool>>;
     fn has_valid_paid_order(&self, user_id: i64) -> BoxFuture<'_, AppResult<bool>>;
@@ -152,6 +167,25 @@ pub trait AdminOpsStore: Send + Sync {
 
     fn cancel_order_tx(&self, trade_no: &str) -> BoxFuture<'_, AppResult<bool>>;
     fn list_open_or_pending_orders(&self, limit: i64) -> BoxFuture<'_, AppResult<Vec<Order>>>;
+    /// Lists only orders that actually need action right now: `status = 1` (processing)
+    /// or `status = 0` with `created_at <= pending_cutoff` (expired pending), preventing
+    /// fresh pending orders from starving the batch budget.
+    fn list_actionable_orders(
+        &self,
+        pending_cutoff: DateTime<Utc>,
+        limit: i64,
+    ) -> BoxFuture<'_, AppResult<Vec<Order>>> {
+        Box::pin(async move {
+            let orders = self.list_open_or_pending_orders(limit).await?;
+            Ok(orders
+                .into_iter()
+                .filter(|o| {
+                    o.status == Order::STATUS_PROCESSING
+                        || (o.status == Order::STATUS_PENDING && o.created_at <= pending_cutoff)
+                })
+                .collect())
+        })
+    }
     fn promote_due_commissions(&self, cutoff: DateTime<Utc>) -> BoxFuture<'_, AppResult<u64>>;
     fn list_issuing_commission_orders(&self, limit: i64) -> BoxFuture<'_, AppResult<Vec<Order>>>;
 
@@ -217,6 +251,23 @@ impl AdminOpsStore for PgRedisAdminOpsStore {
                 .fetch_optional(&self.db)
                 .await?;
             Ok(row)
+        })
+    }
+
+    fn find_users_by_ids(
+        &self,
+        user_ids: &[i64],
+    ) -> BoxFuture<'_, AppResult<HashMap<i64, User>>> {
+        let ids = user_ids.to_vec();
+        Box::pin(async move {
+            if ids.is_empty() {
+                return Ok(HashMap::new());
+            }
+            let rows: Vec<User> = sqlx::query_as("SELECT * FROM v2_user WHERE id = ANY($1)")
+                .bind(&ids)
+                .fetch_all(&self.db)
+                .await?;
+            Ok(rows.into_iter().map(|u| (u.id, u)).collect())
         })
     }
 
@@ -504,8 +555,30 @@ impl AdminOpsStore for PgRedisAdminOpsStore {
     fn list_open_or_pending_orders(&self, limit: i64) -> BoxFuture<'_, AppResult<Vec<Order>>> {
         Box::pin(async move {
             let rows: Vec<Order> = sqlx::query_as(
-                "SELECT * FROM v2_order WHERE status IN (0, 1) ORDER BY created_at ASC LIMIT $1",
+                "SELECT * FROM v2_order WHERE status IN (0, 1) ORDER BY created_at ASC, id ASC LIMIT $1",
             )
+            .bind(limit)
+            .fetch_all(&self.db)
+            .await?;
+            Ok(rows)
+        })
+    }
+
+    fn list_actionable_orders(
+        &self,
+        pending_cutoff: DateTime<Utc>,
+        limit: i64,
+    ) -> BoxFuture<'_, AppResult<Vec<Order>>> {
+        Box::pin(async move {
+            let rows: Vec<Order> = sqlx::query_as(
+                r#"
+                SELECT * FROM v2_order
+                WHERE status = 1 OR (status = 0 AND created_at <= $1)
+                ORDER BY created_at ASC, id ASC
+                LIMIT $2
+                "#,
+            )
+            .bind(pending_cutoff)
             .bind(limit)
             .fetch_all(&self.db)
             .await?;
@@ -956,7 +1029,7 @@ impl AdminOpsService {
     ) -> AppResult<OrderCheckReport> {
         let mut report = OrderCheckReport::default();
         let timeout_cutoff = now - Duration::hours(2);
-        let orders = self.store.list_open_or_pending_orders(500).await?;
+        let orders = self.store.list_actionable_orders(timeout_cutoff, 500).await?;
 
         for order in orders {
             match order.status {
@@ -1022,16 +1095,47 @@ impl AdminOpsService {
 
         let withdraw_close_enable = self.settings.get_bool("withdraw_close_enable", false).await?;
         let orders = self.store.list_issuing_commission_orders(200).await?;
+        if orders.is_empty() {
+            return Ok(report);
+        }
+
+        // Batch-preload inviter chains across all levels (at most `share_levels.len()` queries
+        // instead of up to `orders.len() * 3` sequential `find_user_by_id` N+1 queries).
+        let mut users_cache: HashMap<i64, User> = HashMap::new();
+        let mut frontier: Vec<i64> = orders.iter().filter_map(|o| o.invite_user_id).collect();
+        for _ in 0..share_levels.len() {
+            frontier.sort_unstable();
+            frontier.dedup();
+            frontier.retain(|uid| !users_cache.contains_key(uid));
+            if frontier.is_empty() {
+                break;
+            }
+            let fetched = self.store.find_users_by_ids(&frontier).await?;
+            let mut next_frontier = Vec::new();
+            for (uid, user) in fetched {
+                if let Some(parent_id) = user.invite_user_id
+                    && !users_cache.contains_key(&parent_id)
+                {
+                    next_frontier.push(parent_id);
+                }
+                users_cache.insert(uid, user);
+            }
+            frontier = next_frontier;
+        }
 
         for order in orders {
             let mut payouts = Vec::new();
             let mut cursor = order.invite_user_id;
+            let mut visited = std::collections::HashSet::new();
 
             for &level_pct in &share_levels {
                 let Some(inviter_id) = cursor else {
                     break;
                 };
-                let Some(inviter) = self.store.find_user_by_id(inviter_id).await? else {
+                if !visited.insert(inviter_id) {
+                    break;
+                }
+                let Some(inviter) = users_cache.get(&inviter_id) else {
                     break;
                 };
                 let share_cents = compute_percentage_cents(order.commission_balance, level_pct);

@@ -1701,14 +1701,15 @@ impl AdminService {
                         .ok_or_else(|| {
                             AppError::validation("生成邮箱格式无效或规范化后长度超过64个字符")
                         })?;
-                    if self.store.find_user_by_email(&email).await?.is_some() {
-                        return Err(AppError::business(
-                            400,
-                            400201,
-                            format!("邮箱 {email} 已存在于系统中"),
-                        ));
-                    }
                     list.push(email);
+                }
+                let existing = self.store.find_existing_emails(&list).await?;
+                if let Some(dup) = list.iter().find(|e| existing.contains(*e)) {
+                    return Err(AppError::business(
+                        400,
+                        400201,
+                        format!("邮箱 {dup} 已存在于系统中"),
+                    ));
                 }
                 list
             }
@@ -1728,7 +1729,7 @@ impl AdminService {
             list
         };
 
-        let mut specs = Vec::with_capacity(emails.len());
+        let mut plain_pairs = Vec::with_capacity(emails.len());
         for email in emails {
             let plain_pw = req
                 .password
@@ -1737,7 +1738,23 @@ impl AdminService {
                 .unwrap_or(&email)
                 .to_string();
             validate_new_password(&plain_pw)?;
-            let pw_hash = hash_password_argon2_async(&plain_pw).await?;
+            plain_pairs.push((email, plain_pw));
+        }
+
+        // Compute Argon2 hashes with bounded concurrency (8 workers) instead of serial blocking
+        use futures_util::stream::{self, StreamExt};
+        let hashed: Vec<AppResult<(String, String, String)>> = stream::iter(plain_pairs)
+            .map(|(email, plain_pw)| async move {
+                let pw_hash = hash_password_argon2_async(&plain_pw).await?;
+                Ok((email, plain_pw, pw_hash))
+            })
+            .buffered(8)
+            .collect()
+            .await;
+
+        let mut specs = Vec::with_capacity(hashed.len());
+        for item in hashed {
+            let (email, plain_pw, pw_hash) = item?;
             specs.push(GeneratedUserSpec {
                 email,
                 password_hash: pw_hash,
@@ -1845,55 +1862,71 @@ impl AdminService {
         let app_url = self.settings.get_string("app_url", "").await?;
         let now_str = Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
 
-        let mut sent_count = 0usize;
-        for rel in users {
-            let u = &rel.user;
-            let mut placeholders = HashMap::new();
-            placeholders.insert("app.name".to_string(), app_name.clone());
-            placeholders.insert("app.url".to_string(), app_url.clone());
-            placeholders.insert("now".to_string(), now_str.clone());
-            placeholders.insert("user.id".to_string(), u.id.to_string());
-            placeholders.insert("user.email".to_string(), u.email.clone());
-            placeholders.insert("user.uuid".to_string(), u.uuid.to_string());
-            placeholders.insert(
-                "user.plan_name".to_string(),
-                rel.plan_name.clone().unwrap_or_default(),
-            );
-            placeholders.insert(
-                "user.expired_at".to_string(),
-                u.expired_at
-                    .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
-                    .unwrap_or_default(),
-            );
-            placeholders.insert("user.transfer_enable".to_string(), u.transfer_enable.to_string());
-            placeholders.insert(
-                "user.transfer_used".to_string(),
-                u.total_used_traffic().to_string(),
-            );
-            placeholders.insert(
-                "user.transfer_left".to_string(),
-                u.remaining_traffic().to_string(),
-            );
+        let mail_requests: Vec<SendMailRequest> = users
+            .into_iter()
+            .map(|rel| {
+                let u = &rel.user;
+                let mut placeholders = HashMap::new();
+                placeholders.insert("app.name".to_string(), app_name.clone());
+                placeholders.insert("app.url".to_string(), app_url.clone());
+                placeholders.insert("now".to_string(), now_str.clone());
+                placeholders.insert("user.id".to_string(), u.id.to_string());
+                placeholders.insert("user.email".to_string(), u.email.clone());
+                placeholders.insert("user.uuid".to_string(), u.uuid.to_string());
+                placeholders.insert(
+                    "user.plan_name".to_string(),
+                    rel.plan_name.clone().unwrap_or_default(),
+                );
+                placeholders.insert(
+                    "user.expired_at".to_string(),
+                    u.expired_at
+                        .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
+                        .unwrap_or_default(),
+                );
+                placeholders.insert(
+                    "user.transfer_enable".to_string(),
+                    u.transfer_enable.to_string(),
+                );
+                placeholders.insert(
+                    "user.transfer_used".to_string(),
+                    u.total_used_traffic().to_string(),
+                );
+                placeholders.insert(
+                    "user.transfer_left".to_string(),
+                    u.remaining_traffic().to_string(),
+                );
 
-            let rendered_subject = render_placeholders(&req.subject, &placeholders);
-            let rendered_content = render_placeholders(&req.content, &placeholders);
+                let rendered_subject = render_placeholders(&req.subject, &placeholders);
+                let rendered_content = render_placeholders(&req.content, &placeholders);
 
-            let mut tpl_vars = HashMap::new();
-            tpl_vars.insert("name".to_string(), app_name.clone());
-            tpl_vars.insert("url".to_string(), app_url.clone());
-            tpl_vars.insert("content".to_string(), rendered_content);
+                let mut tpl_vars = HashMap::new();
+                tpl_vars.insert("name".to_string(), app_name.clone());
+                tpl_vars.insert("url".to_string(), app_url.clone());
+                tpl_vars.insert("content".to_string(), rendered_content);
 
-            let _ = self
-                .mail
-                .send_email(SendMailRequest {
+                SendMailRequest {
                     email: u.email.clone(),
                     subject: rendered_subject,
                     template_name: "notify".to_string(),
                     template_vars: tpl_vars,
-                })
-                .await;
-            sent_count += 1;
-        }
+                }
+            })
+            .collect();
+
+        // Dispatch with bounded concurrency (8 workers) and ONLY count mails whose SMTP delivery
+        // genuinely succeeded (`Ok(None)`, not `Ok(Some(smtp_err))` or `Err(_)`).
+        use futures_util::stream::{self, StreamExt};
+        let mail_svc = self.mail.clone();
+        let outcomes: Vec<bool> = stream::iter(mail_requests)
+            .map(move |mail_req| {
+                let svc = mail_svc.clone();
+                async move { matches!(svc.send_email(mail_req).await, Ok(None)) }
+            })
+            .buffer_unordered(8)
+            .collect()
+            .await;
+
+        let sent_count = outcomes.into_iter().filter(|&ok| ok).count();
         Ok(sent_count)
     }
 

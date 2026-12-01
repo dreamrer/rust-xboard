@@ -47,6 +47,7 @@ struct NodeTestBackend {
     routes: Vec<NodeRouteItem>,
     users: Mutex<Vec<(NodeAvailableUser, i64, i64, i64)>>, // (user, u, d, transfer_enable)
     server_traffic: DashMap<i64, (i64, i64)>,
+    fetch_users_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl SettingStore for NodeTestBackend {
@@ -195,6 +196,8 @@ impl ServerNodeStore for NodeTestBackend {
         &self,
         _group_ids: &[i64],
     ) -> BoxFuture<'_, AppResult<Vec<NodeAvailableUser>>> {
+        self.fetch_users_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async move {
             let guard = self.users.lock().await;
             Ok(guard
@@ -368,6 +371,7 @@ fn setup_node_router() -> (Router, Arc<NodeTestBackend>) {
         }],
         users: Mutex::new(vec![(user_101, 0, 0, 100 * 1_073_741_824)]),
         server_traffic: DashMap::new(),
+        fetch_users_calls: std::sync::atomic::AtomicUsize::new(0),
     });
 
     let settings = SettingService::with_store(backend.clone(), Duration::from_secs(60));
@@ -662,4 +666,107 @@ async fn live_axum_websocket_auth_full_sync_and_cross_node_device_broadcast_work
     assert_eq!(bad_frame["data"]["message"], "invalid token");
 
     server_handle.abort();
+}
+
+#[tokio::test]
+async fn ws_device_sync_broadcast_is_group_scoped_and_deduplicated() {
+    let now = Utc::now();
+    let make_node = |id: i64, groups: Vec<Value>| Server {
+        id,
+        server_type: "vless".to_string(),
+        code: None,
+        parent_id: None,
+        machine_id: None,
+        group_ids: Json(groups),
+        route_ids: Json(vec![]),
+        name: format!("Node-{id}"),
+        rate_bps: 10_000,
+        rate_time_enable: false,
+        rate_time_ranges: None,
+        transfer_enable: None,
+        u: 0,
+        d: 0,
+        tags: Json(vec![]),
+        excludes: None,
+        ips: None,
+        host: format!("n{id}.example.com"),
+        port: "443".to_string(),
+        server_port: 443,
+        protocol_settings: Json(json!({})),
+        custom_outbounds: None,
+        custom_routes: None,
+        cert_config: None,
+        show: true,
+        enabled: Some(true),
+        sort: Some(id as i32),
+        created_at: now,
+        updated_at: now,
+    };
+
+    let node1 = make_node(1, vec![json!(1)]);
+    let node2 = make_node(2, vec![json!(1), json!(2)]);
+    let node3_disjoint = make_node(3, vec![json!(99)]);
+
+    let backend = Arc::new(NodeTestBackend {
+        settings_db: Mutex::new(HashMap::new()),
+        settings_cache: Mutex::new(None),
+        kv_cache: DashMap::new(),
+        servers: vec![node1.clone(), node2.clone(), node3_disjoint.clone()],
+        machines: vec![],
+        routes: vec![],
+        users: Mutex::new(vec![(
+            NodeAvailableUser {
+                id: 501,
+                uuid: Uuid::new_v4(),
+                speed_limit: None,
+                device_limit: Some(3),
+            },
+            0,
+            0,
+            10_000_000,
+        )]),
+        server_traffic: DashMap::new(),
+        fetch_users_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+
+    let settings = SettingService::with_store(backend.clone(), Duration::from_secs(60));
+    let devices = DeviceStateService::new(Arc::new(InMemoryDeviceStore::default()));
+    devices
+        .set_devices(501, 1, &["198.51.100.77".to_string()])
+        .await
+        .unwrap();
+
+    let registry = NodeRegistry::new();
+    let (tx1, mut rx1) = tokio::sync::mpsc::channel(16);
+    let (tx2, mut rx2) = tokio::sync::mpsc::channel(16);
+    let (tx3, mut rx3) = tokio::sync::mpsc::channel(16);
+    registry.register_node(1, 1, tx1);
+    registry.register_node(2, 2, tx2);
+    registry.register_node(3, 3, tx3);
+
+    let svc = ServerNodeService::new(settings, devices, registry, backend.clone());
+    svc.broadcast_device_sync_for_node_groups(&node1)
+        .await
+        .unwrap();
+
+    // Overlapping peers (Node 1 & Node 2) receive `sync.devices`
+    let m1: Value = serde_json::from_str(&rx1.try_recv().expect("node1 frame")).unwrap();
+    let m2: Value = serde_json::from_str(&rx2.try_recv().expect("node2 frame")).unwrap();
+    assert_eq!(m1["event"], "sync.devices");
+    assert_eq!(m2["event"], "sync.devices");
+    assert_eq!(m2["data"]["users"]["501"], json!(["198.51.100.77"]));
+
+    // Disjoint-group Node 3 (group 99) MUST NOT receive broadcasts from group 1
+    assert!(
+        rx3.try_recv().is_err(),
+        "Disjoint-group node must not receive cross-group device broadcasts"
+    );
+
+    // Group user fetch was deduplicated across unique overlapping groups (groups 1 and 2 => 2 calls)
+    assert_eq!(
+        backend
+            .fetch_users_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
 }

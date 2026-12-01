@@ -8,15 +8,20 @@ use crate::error::AppResult;
 /// Cloning `RedisPool` is cheap and lock-free across Tokio tasks.
 #[derive(Clone)]
 pub struct RedisPool {
+    client: redis::Client,
     manager: ConnectionManager,
 }
 
 impl RedisPool {
     pub async fn connect(redis_url: &str) -> AppResult<Self> {
         let client = redis::Client::open(redis_url)?;
-        let manager = ConnectionManager::new(client).await?;
+        let manager = ConnectionManager::new(client.clone()).await?;
         info!("Redis async ConnectionManager initialized");
-        Ok(Self { manager })
+        Ok(Self { client, manager })
+    }
+
+    pub fn client(&self) -> &redis::Client {
+        &self.client
     }
 
     pub fn connection(&self) -> ConnectionManager {
@@ -87,5 +92,45 @@ impl RedisPool {
         let mut conn = self.manager.clone();
         let vals: Vec<Option<String>> = redis::cmd("MGET").arg(keys).query_async(&mut conn).await?;
         Ok(vals)
+    }
+
+    /// Writes multiple `(key, value, ttl_secs)` entries using chunked Redis pipelines.
+    pub async fn set_strings_ex_batch(&self, entries: &[(String, String, u64)]) -> AppResult<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.manager.clone();
+        for chunk in entries.chunks(256) {
+            let mut pipe = redis::pipe();
+            for (k, v, ttl) in chunk {
+                pipe.cmd("SET").arg(k).arg(v).arg("EX").arg((*ttl).max(1)).ignore();
+            }
+            let _: () = pipe.query_async(&mut conn).await?;
+        }
+        Ok(())
+    }
+
+    /// Deletes multiple keys in a single `DEL` round-trip.
+    pub async fn del_many(&self, keys: &[String]) -> AppResult<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.manager.clone();
+        let _: usize = redis::cmd("DEL").arg(keys).query_async(&mut conn).await?;
+        Ok(())
+    }
+
+    /// Atomically sets `key` only if absent (`SET key value NX EX ttl`). Returns `true` if acquired.
+    pub async fn set_nx_ex(&self, key: &str, value: &str, ttl_secs: u64) -> AppResult<bool> {
+        let mut conn = self.manager.clone();
+        let res: Option<String> = redis::cmd("SET")
+            .arg(key)
+            .arg(value)
+            .arg("NX")
+            .arg("EX")
+            .arg(ttl_secs.max(1))
+            .query_async(&mut conn)
+            .await?;
+        Ok(res.as_deref() == Some("OK"))
     }
 }

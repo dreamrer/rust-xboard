@@ -18,6 +18,7 @@ use xboard_core::services::server::ServerNodeService;
 use xboard_core::services::telegram::TelegramService;
 use xboard_core::services::ticket::TicketService;
 use xboard_core::services::user::UserCenterService;
+use xboard_jobs::queue::JobDispatcher;
 
 use crate::rate_limit::ApiRateLimiter;
 use crate::spa::StaticSpaDirs;
@@ -44,6 +45,7 @@ pub struct AppState {
     pub cors_allowed_origins: Arc<Vec<String>>,
     pub max_concurrent_requests: usize,
     pub rate_limiter: ApiRateLimiter,
+    pub job_dispatcher: Option<JobDispatcher>,
     pub core: Option<Arc<CoreContext>>,
 }
 
@@ -90,6 +92,7 @@ impl AppState {
             cors_allowed_origins,
             max_concurrent_requests,
             rate_limiter: ApiRateLimiter::default(),
+            job_dispatcher: None,
             core: Some(Arc::new(core)),
         }
     }
@@ -120,8 +123,14 @@ impl AppState {
             cors_allowed_origins: Arc::new(Vec::new()),
             max_concurrent_requests: 2048,
             rate_limiter: ApiRateLimiter::new(500, 3000, 5000, 10_000),
+            job_dispatcher: None,
             core: None,
         }
+    }
+
+    pub fn with_job_dispatcher(mut self, dispatcher: Option<JobDispatcher>) -> Self {
+        self.job_dispatcher = dispatcher;
+        self
     }
 
     pub fn with_trusted_proxies(mut self, cidrs: Vec<IpCidr>) -> Self {

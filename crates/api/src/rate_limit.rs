@@ -82,6 +82,14 @@ impl ApiRateLimiter {
 
         Ok(())
     }
+
+    /// Evicts expired IP keys and shrinks backing DashMaps to bound long-term memory under IP churn (`Extra #11`).
+    pub fn cleanup_stale(&self) {
+        self.auth_limiter.retain_recent();
+        self.auth_limiter.shrink_to_fit();
+        self.general_limiter.retain_recent();
+        self.general_limiter.shrink_to_fit();
+    }
 }
 
 pub async fn api_rate_limit_middleware(

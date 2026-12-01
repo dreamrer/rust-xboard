@@ -87,7 +87,11 @@ impl CoreContext {
         let settings = SettingService::new(db.clone(), redis.clone());
 
         let jwt = JwtManager::new(&config.jwt_secret, config.jwt_ttl_seconds)?;
-        let auth_repo = Arc::new(PgAuthRepository::new(db.clone(), settings.clone()));
+        let auth_repo = Arc::new(PgAuthRepository::with_redis(
+            db.clone(),
+            settings.clone(),
+            redis.clone(),
+        ));
         let auth = AuthService::new(auth_repo, jwt);
 
         let captcha_provider = Arc::new(ReqwestCaptchaProvider::with_default_client()?);
@@ -143,8 +147,9 @@ impl CoreContext {
             mail.clone(),
             traffic_reset_admin.clone(),
         );
-        let telegram = TelegramService::from_pg(
+        let telegram = TelegramService::from_pg_redis(
             db.clone(),
+            redis.clone(),
             settings.clone(),
             Some(Arc::new(admin_ops.clone())),
         )?;

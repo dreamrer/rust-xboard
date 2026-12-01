@@ -84,6 +84,10 @@ struct InMemoryAdminHarness {
     knowledge: Mutex<Vec<Knowledge>>,
     reset_logs: Mutex<Vec<TrafficResetLog>>,
     next_id: Mutex<i64>,
+    fail_emails: Mutex<HashSet<String>>,
+    find_user_by_id_calls: std::sync::atomic::AtomicUsize,
+    find_users_by_ids_calls: std::sync::atomic::AtomicUsize,
+    commission_payouts: Mutex<Vec<(i64, Vec<CommissionPayoutEntry>)>>,
 }
 
 impl InMemoryAdminHarness {
@@ -357,6 +361,9 @@ impl MailTransport for InMemoryAdminHarness {
         subject: &'a str,
         html_body: &'a str,
     ) -> BoxFuture<'a, Result<(), String>> {
+        if self.fail_emails.lock().unwrap().contains(to_email) {
+            return Box::pin(async { Err("550 5.1.1 Mailbox unavailable".to_string()) });
+        }
         self.sent_emails.lock().unwrap().push((
             to_email.to_string(),
             subject.to_string(),
@@ -753,6 +760,8 @@ impl AdminOpsStore for InMemoryAdminHarness {
         Box::pin(async move { Ok(found) })
     }
     fn find_user_by_id(&self, user_id: i64) -> BoxFuture<'_, AppResult<Option<User>>> {
+        self.find_user_by_id_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let found = self
             .users
             .lock()
@@ -760,6 +769,20 @@ impl AdminOpsStore for InMemoryAdminHarness {
             .iter()
             .find(|u| u.id == user_id)
             .cloned();
+        Box::pin(async move { Ok(found) })
+    }
+    fn find_users_by_ids(&self, user_ids: &[i64]) -> BoxFuture<'_, AppResult<HashMap<i64, User>>> {
+        self.find_users_by_ids_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let set: HashSet<i64> = user_ids.iter().copied().collect();
+        let found: HashMap<i64, User> = self
+            .users
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|u| set.contains(&u.id))
+            .map(|u| (u.id, u.clone()))
+            .collect();
         Box::pin(async move { Ok(found) })
     }
     fn find_plan_by_id(&self, plan_id: i64) -> BoxFuture<'_, AppResult<Option<Plan>>> {
@@ -874,19 +897,61 @@ impl AdminOpsStore for InMemoryAdminHarness {
     fn list_open_or_pending_orders(&self, _limit: i64) -> BoxFuture<'_, AppResult<Vec<Order>>> {
         Box::pin(async { Ok(Vec::new()) })
     }
+    fn list_actionable_orders(
+        &self,
+        pending_cutoff: DateTime<Utc>,
+        limit: i64,
+    ) -> BoxFuture<'_, AppResult<Vec<Order>>> {
+        let list: Vec<Order> = self
+            .orders
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|o| {
+                o.status == Order::STATUS_PROCESSING
+                    || (o.status == Order::STATUS_PENDING && o.created_at <= pending_cutoff)
+            })
+            .take(limit.max(0) as usize)
+            .cloned()
+            .collect();
+        Box::pin(async move { Ok(list) })
+    }
     fn promote_due_commissions(&self, _cutoff: DateTime<Utc>) -> BoxFuture<'_, AppResult<u64>> {
         Box::pin(async { Ok(0) })
     }
-    fn list_issuing_commission_orders(&self, _limit: i64) -> BoxFuture<'_, AppResult<Vec<Order>>> {
-        Box::pin(async { Ok(Vec::new()) })
+    fn list_issuing_commission_orders(&self, limit: i64) -> BoxFuture<'_, AppResult<Vec<Order>>> {
+        let list: Vec<Order> = self
+            .orders
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|o| o.commission_status == 1 && o.commission_balance > 0)
+            .take(limit.max(0) as usize)
+            .cloned()
+            .collect();
+        Box::pin(async move { Ok(list) })
     }
     fn settle_single_order_commission_tx(
         &self,
-        _order_id: i64,
-        _payouts: &[CommissionPayoutEntry],
+        order_id: i64,
+        payouts: &[CommissionPayoutEntry],
         _credit_to_balance: bool,
     ) -> BoxFuture<'_, AppResult<i64>> {
-        Box::pin(async { Ok(0) })
+        let total: i64 = payouts.iter().map(|p| p.amount_cents).sum();
+        self.commission_payouts
+            .lock()
+            .unwrap()
+            .push((order_id, payouts.to_vec()));
+        if let Some(o) = self
+            .orders
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|o| o.id == order_id)
+        {
+            o.commission_status = 2;
+        }
+        Box::pin(async move { Ok(total) })
     }
     fn find_ticket(&self, ticket_id: i64) -> BoxFuture<'_, AppResult<Option<Ticket>>> {
         let t = self
@@ -2827,4 +2892,207 @@ fn openapi_3_0_3_spec_contains_all_domains_and_valid_refs() {
         }
     }
     assert_strict_3_0(&spec, Kind::NonSchema, schemas);
+}
+
+#[tokio::test]
+async fn performance_reliability_batching_and_mail_counting_regressions() {
+    let harness = InMemoryAdminHarness::new_seeded();
+    let now = Utc::now();
+
+    // 1. Seed 3-level invite chain: L3(id=300) <- L2(id=200) <- L1(id=100)
+    //    plus a cyclic pair (id=401 <-> id=402) to verify cycle termination
+    {
+        let template = harness.users.lock().unwrap()[1].clone();
+        let make_inviter = |id: i64, email: &str, invite_user_id: Option<i64>| {
+            let mut u = template.clone();
+            u.id = id;
+            u.email = email.into();
+            u.invite_user_id = invite_user_id;
+            u.uuid = Uuid::new_v4();
+            u.token = format!("tok_{id}");
+            u
+        };
+        harness.users.lock().unwrap().extend([
+            make_inviter(300, "l3@example.com", None),
+            make_inviter(200, "l2@example.com", Some(300)),
+            make_inviter(100, "l1@example.com", Some(200)),
+            make_inviter(401, "cyc1@example.com", Some(402)),
+            make_inviter(402, "cyc2@example.com", Some(401)),
+        ]);
+
+        let mut s = harness.settings.lock().unwrap();
+        s.insert("commission_distribution_enable".into(), Some("1".into()));
+        s.insert("commission_distribution_l1".into(), Some("50".into()));
+        s.insert("commission_distribution_l2".into(), Some("30".into()));
+        s.insert("commission_distribution_l3".into(), Some("20".into()));
+    }
+
+    // 2. Seed 3 issuing commission orders + 3 order-sweep cases (fresh pending, expired pending, processing)
+    let make_order = |id: i64,
+                      trade_no: &str,
+                      status: i16,
+                      created_at: DateTime<Utc>,
+                      invite_uid: Option<i64>,
+                      comm_status: i16,
+                      comm_bal: i64| Order {
+        id,
+        invite_user_id: invite_uid,
+        user_id: 2,
+        plan_id: 1,
+        coupon_id: None,
+        payment_id: None,
+        order_type: Order::TYPE_NEW_PURCHASE,
+        period: "month_price".into(),
+        trade_no: trade_no.into(),
+        callback_no: None,
+        total_amount: 10_000,
+        handling_amount: None,
+        discount_amount: None,
+        surplus_amount: None,
+        surplus_credit: None,
+        balance_amount: None,
+        surplus_order_ids: None,
+        status,
+        commission_status: comm_status,
+        commission_balance: comm_bal,
+        actual_commission_balance: None,
+        paid_at: None,
+        created_at,
+        updated_at: created_at,
+    };
+
+    harness.orders.lock().unwrap().extend([
+        make_order(501, "COMM-1", Order::STATUS_COMPLETED, now, Some(100), 1, 1000),
+        make_order(502, "COMM-2", Order::STATUS_COMPLETED, now, Some(100), 1, 2000),
+        make_order(503, "COMM-CYC", Order::STATUS_COMPLETED, now, Some(401), 1, 1000),
+        // Order sweep cases:
+        make_order(
+            601,
+            "PEND-FRESH",
+            Order::STATUS_PENDING,
+            now - chrono::Duration::minutes(10),
+            None,
+            0,
+            0,
+        ),
+        make_order(
+            602,
+            "PEND-EXPIRED",
+            Order::STATUS_PENDING,
+            now - chrono::Duration::hours(3),
+            None,
+            0,
+            0,
+        ),
+        make_order(
+            603,
+            "PROC-READY",
+            Order::STATUS_PROCESSING,
+            now - chrono::Duration::minutes(5),
+            None,
+            0,
+            0,
+        ),
+    ]);
+
+    let settings = SettingService::with_store(harness.clone(), Duration::from_secs(1));
+    let mail = MailService::new(harness.clone(), harness.clone());
+    let traffic_reset = AdminTrafficResetService::new(harness.clone(), settings.clone());
+    let admin_ops = AdminOpsService::new(
+        harness.clone(),
+        settings.clone(),
+        mail.clone(),
+        traffic_reset.clone(),
+    );
+    let telegram = TelegramService::new(
+        harness.clone(),
+        harness.clone(),
+        settings.clone(),
+        Some(Arc::new(admin_ops.clone())),
+    );
+    let node_registry = NodeRegistry::new();
+    let stats = StatisticalService::new(harness.clone(), node_registry.clone());
+    let admin = AdminService::new(
+        harness.clone(),
+        settings,
+        mail,
+        admin_ops.clone(),
+        telegram,
+        stats,
+        traffic_reset,
+        node_registry,
+    );
+
+    // A) Commission settlement uses batched `find_users_by_ids` (0 single-row N+1 calls, <= 3 batch calls)
+    harness
+        .find_user_by_id_calls
+        .store(0, std::sync::atomic::Ordering::SeqCst);
+    harness
+        .find_users_by_ids_calls
+        .store(0, std::sync::atomic::Ordering::SeqCst);
+
+    let comm_report = admin_ops.settle_commissions(now).await.unwrap();
+    assert_eq!(comm_report.settled_orders, 3);
+    // COMM-1: 500+300+200=1000, COMM-2: 1000+600+400=2000, COMM-CYC: 500(401)+300(402) then stops on cycle=800
+    assert_eq!(comm_report.total_payout_cents, 3800);
+    assert_eq!(
+        harness
+            .find_user_by_id_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "settle_commissions must not issue per-order N+1 find_user_by_id queries"
+    );
+    assert!(
+        harness
+            .find_users_by_ids_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            <= 3,
+        "settle_commissions must preload at most one batch query per distribution level"
+    );
+
+    // B) Order sweep skips fresh pending orders, cancels expired pending, and opens processing
+    let sweep = admin_ops
+        .process_pending_and_processing_orders(now)
+        .await
+        .unwrap();
+    assert_eq!(sweep.cancelled_timeout, 1);
+    assert_eq!(sweep.opened_processing, 1);
+    assert_eq!(sweep.errors, 0);
+    {
+        let orders = harness.orders.lock().unwrap();
+        assert_eq!(
+            orders.iter().find(|o| o.trade_no == "PEND-FRESH").unwrap().status,
+            Order::STATUS_PENDING
+        );
+        assert_eq!(
+            orders.iter().find(|o| o.trade_no == "PEND-EXPIRED").unwrap().status,
+            Order::STATUS_CANCELLED
+        );
+        assert_eq!(
+            orders.iter().find(|o| o.trade_no == "PROC-READY").unwrap().status,
+            Order::STATUS_COMPLETED
+        );
+    }
+
+    // C) Mass-mail counts ONLY genuinely delivered SMTP sends (not failed `Ok(Some(err))` deliveries)
+    harness
+        .fail_emails
+        .lock()
+        .unwrap()
+        .insert("member@example.com".to_string());
+    let sent = admin
+        .send_mass_mail(&AdminUserSendMailRequest {
+            scope: Some("ids".into()),
+            user_ids: vec![1, 2],
+            filter: vec![],
+            sort: vec![],
+            subject: "Notice".into(),
+            content: "Hello {{user.email}}".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        sent, 1,
+        "SMTP-failed recipient must not be counted in mass-mail sent_count"
+    );
 }

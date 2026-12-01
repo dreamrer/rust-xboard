@@ -426,16 +426,22 @@ impl TrafficResetStore for PgRedisTrafficResetStore {
             .fetch_all(&self.db)
             .await?;
 
+            let mut plan_ids: Vec<i64> = users.iter().filter_map(|u| u.plan_id).collect();
+            plan_ids.sort_unstable();
+            plan_ids.dedup();
+            let plans_map: std::collections::HashMap<i64, Plan> = if plan_ids.is_empty() {
+                std::collections::HashMap::new()
+            } else {
+                let plans: Vec<Plan> = sqlx::query_as("SELECT * FROM v2_plan WHERE id = ANY($1)")
+                    .bind(&plan_ids)
+                    .fetch_all(&self.db)
+                    .await?;
+                plans.into_iter().map(|p| (p.id, p)).collect()
+            };
+
             let mut out = Vec::with_capacity(users.len());
             for user in users {
-                let plan = if let Some(pid) = user.plan_id {
-                    sqlx::query_as::<_, Plan>("SELECT * FROM v2_plan WHERE id = $1")
-                        .bind(pid)
-                        .fetch_optional(&self.db)
-                        .await?
-                } else {
-                    None
-                };
+                let plan = user.plan_id.and_then(|pid| plans_map.get(&pid).cloned());
                 out.push((user, plan));
             }
             Ok(out)
@@ -501,14 +507,13 @@ impl TrafficResetStore for PgRedisTrafficResetStore {
     }
 
     fn clear_user_cache(&self, user_id: i64, token: &str) -> BoxFuture<'_, AppResult<()>> {
-        let token_owned = token.to_string();
+        let keys = vec![
+            format!("user_traffic_{user_id}"),
+            format!("user_reset_status_{user_id}"),
+            format!("user_subscription_{token}"),
+        ];
         Box::pin(async move {
-            let _ = self.redis.del(&format!("user_traffic_{user_id}")).await;
-            let _ = self.redis.del(&format!("user_reset_status_{user_id}")).await;
-            let _ = self
-                .redis
-                .del(&format!("user_subscription_{token_owned}"))
-                .await;
+            let _ = self.redis.del_many(&keys).await;
             Ok(())
         })
     }
@@ -583,7 +588,7 @@ impl TrafficResetStore for PgRedisTrafficResetStore {
 
             let total: i64 = count_qb.build_query_scalar().fetch_one(&self.db).await?;
 
-            data_qb.push(" ORDER BY l.reset_time DESC LIMIT ");
+            data_qb.push(" ORDER BY l.reset_time DESC, l.id DESC LIMIT ");
             data_qb.push_bind(per_page);
             data_qb.push(" OFFSET ");
             data_qb.push_bind(offset);
@@ -668,7 +673,7 @@ impl TrafficResetStore for PgRedisTrafficResetStore {
     ) -> BoxFuture<'_, AppResult<Vec<TrafficResetLog>>> {
         Box::pin(async move {
             let rows: Vec<TrafficResetLog> = sqlx::query_as(
-                "SELECT * FROM v2_traffic_reset_logs WHERE user_id = $1 ORDER BY reset_time DESC LIMIT $2",
+                "SELECT * FROM v2_traffic_reset_logs WHERE user_id = $1 ORDER BY reset_time DESC, id DESC LIMIT $2",
             )
             .bind(user_id)
             .bind(limit)

@@ -226,6 +226,11 @@ pub async fn order_paid(
         .admin_service()?
         .mark_order_paid(&req.trade_no)
         .await?;
+    if ok && let Some(ref dispatcher) = state.job_dispatcher {
+        let _ = dispatcher.try_dispatch(xboard_jobs::queue::AsyncJob::OrderHandle {
+            trade_no: req.trade_no.clone(),
+        });
+    }
     Ok(ApiEnvelope::success(ok))
 }
 

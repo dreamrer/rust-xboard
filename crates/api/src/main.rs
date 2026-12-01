@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use anyhow::Context;
 use tokio::net::TcpListener;
@@ -29,7 +30,18 @@ async fn main() -> anyhow::Result<()> {
     job_runner.start().await?;
     job_runner.log_ready();
 
-    let app = build_router(AppState::from_core(core_ctx));
+    let state = AppState::from_core(core_ctx).with_job_dispatcher(job_runner.dispatcher());
+    let limiter_for_gc = state.rate_limiter.clone();
+    let gc_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(300));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            limiter_for_gc.cleanup_stale();
+        }
+    });
+
+    let app = build_router(state);
     let listener = TcpListener::bind(bind_addr).await?;
     info!(address = %bind_addr, "xboard-api server listening");
 
@@ -40,6 +52,7 @@ async fn main() -> anyhow::Result<()> {
     .with_graceful_shutdown(shutdown_signal())
     .await?;
 
+    gc_task.abort();
     if let Err(err) = job_runner.shutdown().await {
         warn!(error = %err, "Error shutting down background job runner");
     }
@@ -48,6 +61,26 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
-    info!("Shutdown signal received, draining connections");
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => info!("SIGINT received, draining connections and background workers"),
+        _ = terminate => info!("SIGTERM received, draining connections and background workers"),
+    }
 }

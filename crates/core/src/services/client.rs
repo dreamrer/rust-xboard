@@ -3,9 +3,11 @@ use std::future::Future;
 use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use md5::{Digest, Md5};
+use moka::future::Cache;
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value, json};
@@ -306,15 +308,35 @@ impl ClientStore for PgClientStore {
 pub struct ClientService {
     settings: SettingService,
     store: Arc<dyn ClientStore>,
+    group_nodes_cache: Option<Cache<i64, Vec<ResolvedClientNode>>>,
+    templates_cache: Option<Cache<u8, BTreeMap<String, String>>>,
 }
 
 impl ClientService {
     pub fn new(settings: SettingService, store: Arc<dyn ClientStore>) -> Self {
-        Self { settings, store }
+        Self {
+            settings,
+            store,
+            group_nodes_cache: None,
+            templates_cache: None,
+        }
     }
 
     pub fn from_pg(db: PgPool, settings: SettingService) -> Self {
-        Self::new(settings, Arc::new(PgClientStore::new(db)))
+        let group_nodes_cache = Cache::builder()
+            .max_capacity(256)
+            .time_to_live(Duration::from_secs(5))
+            .build();
+        let templates_cache = Cache::builder()
+            .max_capacity(4)
+            .time_to_live(Duration::from_secs(30))
+            .build();
+        Self {
+            settings,
+            store: Arc::new(PgClientStore::new(db)),
+            group_nodes_cache: Some(group_nodes_cache),
+            templates_cache: Some(templates_cache),
+        }
     }
 
     /// Authenticates `route_token` or `?token=...` aligned with `App\Http\Middleware\Client`.
@@ -370,6 +392,11 @@ impl ClientService {
         let Some(gid) = group_id else {
             return Ok(Vec::new());
         };
+        if let Some(ref cache) = self.group_nodes_cache
+            && let Some(cached) = cache.get(&gid).await
+        {
+            return Ok(cached);
+        }
         let servers = self.store.list_available_servers_for_group(gid).await?;
         let mut parent_ids: Vec<i64> = servers.iter().filter_map(|s| s.parent_id).collect();
         parent_ids.sort_unstable();
@@ -395,7 +422,23 @@ impl ClientService {
                 protocol_settings: srv.protocol_settings.0,
             });
         }
+        if let Some(ref cache) = self.group_nodes_cache {
+            cache.insert(gid, out.clone()).await;
+        }
         Ok(out)
+    }
+
+    async fn load_cached_subscribe_templates(&self) -> AppResult<BTreeMap<String, String>> {
+        if let Some(ref cache) = self.templates_cache
+            && let Some(cached) = cache.get(&0).await
+        {
+            return Ok(cached);
+        }
+        let loaded = self.store.load_subscribe_templates().await?;
+        if let Some(ref cache) = self.templates_cache {
+            cache.insert(0, loaded.clone()).await;
+        }
+        Ok(loaded)
     }
 
     /// Loads user subscription metadata & available nodes for `ClientController@subscribe`.
@@ -454,7 +497,7 @@ impl ClientService {
             .get_bool("show_protocol_to_server_enable", false)
             .await?;
 
-        let custom_templates = self.store.load_subscribe_templates().await?;
+        let custom_templates = self.load_cached_subscribe_templates().await?;
         let nodes = self.resolve_nodes_for_group(user.group_id).await?;
 
         Ok(Some(ClientSubscriptionContext {
