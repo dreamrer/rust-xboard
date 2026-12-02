@@ -4,17 +4,18 @@ use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Query, State};
-use axum::http::header::{CONTENT_TYPE, ETAG, HOST, IF_NONE_MATCH};
+use axum::http::header::{ACCEPT, CONTENT_TYPE, ETAG, HOST, IF_NONE_MATCH, USER_AGENT};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
-use xboard_core::auth::AuthenticatedNode;
+use xboard_core::auth::{AuthenticatedNode, NodeAuthQuery};
 use xboard_core::error::AppError;
 use xboard_core::services::server::{
-    CachedJsonPayload, MachineStatusReport, NodeMergedReport, NodeStatusReport,
+    CachedJsonPayload, MachineStatusReport, NodeMergedReport, NodeStatusReport, RealityDestFormat,
 };
 
 use crate::extractors::{FlexibleBody, NodeAuthV1, NodeAuthV2};
@@ -48,15 +49,43 @@ fn cached_json_with_sha1_etag(headers: &HeaderMap, payload: &CachedJsonPayload) 
 // Shared UniProxy Core Handlers (used by both V1 `/server/UniProxy/*` and V2 `/server/*`)
 // =============================================================================
 
+/// Selects REALITY `tls_settings.dest` wire format for V1 `/api/v1/server/UniProxy/config`:
+/// - `V2bX` / `XrayR` (`go-resty`, no `Content-Type` on `GET`) expect `SplitHostAndPort` (`dest` host-only + string `server_port`).
+/// - `Xboard-Node` legacy V1 (`net/http`, explicitly sets `Content-Type: application/json` and `Accept: application/json` on `GET`) expects `CombinedHostPort` (`dest = host:port`).
+fn resolve_v1_reality_dest_format(headers: &HeaderMap) -> RealityDestFormat {
+    let ua = headers
+        .get(USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ua.contains("go-resty") || ua.contains("v2bx") || ua.contains("xrayr") {
+        return RealityDestFormat::SplitHostAndPort;
+    }
+    let has_json_content_type = headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("application/json"));
+    let has_json_accept = headers
+        .get(ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("application/json"));
+    if has_json_content_type && has_json_accept {
+        RealityDestFormat::CombinedHostPort
+    } else {
+        RealityDestFormat::SplitHostAndPort
+    }
+}
+
 async fn handle_uniproxy_config(
     state: &AppState,
     auth_node: &AuthenticatedNode,
     headers: &HeaderMap,
+    reality_dest_format: RealityDestFormat,
 ) -> ApiResult<Response> {
     let node = auth_node.require_node()?;
     let cached = state
         .server_node_service()?
-        .get_cached_http_node_config_json(node)
+        .get_cached_http_node_config_json_with_format(node, reality_dest_format)
         .await?;
     Ok(cached_json_with_sha1_etag(headers, &cached))
 }
@@ -134,19 +163,133 @@ async fn handle_uniproxy_alivelist(
     Ok(Json(json!({ "alive": alive })).into_response())
 }
 
+/// Merges URL query parameters with optional JSON/form body auth fields (`token`, `node_id`,
+/// `node_type`, `machine_id`) so both query-auth clients (`V2bX`/`XrayR`) and JSON-body-auth
+/// clients (`Xboard-Node` POST requests) authenticate seamlessly.
+fn merge_node_auth_from_body(mut query: NodeAuthQuery, raw_body: &[u8]) -> NodeAuthQuery {
+    if raw_body.is_empty() {
+        return query;
+    }
+    if let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(raw_body) {
+        if query
+            .token
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+            && let Some(tok) = obj
+                .get("token")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            query.token = Some(tok.to_string());
+        }
+        if query
+            .node_id
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+            && let Some(nid) = obj.get("node_id")
+        {
+            match nid {
+                Value::String(s) if !s.trim().is_empty() => {
+                    query.node_id = Some(s.trim().to_string());
+                }
+                Value::Number(n) => query.node_id = Some(n.to_string()),
+                _ => {}
+            }
+        }
+        if query
+            .node_type
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+            && let Some(nt) = obj
+                .get("node_type")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            query.node_type = Some(nt.to_string());
+        }
+        if query.machine_id.is_none()
+            && let Some(mid) = obj.get("machine_id")
+        {
+            match mid {
+                Value::Number(n) => query.machine_id = n.as_i64(),
+                Value::String(s) => query.machine_id = s.trim().parse::<i64>().ok(),
+                _ => {}
+            }
+        }
+    } else {
+        for (k, v) in url::form_urlencoded::parse(raw_body) {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match k.as_ref() {
+                "token" if query.token.as_deref().is_none_or(|s| s.trim().is_empty()) => {
+                    query.token = Some(trimmed.to_string());
+                }
+                "node_id" if query.node_id.as_deref().is_none_or(|s| s.trim().is_empty()) => {
+                    query.node_id = Some(trimmed.to_string());
+                }
+                "node_type" if query.node_type.as_deref().is_none_or(|s| s.trim().is_empty()) => {
+                    query.node_type = Some(trimmed.to_string());
+                }
+                "machine_id" if query.machine_id.is_none() => {
+                    query.machine_id = trimmed.parse::<i64>().ok();
+                }
+                _ => {}
+            }
+        }
+    }
+    query
+}
+
+fn parse_flexible_bytes<T: DeserializeOwned>(raw_body: &[u8]) -> ApiResult<T> {
+    if let Ok(parsed) = serde_json::from_slice::<T>(raw_body) {
+        return Ok(parsed);
+    }
+    Err(ApiError(AppError::validation("Invalid request payload")))
+}
+
 async fn handle_uniproxy_alive(
     state: &AppState,
     auth_node: &AuthenticatedNode,
     raw_body: Bytes,
 ) -> ApiResult<Response> {
     let node = auth_node.require_node()?;
-    let Ok(alive_map) = serde_json::from_slice::<BTreeMap<String, Vec<String>>>(&raw_body) else {
+    let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(&raw_body) else {
         return Ok((
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "Invalid online data" })),
         )
             .into_response());
     };
+    let mut alive_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (k, v) in obj {
+        // Ignore Xboard-Node inline auth metadata fields when mixed into the top-level JSON body
+        if matches!(k.as_str(), "token" | "node_id" | "node_type" | "machine_id") {
+            continue;
+        }
+        let Some(arr) = v.as_array() else {
+            return Ok((
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "Invalid online data" })),
+            )
+                .into_response());
+        };
+        let mut ips = Vec::with_capacity(arr.len());
+        for item in arr {
+            let Some(ip) = item.as_str() else {
+                return Ok((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "Invalid online data" })),
+                )
+                    .into_response());
+            };
+            ips.push(ip.to_string());
+        }
+        alive_map.insert(k, ips);
+    }
 
     state
         .server_node_service()?
@@ -182,7 +325,8 @@ async fn v1_config(
     NodeAuthV1(node): NodeAuthV1,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    handle_uniproxy_config(&state, &node, &headers).await
+    let format = resolve_v1_reality_dest_format(&headers);
+    handle_uniproxy_config(&state, &node, &headers, format).await
 }
 
 async fn v1_user(
@@ -195,10 +339,12 @@ async fn v1_user(
 
 async fn v1_push(
     State(state): State<AppState>,
-    NodeAuthV1(node): NodeAuthV1,
+    Query(query): Query<NodeAuthQuery>,
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Json<ApiEnvelope<bool>>> {
+    let merged = merge_node_auth_from_body(query, &body);
+    let node = state.auth.verify_node_v1(&merged, None).await?;
     handle_uniproxy_push(&state, &node, &headers, body).await
 }
 
@@ -211,17 +357,22 @@ async fn v1_alivelist(
 
 async fn v1_alive(
     State(state): State<AppState>,
-    NodeAuthV1(node): NodeAuthV1,
+    Query(query): Query<NodeAuthQuery>,
     body: Bytes,
 ) -> ApiResult<Response> {
+    let merged = merge_node_auth_from_body(query, &body);
+    let node = state.auth.verify_node_v1(&merged, None).await?;
     handle_uniproxy_alive(&state, &node, body).await
 }
 
 async fn v1_status(
     State(state): State<AppState>,
-    NodeAuthV1(node): NodeAuthV1,
-    FlexibleBody(report): FlexibleBody<NodeStatusReport>,
+    Query(query): Query<NodeAuthQuery>,
+    body: Bytes,
 ) -> ApiResult<Response> {
+    let merged = merge_node_auth_from_body(query, &body);
+    let node = state.auth.verify_node_v1(&merged, None).await?;
+    let report: NodeStatusReport = parse_flexible_bytes(&body)?;
     handle_uniproxy_status(&state, &node, report).await
 }
 
@@ -391,9 +542,12 @@ async fn v1_trojan_tidalab_user(
 
 async fn v2_handshake(
     State(state): State<AppState>,
-    NodeAuthV2(_node): NodeAuthV2,
+    Query(query): Query<NodeAuthQuery>,
     headers: HeaderMap,
+    body: Bytes,
 ) -> ApiResult<Response> {
+    let merged = merge_node_auth_from_body(query, &body);
+    let _node = state.auth.verify_node_v2(&merged, true).await?;
     let svc = state.server_node_service()?;
     if !svc.is_ws_enabled().await? {
         return Ok(Json(json!({ "websocket": { "enabled": false } })).into_response());
@@ -426,10 +580,13 @@ async fn v2_handshake(
 
 async fn v2_report(
     State(state): State<AppState>,
-    NodeAuthV2(auth_node): NodeAuthV2,
+    Query(query): Query<NodeAuthQuery>,
     headers: HeaderMap,
-    FlexibleBody(payload): FlexibleBody<NodeMergedReport>,
+    body: Bytes,
 ) -> ApiResult<Response> {
+    let merged = merge_node_auth_from_body(query, &body);
+    let auth_node = state.auth.verify_node_v2(&merged, false).await?;
+    let payload: NodeMergedReport = parse_flexible_bytes(&body)?;
     let node = auth_node.require_node()?;
     let svc = state.server_node_service()?;
     svc.touch_node(node).await?;
@@ -477,7 +634,7 @@ async fn v2_config(
     NodeAuthV2(node): NodeAuthV2,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    handle_uniproxy_config(&state, &node, &headers).await
+    handle_uniproxy_config(&state, &node, &headers, RealityDestFormat::CombinedHostPort).await
 }
 
 async fn v2_user(
@@ -490,10 +647,12 @@ async fn v2_user(
 
 async fn v2_push(
     State(state): State<AppState>,
-    NodeAuthV2(node): NodeAuthV2,
+    Query(query): Query<NodeAuthQuery>,
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Json<ApiEnvelope<bool>>> {
+    let merged = merge_node_auth_from_body(query, &body);
+    let node = state.auth.verify_node_v2(&merged, false).await?;
     handle_uniproxy_push(&state, &node, &headers, body).await
 }
 
@@ -506,17 +665,22 @@ async fn v2_alivelist(
 
 async fn v2_alive(
     State(state): State<AppState>,
-    NodeAuthV2(node): NodeAuthV2,
+    Query(query): Query<NodeAuthQuery>,
     body: Bytes,
 ) -> ApiResult<Response> {
+    let merged = merge_node_auth_from_body(query, &body);
+    let node = state.auth.verify_node_v2(&merged, false).await?;
     handle_uniproxy_alive(&state, &node, body).await
 }
 
 async fn v2_status(
     State(state): State<AppState>,
-    NodeAuthV2(node): NodeAuthV2,
-    FlexibleBody(report): FlexibleBody<NodeStatusReport>,
+    Query(query): Query<NodeAuthQuery>,
+    body: Bytes,
 ) -> ApiResult<Response> {
+    let merged = merge_node_auth_from_body(query, &body);
+    let node = state.auth.verify_node_v2(&merged, false).await?;
+    let report: NodeStatusReport = parse_flexible_bytes(&body)?;
     handle_uniproxy_status(&state, &node, report).await
 }
 

@@ -344,7 +344,8 @@ impl JobMaintenanceStore for PgRedisJobMaintenanceStore {
             )
             .execute(&self.db)
             .await;
-            let dedup_retention_hours = self.traffic_dedup_retention_hours.clamp(1, 168);
+            let dedup_retention_hours =
+                i32::try_from(self.traffic_dedup_retention_hours.clamp(1, 168)).unwrap_or(24);
             let _ = sqlx::query(
                 "DELETE FROM v2_traffic_report_dedup \
                  WHERE ctid IN (SELECT ctid FROM v2_traffic_report_dedup WHERE created_at < NOW() - make_interval(hours => $1) LIMIT 5000)",
@@ -626,6 +627,10 @@ impl ScheduledTasks {
             node_registry,
             metrics,
         }
+    }
+
+    pub fn lock(&self) -> &Arc<dyn DistributedLock> {
+        &self.lock
     }
 
     pub async fn touch_heartbeat(&self, now: DateTime<Utc>) {

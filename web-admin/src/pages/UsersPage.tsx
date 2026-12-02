@@ -1,5 +1,4 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import type { ColumnDef, SortingState } from '@tanstack/react-table';
 import {
   Ban,
   Download,
@@ -24,7 +23,7 @@ import {
 } from '@/api/client';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/controls';
-import { DataTable } from '@/components/ui/data-table';
+import { type ColumnDef, DataTable, type SortingState } from '@/components/ui/data-table';
 import {
   Dialog,
   DialogContent,

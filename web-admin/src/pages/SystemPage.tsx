@@ -1,9 +1,8 @@
 import { useQuery } from '@tanstack/react-query';
-import type { ColumnDef } from '@tanstack/react-table';
 import { useMemo, useState } from 'react';
 import { adminPathParams, apiClient, type Schemas, unwrapEnvelope } from '@/api/client';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/controls';
-import { DataTable } from '@/components/ui/data-table';
+import { type ColumnDef, DataTable } from '@/components/ui/data-table';
 import { Input } from '@/components/ui/input';
 import { formatDateTime } from '@/lib/format';
 

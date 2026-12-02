@@ -208,3 +208,33 @@ where
     }
     outcome.map(Some)
 }
+
+/// Runs `work` at most once per scheduled time slot (`onOneServer()` semantics across replicas
+/// with slight wall-clock / timer jitter).
+///
+/// Unlike [`run_with_lock`], the slot lease is **retained** after `work` succeeds so another
+/// replica firing milliseconds later within the same cron slot skips cleanly (`Ok(None)`).
+/// If `work` returns `Err`, the lease is released immediately so a sibling replica can retry.
+pub async fn run_once_per_slot<F, Fut, T>(
+    lock: &Arc<dyn DistributedLock>,
+    slot_key: &str,
+    ttl_secs: u64,
+    work: F,
+) -> AppResult<Option<T>>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = AppResult<T>>,
+{
+    let Some(token) = lock.acquire(slot_key, ttl_secs).await? else {
+        return Ok(None);
+    };
+    match work().await {
+        Ok(val) => Ok(Some(val)),
+        Err(err) => {
+            if let Err(rel_err) = lock.release(slot_key, &token).await {
+                warn!(lock_key = %slot_key, error = %rel_err, "Failed to release failed slot lock");
+            }
+            Err(err)
+        }
+    }
+}

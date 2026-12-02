@@ -811,7 +811,7 @@ fn is_node_compatible_with_client(node: &NodeConfig, client: &ClientInfo) -> boo
     match client.protocol {
         ClientProtocolFlag::ClashMeta => match t {
             "vless" => {
-                let Some(n) = net else { return false };
+                let n = net.unwrap_or("tcp");
                 if !matches!(
                     n,
                     "tcp" | "ws" | "grpc" | "http" | "h2" | "httpupgrade" | "xhttp"
@@ -820,13 +820,13 @@ fn is_node_compatible_with_client(node: &NodeConfig, client: &ClientInfo) -> boo
                 }
             }
             "vmess" => {
-                let Some(n) = net else { return false };
+                let n = net.unwrap_or("tcp");
                 if !matches!(n, "tcp" | "ws" | "grpc" | "http" | "h2" | "httpupgrade") {
                     return false;
                 }
             }
             "trojan" => {
-                let Some(n) = net else { return false };
+                let n = net.unwrap_or("tcp");
                 if !matches!(n, "tcp" | "ws" | "grpc" | "h2" | "httpupgrade") {
                     return false;
                 }

@@ -2451,12 +2451,49 @@ async fn admin_full_crud_workflows_servers_commerce_users_stats_and_exports() {
         Some(json!({
             "name": "Pro Plan",
             "transfer_enable": 200,
-            "prices": { "monthly": 3990 },
+            "prices": { "month_price": "9.9", "quarter_price": "27.50" },
             "group_id": 1
         })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+
+    // Regression: `plan/save` normalizes yuan decimal strings into exact integer cents under canonical keys (`monthly`, `quarterly`).
+    let (st, plans_after) = send_json(
+        &app,
+        Method::GET,
+        &format!("{base}/plan/fetch"),
+        Some(&admin_jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pro_plan = plans_after["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "Pro Plan")
+        .expect("Pro Plan must exist in plan/fetch");
+    assert_eq!(pro_plan["prices"]["monthly"], 990);
+    assert_eq!(pro_plan["prices"]["quarterly"], 2750);
+
+    // Regression: `ticket/fetch?id=...` MUST NOT double-wrap `ApiEnvelope` (detail sits directly under top-level `data`).
+    let (st, ticket_detail) = send_json(
+        &app,
+        Method::GET,
+        &format!("{base}/ticket/fetch?id=42"),
+        Some(&admin_jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ticket_detail["status"], "success");
+    assert_eq!(ticket_detail["data"]["id"], 42);
+    assert_eq!(ticket_detail["data"]["status"], 0);
+    assert!(
+        ticket_detail["data"]["messages"].is_array(),
+        "ticket/fetch?id=42 must return messages directly under top-level data without double envelope"
+    );
 
     let (st, assigned) = send_json(
         &app,

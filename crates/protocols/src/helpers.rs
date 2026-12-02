@@ -319,6 +319,15 @@ pub fn get_tls_fingerprint(settings: &Value) -> Option<String> {
     }
 }
 
+/// Resolves uTLS client fingerprint for REALITY nodes.
+/// Mihomo, Sing-Box, Stash, and Xray clients require a uTLS fingerprint for REALITY;
+/// falls back to `"chrome"` when `utls` is omitted so REALITY subscriptions work out of the box.
+pub fn get_reality_fingerprint(settings: &Value) -> String {
+    get_tls_fingerprint(settings)
+        .or_else(|| json_str(settings, "/reality_settings/fingerprint").map(ToOwned::to_owned))
+        .unwrap_or_else(|| "chrome".to_string())
+}
+
 /// Normalizes ECH settings (`Helper::normalizeEchSettings`).
 pub fn normalize_ech(ech: Option<&Value>) -> Option<NormalizedEch> {
     let ech_val = ech?;

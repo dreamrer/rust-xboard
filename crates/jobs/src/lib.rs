@@ -10,7 +10,7 @@ use tokio_cron_scheduler::{Job, JobScheduler};
 use tracing::{error, info};
 use xboard_core::CoreContext;
 
-use crate::lock::{DistributedLock, PgDistributedLock};
+use crate::lock::{DistributedLock, PgDistributedLock, run_once_per_slot};
 use crate::metrics::JobMetricsRegistry;
 use crate::queue::{JobDispatcher, JobExecutorDeps, JobWorkerPool};
 use crate::tasks::{PgRedisJobMaintenanceStore, ScheduledTasks};
@@ -147,14 +147,20 @@ pub async fn build_cron_scheduler(tasks: Arc<ScheduledTasks>) -> anyhow::Result<
             .await?;
     }
 
-    // 1. check:order — every minute
+    // 1. check:order — every minute (strict `onOneServer()` per minute slot)
     {
         let t = Arc::clone(&tasks);
         sched
             .add(Job::new_async("0 * * * * *", move |_id, _l| {
                 let t = Arc::clone(&t);
                 Box::pin(async move {
-                    if let Err(err) = t.run_check_order(Utc::now()).await {
+                    let now = Utc::now();
+                    let slot = format!("slot:job:check_order:{}", now.timestamp() / 60);
+                    if let Err(err) = run_once_per_slot(t.lock(), &slot, 55, || async {
+                        t.run_check_order(now).await
+                    })
+                    .await
+                    {
                         error!(error = %err, "check:order failed");
                     }
                 })
@@ -169,7 +175,13 @@ pub async fn build_cron_scheduler(tasks: Arc<ScheduledTasks>) -> anyhow::Result<
             .add(Job::new_async("0 * * * * *", move |_id, _l| {
                 let t = Arc::clone(&t);
                 Box::pin(async move {
-                    if let Err(err) = t.run_check_commission(Utc::now()).await {
+                    let now = Utc::now();
+                    let slot = format!("slot:job:check_commission:{}", now.timestamp() / 60);
+                    if let Err(err) = run_once_per_slot(t.lock(), &slot, 55, || async {
+                        t.run_check_commission(now).await
+                    })
+                    .await
+                    {
                         error!(error = %err, "check:commission failed");
                     }
                 })
@@ -184,7 +196,13 @@ pub async fn build_cron_scheduler(tasks: Arc<ScheduledTasks>) -> anyhow::Result<
             .add(Job::new_async("0 * * * * *", move |_id, _l| {
                 let t = Arc::clone(&t);
                 Box::pin(async move {
-                    if let Err(err) = t.run_check_ticket(Utc::now()).await {
+                    let now = Utc::now();
+                    let slot = format!("slot:job:check_ticket:{}", now.timestamp() / 60);
+                    if let Err(err) = run_once_per_slot(t.lock(), &slot, 55, || async {
+                        t.run_check_ticket(now).await
+                    })
+                    .await
+                    {
                         error!(error = %err, "check:ticket failed");
                     }
                 })
@@ -199,7 +217,13 @@ pub async fn build_cron_scheduler(tasks: Arc<ScheduledTasks>) -> anyhow::Result<
             .add(Job::new_async("0 * * * * *", move |_id, _l| {
                 let t = Arc::clone(&t);
                 Box::pin(async move {
-                    if let Err(err) = t.run_check_traffic_exceeded().await {
+                    let now = Utc::now();
+                    let slot = format!("slot:job:check_traffic_exceeded:{}", now.timestamp() / 60);
+                    if let Err(err) = run_once_per_slot(t.lock(), &slot, 55, || async {
+                        t.run_check_traffic_exceeded().await
+                    })
+                    .await
+                    {
                         error!(error = %err, "check:traffic-exceeded failed");
                     }
                 })
@@ -214,7 +238,13 @@ pub async fn build_cron_scheduler(tasks: Arc<ScheduledTasks>) -> anyhow::Result<
             .add(Job::new_async("0 * * * * *", move |_id, _l| {
                 let t = Arc::clone(&t);
                 Box::pin(async move {
-                    if let Err(err) = t.run_reset_traffic(Utc::now()).await {
+                    let now = Utc::now();
+                    let slot = format!("slot:job:reset_traffic:{}", now.timestamp() / 60);
+                    if let Err(err) = run_once_per_slot(t.lock(), &slot, 55, || async {
+                        t.run_reset_traffic(now).await
+                    })
+                    .await
+                    {
                         error!(error = %err, "reset:traffic failed");
                     }
                 })
@@ -229,7 +259,13 @@ pub async fn build_cron_scheduler(tasks: Arc<ScheduledTasks>) -> anyhow::Result<
             .add(Job::new_async("0 */5 * * * *", move |_id, _l| {
                 let t = Arc::clone(&t);
                 Box::pin(async move {
-                    if let Err(err) = t.run_cleanup_online_status(Utc::now()).await {
+                    let now = Utc::now();
+                    let slot = format!("slot:job:cleanup_online_status:{}", now.timestamp() / 300);
+                    if let Err(err) = run_once_per_slot(t.lock(), &slot, 280, || async {
+                        t.run_cleanup_online_status(now).await
+                    })
+                    .await
+                    {
                         error!(error = %err, "cleanup:online-status failed");
                     }
                 })
@@ -244,7 +280,13 @@ pub async fn build_cron_scheduler(tasks: Arc<ScheduledTasks>) -> anyhow::Result<
             .add(Job::new_async("0 10 0 * * *", move |_id, _l| {
                 let t = Arc::clone(&t);
                 Box::pin(async move {
-                    if let Err(err) = t.run_daily_statistics(Utc::now()).await {
+                    let now = Utc::now();
+                    let slot = format!("slot:job:daily_statistics:{}", now.format("%Y-%m-%d"));
+                    if let Err(err) = run_once_per_slot(t.lock(), &slot, 3600, || async {
+                        t.run_daily_statistics(now).await
+                    })
+                    .await
+                    {
                         error!(error = %err, "xboard:statistics failed");
                     }
                 })
@@ -259,7 +301,13 @@ pub async fn build_cron_scheduler(tasks: Arc<ScheduledTasks>) -> anyhow::Result<
             .add(Job::new_async("0 30 11 * * *", move |_id, _l| {
                 let t = Arc::clone(&t);
                 Box::pin(async move {
-                    if let Err(err) = t.run_send_remind(Utc::now()).await {
+                    let now = Utc::now();
+                    let slot = format!("slot:job:send_remind:{}", now.format("%Y-%m-%d"));
+                    if let Err(err) = run_once_per_slot(t.lock(), &slot, 3600, || async {
+                        t.run_send_remind(now).await
+                    })
+                    .await
+                    {
                         error!(error = %err, "send:remindMail failed");
                     }
                 })
@@ -274,7 +322,13 @@ pub async fn build_cron_scheduler(tasks: Arc<ScheduledTasks>) -> anyhow::Result<
             .add(Job::new_async("0 0 0 * * *", move |_id, _l| {
                 let t = Arc::clone(&t);
                 Box::pin(async move {
-                    if let Err(err) = t.run_reset_log(Utc::now()).await {
+                    let now = Utc::now();
+                    let slot = format!("slot:job:reset_log:{}", now.format("%Y-%m-%d"));
+                    if let Err(err) = run_once_per_slot(t.lock(), &slot, 3600, || async {
+                        t.run_reset_log(now).await
+                    })
+                    .await
+                    {
                         error!(error = %err, "reset:log failed");
                     }
                 })
@@ -289,7 +343,13 @@ pub async fn build_cron_scheduler(tasks: Arc<ScheduledTasks>) -> anyhow::Result<
             .add(Job::new_async("0 */5 * * * *", move |_id, _l| {
                 let t = Arc::clone(&t);
                 Box::pin(async move {
-                    if let Err(err) = t.run_check_server(Utc::now()).await {
+                    let now = Utc::now();
+                    let slot = format!("slot:job:check_server:{}", now.timestamp() / 300);
+                    if let Err(err) = run_once_per_slot(t.lock(), &slot, 280, || async {
+                        t.run_check_server(now).await
+                    })
+                    .await
+                    {
                         error!(error = %err, "check:server failed");
                     }
                 })
@@ -1416,5 +1476,103 @@ mod tests {
         }
         received_ids.sort_unstable();
         assert_eq!(received_ids, vec![10, 600, 1_249]);
+    }
+
+    #[tokio::test]
+    async fn send_email_job_propagates_smtp_failure_for_retry_and_dead_letter() {
+        struct FailingMailTransport;
+        impl MailTransport for FailingMailTransport {
+            fn send_html<'a>(
+                &'a self,
+                _to_email: &'a str,
+                _subject: &'a str,
+                _html_body: &'a str,
+            ) -> BoxFuture<'a, Result<(), String>> {
+                Box::pin(async { Err("451 temporary SMTP failure".to_string()) })
+            }
+        }
+
+        let (_tasks, _lock, _maint, _mail_tx, _tg_tx, _stat, _registry, metrics, mut deps) =
+            build_harness();
+        deps.mail = MailService::new(
+            Arc::new(MockMailStore),
+            Arc::new(FailingMailTransport),
+        );
+
+        let mail_job = AsyncJob::SendEmail(xboard_core::services::mail::SendMailRequest {
+            email: "fail@example.com".into(),
+            subject: "Retry Check".into(),
+            template_name: "notify".into(),
+            template_vars: HashMap::from([("content".into(), "hello".into())]),
+        });
+
+        let err = deps
+            .execute(&mail_job)
+            .await
+            .expect_err("SMTP delivery errors MUST bubble up as Err so async queue retries");
+        assert!(format!("{err:?}").contains("451 temporary SMTP failure"));
+
+        // Running through JobDispatcher must record a failed job after retries exhaust
+        let (dispatcher, pool) = JobDispatcher::spawn(deps, Arc::clone(&metrics), 8, 1, 1);
+        dispatcher.dispatch(mail_job).await.unwrap();
+        drop(dispatcher);
+        pool.join_all().await;
+
+        assert_eq!(
+            metrics
+                .failed_jobs(&FailedJobsQuery::default())
+                .await
+                .total,
+            1,
+            "exhausted SendEmail job must be recorded as failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_once_per_slot_skips_sibling_replicas_on_ok_and_releases_on_err() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use crate::lock::run_once_per_slot;
+
+        let lock: Arc<dyn DistributedLock> = Arc::new(InMemoryDistributedLock::default());
+        let runs = Arc::new(AtomicUsize::new(0));
+
+        // 1. Replica A runs slot -> succeeds and retains lease for remainder of slot
+        let r1 = {
+            let runs = Arc::clone(&runs);
+            run_once_per_slot(&lock, "slot:job:test:100", 55, move || async move {
+                runs.fetch_add(1, Ordering::SeqCst);
+                Ok::<u32, AppError>(42)
+            })
+            .await
+            .unwrap()
+        };
+        assert_eq!(r1, Some(42));
+
+        // 2. Replica B fires in the exact same slot -> skips cleanly without running work
+        let r2 = {
+            let runs = Arc::clone(&runs);
+            run_once_per_slot(&lock, "slot:job:test:100", 55, move || async move {
+                runs.fetch_add(1, Ordering::SeqCst);
+                Ok::<u32, AppError>(43)
+            })
+            .await
+            .unwrap()
+        };
+        assert_eq!(r2, None);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        // 3. On Err, the slot lease is released immediately so a sibling replica can recover
+        let err_res = run_once_per_slot(&lock, "slot:job:test:101", 55, || async {
+            Err::<u32, AppError>(AppError::Internal(anyhow::anyhow!("transient failure")))
+        })
+        .await;
+        assert!(err_res.is_err());
+
+        let recovered = run_once_per_slot(&lock, "slot:job:test:101", 55, || async {
+            Ok::<u32, AppError>(99)
+        })
+        .await
+        .unwrap();
+        assert_eq!(recovered, Some(99));
     }
 }

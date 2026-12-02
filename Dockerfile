@@ -12,7 +12,7 @@ WORKDIR /build
 COPY openapi.json ./openapi.json
 
 # Build web-user
-COPY web-user/package.json web-user/pnpm-lock.yaml web-user/pnpm-workspace.yaml ./web-user/
+COPY web-user/package.json web-user/pnpm-lock.yaml web-user/pnpm-workspace.yaml web-user/.pnpmfile.cjs ./web-user/
 RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store \
     cd web-user && pnpm install --frozen-lockfile
 COPY web-user/ ./web-user/
@@ -21,7 +21,7 @@ RUN cd web-user && pnpm run gen:api && pnpm build \
        -exec sh -c 'for f; do gzip -9 -c "$f" > "$f.gz"; done' _ {} +
 
 # Build web-admin
-COPY web-admin/package.json web-admin/pnpm-lock.yaml web-admin/pnpm-workspace.yaml ./web-admin/
+COPY web-admin/package.json web-admin/pnpm-lock.yaml web-admin/pnpm-workspace.yaml web-admin/.pnpmfile.cjs ./web-admin/
 RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store \
     cd web-admin && pnpm install --frozen-lockfile
 COPY web-admin/ ./web-admin/

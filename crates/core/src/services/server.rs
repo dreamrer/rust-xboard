@@ -204,7 +204,103 @@ pub fn normalize_vless_server_flow(val: Option<&Value>) -> Value {
     }
 }
 
-fn build_uniproxy_reality_settings(val: Option<&Value>) -> Value {
+/// Selects how `tls_settings.dest` is formatted in REALITY node configs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RealityDestFormat {
+    /// `V2bX` / legacy `UniProxy` V1 wire format: host-only `dest` (preserving `[ipv6]` brackets)
+    /// plus string `server_port`, because `V2bX` always concatenates `dest + ":" + server_port`.
+    SplitHostAndPort,
+    /// `Xboard-Node` V2 / WebSocket wire format: combined `dest` (`host:port` / `[ipv6]:port`)
+    /// plus string `server_port`, because `Xboard-Node v1.13` Xray builder reads `tls_settings.dest`
+    /// directly and falls back to `server_name:443` when `dest` is omitted.
+    CombinedHostPort,
+}
+
+impl RealityDestFormat {
+    fn cache_discriminant(self) -> u8 {
+        match self {
+            Self::SplitHostAndPort => 0,
+            Self::CombinedHostPort => 1,
+        }
+    }
+}
+
+fn format_reality_host(raw_host: &str) -> String {
+    let trimmed = raw_host.trim();
+    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        return trimmed.to_string();
+    }
+    if trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{trimmed}]")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn strip_ipv6_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+/// Splits a REALITY target into `(host_with_ipv6_brackets, Option<port>)`.
+/// Preserves `[...]` around IPv6 addresses so downstream `fmt.Sprintf("%s:%s", dest, port)`
+/// in `V2bX` and `dest` in `Xboard-Node` remain valid IPv6 socket addresses.
+fn split_host_and_port(raw: &str) -> (String, Option<u16>) {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix('[')
+        && let Some((host_inside, after)) = rest.split_once(']')
+    {
+        let bracketed = format!("[{}]", host_inside.trim());
+        if let Some(port_str) = after.strip_prefix(':')
+            && let Ok(port) = port_str.parse::<u16>()
+            && port > 0
+        {
+            return (bracketed, Some(port));
+        }
+        return (bracketed, None);
+    }
+    if let Some((host, port_str)) = s.rsplit_once(':')
+        && !host.contains(':')
+        && !host.is_empty()
+        && let Ok(port) = port_str.parse::<u16>()
+        && port > 0
+    {
+        return (host.trim().to_string(), Some(port));
+    }
+    (format_reality_host(s), None)
+}
+
+/// Parses an Xray VLESS `decryption` string (`mlkem768x25519plus.<mode>.<ticket>.[<padding>.]<private_key>`)
+/// into the structured `("mlkem768x25519plus", encryption_settings)` pair expected by `V2bX`.
+fn parse_vless_v2bx_encryption(decryption: &str) -> Option<(String, Value)> {
+    let parts: Vec<&str> = decryption.trim().split('.').collect();
+    if parts.len() < 4 || parts[0] != "mlkem768x25519plus" {
+        return None;
+    }
+    let mode = parts[1];
+    let ticket = parts[2];
+    let private_key = parts[parts.len() - 1];
+    if mode.is_empty() || ticket.is_empty() || private_key.is_empty() {
+        return None;
+    }
+    let server_padding = if parts.len() > 4 {
+        parts[3..parts.len() - 1].join(".")
+    } else {
+        String::new()
+    };
+    Some((
+        "mlkem768x25519plus".to_string(),
+        json!({
+            "mode": mode,
+            "ticket": ticket,
+            "server_padding": server_padding,
+            "private_key": private_key,
+        }),
+    ))
+}
+
+fn build_uniproxy_reality_settings(val: Option<&Value>, dest_format: RealityDestFormat) -> Value {
     let Some(Value::Object(map)) = val else {
         return Value::Null;
     };
@@ -222,23 +318,97 @@ fn build_uniproxy_reality_settings(val: Option<&Value>) -> Value {
     {
         out.insert("mldsa65Seed".to_string(), Value::String(seed));
     }
-    let has_dest = out
+
+    let explicit_port = out
+        .get("server_port")
+        .map(|v| json_int(Some(v), 0))
+        .filter(|&p| (1..=65535).contains(&p));
+    let mut resolved_port = explicit_port.unwrap_or(443);
+
+    let server_name = out
+        .get("server_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let mut resolved_dest_host: Option<String> = None;
+    if let Some(dest_raw) = out
         .get("dest")
         .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty());
-    if !has_dest
-        && let Some(sn) = out
-            .get("server_name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
+        .map(ToOwned::to_owned)
     {
-        let port = json_int(out.get("server_port"), 443);
-        if (1..=65535).contains(&port) {
-            out.insert("dest".to_string(), Value::String(format!("{sn}:{port}")));
+        let trimmed = dest_raw.trim();
+        if !trimmed.is_empty() {
+            let (dest_host, dest_port) = split_host_and_port(trimmed);
+            // An explicit `:port` embedded inside `dest` (e.g. legacy `"example.com:8443"`
+            // re-saved with UI default `server_port: 443`) must not be silently overwritten.
+            if let Some(p) = dest_port {
+                resolved_port = i64::from(p);
+            }
+            if !dest_host.is_empty() {
+                resolved_dest_host = Some(dest_host);
+            }
         }
     }
+
+    match dest_format {
+        RealityDestFormat::SplitHostAndPort => {
+            // `V2bX` concatenates `dest + ":" + server_port` (defaulting `dest` to `server_name`).
+            // Keep `dest` host-only with IPv6 `[...]` brackets preserved, and omit redundant `dest`
+            // when it matches `server_name`.
+            match resolved_dest_host {
+                Some(ref host)
+                    if server_name.as_deref().is_some_and(|sn| {
+                        strip_ipv6_brackets(sn).eq_ignore_ascii_case(strip_ipv6_brackets(host))
+                    }) =>
+                {
+                    out.remove("dest");
+                }
+                Some(host) => {
+                    out.insert("dest".to_string(), Value::String(host));
+                }
+                None => {
+                    out.remove("dest");
+                }
+            }
+        }
+        RealityDestFormat::CombinedHostPort => {
+            // `Xboard-Node v1.13` reads `tls_settings.dest` directly for Xray and ignores
+            // `server_port` (hardcoding `:443` if `dest` is missing). Always emit `host:port`
+            // (with `[ipv6]:port` brackets) so non-443 ports and IPv6 targets are preserved.
+            let target_host = resolved_dest_host
+                .or_else(|| server_name.as_deref().map(format_reality_host));
+            if let Some(host) = target_host {
+                out.insert(
+                    "dest".to_string(),
+                    Value::String(format!("{host}:{resolved_port}")),
+                );
+            } else {
+                out.remove("dest");
+            }
+        }
+    }
+
+    out.insert(
+        "server_port".to_string(),
+        Value::String(resolved_port.to_string()),
+    );
+
+    // `V2bX` unmarshals `TlsSettings.Xver` with `json:"xver,string"` (uint64 encoded as JSON string).
+    if let Some(xver_val) = out.get("xver").cloned() {
+        let parsed_xver = match &xver_val {
+            Value::Number(n) => n.as_u64(),
+            Value::String(s) => s.trim().parse::<u64>().ok(),
+            _ => None,
+        };
+        if let Some(v) = parsed_xver {
+            out.insert("xver".to_string(), Value::String(v.to_string()));
+        } else {
+            out.remove("xver");
+        }
+    }
+
     Value::Object(out)
 }
 
@@ -280,7 +450,20 @@ fn default_anytls_padding_scheme() -> Value {
 
 /// Pure function building the exact `UniProxy` node configuration JSON object
 /// across all 11 supported protocols (`App\Services\ServerService::buildNodeConfig`).
+/// Defaults to [`RealityDestFormat::CombinedHostPort`] (`Xboard-Node` / V2 / WS compatible);
+/// call [`build_node_config_json_with_format`] with [`RealityDestFormat::SplitHostAndPort`]
+/// for `V2bX` V1 HTTP endpoints.
 pub fn build_node_config_json(node: &Server, routes: &[NodeRouteItem]) -> Map<String, Value> {
+    build_node_config_json_with_format(node, routes, RealityDestFormat::CombinedHostPort)
+}
+
+/// Pure function building the `UniProxy` node configuration JSON object with an explicit
+/// [`RealityDestFormat`] for `tls_settings.dest`.
+pub fn build_node_config_json_with_format(
+    node: &Server,
+    routes: &[NodeRouteItem],
+    reality_dest_format: RealityDestFormat,
+) -> Map<String, Value> {
     let ps = &node.protocol_settings.0;
     let node_type = node.server_type.as_str();
 
@@ -288,10 +471,19 @@ pub fn build_node_config_json(node: &Server, routes: &[NodeRouteItem]) -> Map<St
     cfg.insert("protocol".to_string(), json!(node_type));
     cfg.insert("listen_ip".to_string(), json!("0.0.0.0"));
     cfg.insert("server_port".to_string(), json!(node.server_port));
-    cfg.insert(
-        "network".to_string(),
-        ps.get("network").cloned().unwrap_or(Value::Null),
-    );
+    let network = match ps
+        .get("network")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(net) => Value::String(net.to_string()),
+        None if matches!(node_type, "vmess" | "vless" | "trojan") => {
+            Value::String("tcp".to_string())
+        }
+        None => ps.get("network").cloned().unwrap_or(Value::Null),
+    };
+    cfg.insert("network".to_string(), network);
     let mut network_settings = non_empty_value(ps.get("network_settings"));
     if let Value::Object(ref mut ns_map) = network_settings
         && let Some(extra_val) = ns_map.get("extra")
@@ -360,7 +552,7 @@ pub fn build_node_config_json(node: &Server, routes: &[NodeRouteItem]) -> Map<St
                     .unwrap_or(Value::Null)
             };
             let tls_settings = if tls == 2 {
-                build_uniproxy_reality_settings(ps.get("reality_settings"))
+                build_uniproxy_reality_settings(ps.get("reality_settings"), reality_dest_format)
             } else {
                 ps.get("tls_settings").cloned().unwrap_or(Value::Null)
             };
@@ -375,18 +567,23 @@ pub fn build_node_config_json(node: &Server, routes: &[NodeRouteItem]) -> Map<St
         }
         "vless" => {
             let tls = json_int(ps.get("tls"), 0);
-            let decryption = if json_bool(ps.pointer("/encryption/enabled"), false) {
+            let decryption_str = if json_bool(ps.pointer("/encryption/enabled"), false) {
                 ps.pointer("/encryption/decryption")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(|s| Value::String(s.to_string()))
-                    .unwrap_or(Value::Null)
+                    .map(ToOwned::to_owned)
             } else {
-                Value::Null
+                None
             };
+            let decryption = decryption_str
+                .as_deref()
+                .map(|s| Value::String(s.to_string()))
+                .unwrap_or(Value::Null);
             let tls_settings = match tls {
-                2 => build_uniproxy_reality_settings(ps.get("reality_settings")),
+                2 => {
+                    build_uniproxy_reality_settings(ps.get("reality_settings"), reality_dest_format)
+                }
                 1 => ps.get("tls_settings").cloned().unwrap_or(Value::Null),
                 _ => Value::Null,
             };
@@ -396,6 +593,12 @@ pub fn build_node_config_json(node: &Server, routes: &[NodeRouteItem]) -> Map<St
                 normalize_vless_server_flow(ps.get("flow")),
             );
             cfg.insert("decryption".to_string(), decryption);
+            if let Some(ref dec_str) = decryption_str
+                && let Some((enc_method, enc_settings)) = parse_vless_v2bx_encryption(dec_str)
+            {
+                cfg.insert("encryption".to_string(), Value::String(enc_method));
+                cfg.insert("encryption_settings".to_string(), enc_settings);
+            }
             cfg.insert("tls_settings".to_string(), tls_settings);
             cfg.insert(
                 "multiplex".to_string(),
@@ -443,6 +646,15 @@ pub fn build_node_config_json(node: &Server, routes: &[NodeRouteItem]) -> Map<St
                         ps.pointer("/obfs/password")
                             .cloned()
                             .unwrap_or(Value::Null),
+                    );
+                    let ignore_client_bw = json_bool(
+                        ps.get("ignore_client_bandwidth")
+                            .or_else(|| ps.pointer("/bandwidth/ignore_client_bandwidth")),
+                        false,
+                    );
+                    cfg.insert(
+                        "ignore_client_bandwidth".to_string(),
+                        json!(ignore_client_bw),
                     );
                 }
                 _ => {}
@@ -1212,8 +1424,8 @@ impl ServerNodeStore for PgRedisServerNodeStore {
             //    Clearing any existing lease ensures newly arrived traffic triggers a fresh sweep.
             sqlx::query(
                 r#"
-                INSERT INTO v2_traffic_pending_check (user_id, enqueued_at, locked_at, lease_token)
-                SELECT DISTINCT uid, NOW(), NULL, NULL
+                INSERT INTO v2_traffic_pending_check (user_id, enqueued_at)
+                SELECT DISTINCT uid, NOW()
                 FROM UNNEST($1::bigint[]) AS uid
                 ON CONFLICT (user_id) DO UPDATE
                     SET enqueued_at = NOW(),
@@ -1328,7 +1540,7 @@ pub struct CachedJsonPayload {
     pub sha1_hex: String,
 }
 
-type NodeConfigCacheKey = (u64, i64, i64, i64, i64, i64);
+type NodeConfigCacheKey = (u64, i64, i64, i64, i64, i64, u8);
 type GroupUsersCacheKey = (u64, Vec<i64>);
 
 #[derive(Default)]
@@ -1465,6 +1677,20 @@ impl ServerNodeService {
         &self,
         node: &Server,
     ) -> AppResult<Arc<CachedJsonPayload>> {
+        self.get_cached_http_node_config_json_with_format(
+            node,
+            RealityDestFormat::CombinedHostPort,
+        )
+        .await
+    }
+
+    /// Returns a version-cached pre-serialized `/UniProxy/config` JSON payload and SHA-1 ETag
+    /// formatted for either `V2bX` (`SplitHostAndPort`) or `Xboard-Node` (`CombinedHostPort`).
+    pub async fn get_cached_http_node_config_json_with_format(
+        &self,
+        node: &Server,
+        reality_dest_format: RealityDestFormat,
+    ) -> AppResult<Arc<CachedJsonPayload>> {
         let push_interval = self.settings.get_i64("server_push_interval", 60).await?;
         let pull_interval = self.settings.get_i64("server_pull_interval", 60).await?;
         let cache_key: NodeConfigCacheKey = (
@@ -1474,13 +1700,15 @@ impl ServerNodeService {
             node.updated_at.timestamp(),
             push_interval,
             pull_interval,
+            reality_dest_format.cache_discriminant(),
         );
         let node_clone = node.clone();
         let store = Arc::clone(&self.store);
         self.config_payload_cache
             .try_get_with(cache_key, async move {
                 let routes = store.fetch_routes(&node_clone.route_ids.0).await?;
-                let mut cfg = build_node_config_json(&node_clone, &routes);
+                let mut cfg =
+                    build_node_config_json_with_format(&node_clone, &routes, reality_dest_format);
                 cfg.insert(
                     "base_config".to_string(),
                     json!({
@@ -1917,8 +2145,10 @@ impl ServerNodeService {
     }
 
     /// Pushes `sync.config` + `sync.users` to a newly connected WS node (`NodeEventHandlers::pushFullSync`).
+    /// Includes `base_config` so the WS config hash matches HTTP `GET /api/v2/server/config` identically
+    /// and does not trigger a spurious kernel restart immediately after WS connect.
     pub async fn push_full_sync(&self, node: &Server) -> AppResult<()> {
-        let config = self.build_raw_node_config(node).await?;
+        let config = self.build_http_node_config(node).await?;
         self.registry
             .send_to_node(node.id, "sync.config", json!({ "config": config }));
 
@@ -1931,7 +2161,7 @@ impl ServerNodeService {
     /// Backpressured variant of `push_full_sync` used during initial WS handshake after the writer
     /// task is already running, preventing frame drops on multi-node machines.
     pub async fn push_full_sync_async(&self, node: &Server) -> AppResult<bool> {
-        let config = self.build_raw_node_config(node).await?;
+        let config = self.build_http_node_config(node).await?;
         if !self
             .registry
             .send_to_node_async(node.id, "sync.config", json!({ "config": config }))
@@ -2442,8 +2672,25 @@ mod tests {
         // Xray-core v26.11.9 VLESS inbound rejects `-udp443`; server config MUST normalize to `xtls-rprx-vision`
         assert_eq!(cfg["flow"], "xtls-rprx-vision");
         assert_eq!(cfg["decryption"], "mlkem768x25519plus.native.600s.serverPriv");
+        // V2bX reads structured `encryption` + `encryption_settings` alongside `decryption`
+        assert_eq!(cfg["encryption"], "mlkem768x25519plus");
+        assert_eq!(cfg["encryption_settings"]["mode"], "native");
+        assert_eq!(cfg["encryption_settings"]["ticket"], "600s");
+        assert_eq!(cfg["encryption_settings"]["server_padding"], "");
+        assert_eq!(cfg["encryption_settings"]["private_key"], "serverPriv");
         assert_eq!(cfg["tls"], 2);
+        // Default (`CombinedHostPort`, used by Xboard-Node V2 & WS) preserves `host:port`
         assert_eq!(cfg["tls_settings"]["dest"], "www.microsoft.com:443");
+        assert_eq!(cfg["tls_settings"]["server_name"], "www.microsoft.com");
+        assert_eq!(cfg["tls_settings"]["server_port"], "443");
+        // `SplitHostAndPort` (used by V2bX V1 HTTP) keeps `server_port` string and omits redundant `dest`
+        let v2bx_cfg = build_node_config_json_with_format(
+            &node,
+            &[],
+            RealityDestFormat::SplitHostAndPort,
+        );
+        assert!(v2bx_cfg["tls_settings"].get("dest").is_none());
+        assert_eq!(v2bx_cfg["tls_settings"]["server_port"], "443");
         assert_eq!(cfg["tls_settings"]["mldsa65Seed"], "seed_mldsa65_priv");
         assert_eq!(cfg["tls_settings"]["mldsa65Verify"], "verify_mldsa65_pub");
         assert_eq!(cfg["finalmask"]["tcp"][0]["type"], "fragment");
@@ -2470,7 +2717,8 @@ mod tests {
         assert!(malformed_cfg["networkSettings"].get("extra").is_none());
         assert_eq!(malformed_cfg["tls_settings"], Value::Null);
 
-        // Trojan Reality falls back to `reality_settings.server_name` and forwards `finalmask`
+        // Trojan Reality preserves custom target port `8443` in `CombinedHostPort` (Xboard-Node)
+        // AND string `server_port: "8443"` in `SplitHostAndPort` (V2bX)
         let trojan_node = make_sample_node(
             "trojan",
             json!({
@@ -2490,7 +2738,128 @@ mod tests {
         let tr_cfg = build_node_config_json(&trojan_node, &[]);
         assert_eq!(tr_cfg["server_name"], "reality-trojan.example.com");
         assert_eq!(tr_cfg["tls_settings"]["dest"], "reality-trojan.example.com:8443");
+        assert_eq!(tr_cfg["tls_settings"]["server_port"], "8443");
         assert_eq!(tr_cfg["tls_settings"]["mldsa65Seed"], "tr_seed");
         assert_eq!(tr_cfg["finalmask"]["tcp"][0]["type"], "fragment");
+        let tr_v2bx = build_node_config_json_with_format(
+            &trojan_node,
+            &[],
+            RealityDestFormat::SplitHostAndPort,
+        );
+        assert!(tr_v2bx["tls_settings"].get("dest").is_none());
+        assert_eq!(tr_v2bx["tls_settings"]["server_port"], "8443");
+    }
+
+    #[test]
+    fn v2bx_wire_contract_normalizes_network_reality_dest_xver_and_vless_encryption_padding() {
+        // 1. Default `network` -> "tcp" for vless/vmess/trojan when omitted or empty
+        for proto in ["vless", "vmess", "trojan"] {
+            let cfg = build_node_config_json(&make_sample_node(proto, json!({})), &[]);
+            assert_eq!(cfg["network"], "tcp", "protocol={proto}");
+        }
+
+        // 2. Explicit `dest: "host:port"` with legacy UI-default `server_port: 443` MUST NOT overwrite port `8443`
+        let legacy_node = make_sample_node(
+            "vless",
+            json!({
+                "tls": 2,
+                "reality_settings": {
+                    "server_name": "sni.example.com",
+                    "dest": "198.51.100.10:8443",
+                    "server_port": 443,
+                    "xver": 1,
+                    "private_key": "priv",
+                    "short_id": "abcd"
+                },
+                "encryption": {
+                    "enabled": true,
+                    "decryption": "mlkem768x25519plus.xorpub.600s.100-111-1111.75-0-111.serverPrivKey"
+                }
+            }),
+        );
+        let v2bx_cfg = build_node_config_json_with_format(
+            &legacy_node,
+            &[],
+            RealityDestFormat::SplitHostAndPort,
+        );
+        assert_eq!(v2bx_cfg["network"], "tcp");
+        assert_eq!(v2bx_cfg["tls_settings"]["dest"], "198.51.100.10");
+        assert_eq!(v2bx_cfg["tls_settings"]["server_port"], "8443");
+        assert_eq!(v2bx_cfg["tls_settings"]["xver"], "1");
+        assert_eq!(v2bx_cfg["encryption"], "mlkem768x25519plus");
+        assert_eq!(v2bx_cfg["encryption_settings"]["mode"], "xorpub");
+        assert_eq!(v2bx_cfg["encryption_settings"]["ticket"], "600s");
+        assert_eq!(
+            v2bx_cfg["encryption_settings"]["server_padding"],
+            "100-111-1111.75-0-111"
+        );
+        assert_eq!(v2bx_cfg["encryption_settings"]["private_key"], "serverPrivKey");
+
+        let xboard_cfg = build_node_config_json_with_format(
+            &legacy_node,
+            &[],
+            RealityDestFormat::CombinedHostPort,
+        );
+        assert_eq!(xboard_cfg["tls_settings"]["dest"], "198.51.100.10:8443");
+        assert_eq!(xboard_cfg["tls_settings"]["server_port"], "8443");
+
+        // 3. IPv6 REALITY target preserves `[...]` brackets in BOTH `SplitHostAndPort` (V2bX) and `CombinedHostPort` (Xboard-Node)
+        let ipv6_node = make_sample_node(
+            "vless",
+            json!({
+                "tls": 2,
+                "reality_settings": {
+                    "server_name": "www.microsoft.com",
+                    "dest": "[2001:db8::1]:8443",
+                    "server_port": 443,
+                    "xver": ""
+                }
+            }),
+        );
+        let v2bx_ipv6 = build_node_config_json_with_format(
+            &ipv6_node,
+            &[],
+            RealityDestFormat::SplitHostAndPort,
+        );
+        assert_eq!(v2bx_ipv6["tls_settings"]["dest"], "[2001:db8::1]");
+        assert_eq!(v2bx_ipv6["tls_settings"]["server_port"], "8443");
+        assert!(v2bx_ipv6["tls_settings"].get("xver").is_none());
+
+        let xboard_ipv6 = build_node_config_json_with_format(
+            &ipv6_node,
+            &[],
+            RealityDestFormat::CombinedHostPort,
+        );
+        assert_eq!(xboard_ipv6["tls_settings"]["dest"], "[2001:db8::1]:8443");
+        assert_eq!(xboard_ipv6["tls_settings"]["server_port"], "8443");
+
+        // Bare IPv6 literal without brackets also gets bracketed safely
+        let bare_ipv6 = make_sample_node(
+            "vless",
+            json!({
+                "tls": 2,
+                "reality_settings": {
+                    "server_name": "www.microsoft.com",
+                    "dest": "2001:db8::2",
+                    "server_port": 9443
+                }
+            }),
+        );
+        assert_eq!(
+            build_node_config_json_with_format(
+                &bare_ipv6,
+                &[],
+                RealityDestFormat::SplitHostAndPort
+            )["tls_settings"]["dest"],
+            "[2001:db8::2]"
+        );
+        assert_eq!(
+            build_node_config_json_with_format(
+                &bare_ipv6,
+                &[],
+                RealityDestFormat::CombinedHostPort
+            )["tls_settings"]["dest"],
+            "[2001:db8::2]:9443"
+        );
     }
 }

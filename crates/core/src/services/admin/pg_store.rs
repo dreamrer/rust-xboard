@@ -2981,7 +2981,7 @@ impl AdminStore for PgRedisAdminStore {
 
             let type_rows: Vec<(String, i16, i64)> = sqlx::query_as(
                 r#"
-                SELECT COALESCE(t.name, ''), COALESCE(t."type", 1), COUNT(*)::BIGINT
+                SELECT COALESCE(t.name, ''), COALESCE(t."type", 1::SMALLINT), COUNT(*)::BIGINT
                 FROM v2_gift_card_usage u
                 LEFT JOIN v2_gift_card_template t ON t.id = u.template_id
                 GROUP BY t.id, t.name, t."type"

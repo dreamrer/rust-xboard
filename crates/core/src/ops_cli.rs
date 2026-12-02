@@ -10,7 +10,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::crypto::password::hash_password_argon2;
-use crate::db::run_migrations;
+use crate::db::{create_migration_pg_pool, run_migrations};
 use crate::error::{AppError, AppResult};
 use crate::models::{Server, User, normalize_email};
 use crate::redis_pool::RuntimeRedisCache;
@@ -321,18 +321,37 @@ pub trait OpsCliStore: Send + Sync {
 #[derive(Clone)]
 pub struct PgRedisOpsCliStore {
     db: PgPool,
+    migration_database_url: Option<String>,
     redis: RuntimeRedisCache,
 }
 
 impl PgRedisOpsCliStore {
     pub fn new(db: PgPool, redis: RuntimeRedisCache) -> Self {
-        Self { db, redis }
+        Self {
+            db,
+            migration_database_url: None,
+            redis,
+        }
+    }
+
+    pub fn with_migration_database_url(mut self, url: Option<String>) -> Self {
+        self.migration_database_url = url;
+        self
     }
 }
 
 impl OpsCliStore for PgRedisOpsCliStore {
     fn run_db_migrations(&self) -> BoxFuture<'_, AppResult<()>> {
-        Box::pin(async move { run_migrations(&self.db).await })
+        Box::pin(async move {
+            if let Some(ref migration_url) = self.migration_database_url {
+                let mig_pool = create_migration_pg_pool(migration_url).await?;
+                let mig_res = run_migrations(&mig_pool).await;
+                mig_pool.close().await;
+                mig_res
+            } else {
+                run_migrations(&self.db).await
+            }
+        })
     }
 
     fn upsert_admin_user<'a>(
@@ -840,10 +859,23 @@ impl OpsCliService {
         settings: SettingService,
         telegram: TelegramService,
     ) -> Self {
+        Self::from_pg_redis_with_migrator(db, None, redis, settings, telegram)
+    }
+
+    pub fn from_pg_redis_with_migrator(
+        db: PgPool,
+        migration_database_url: Option<String>,
+        redis: RuntimeRedisCache,
+        settings: SettingService,
+        telegram: TelegramService,
+    ) -> Self {
         Self::new(
             settings,
             telegram,
-            Arc::new(PgRedisOpsCliStore::new(db, redis)),
+            Arc::new(
+                PgRedisOpsCliStore::new(db, redis)
+                    .with_migration_database_url(migration_database_url),
+            ),
         )
     }
 

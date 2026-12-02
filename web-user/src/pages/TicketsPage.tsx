@@ -102,7 +102,7 @@ export function TicketsPage() {
                   <th className="px-4 py-3">#</th>
                   <th className="px-4 py-3">{t('ticket.subject')}</th>
                   <th className="px-4 py-3">{t('ticket.level')}</th>
-                  <th className="px-4 py-3">{t('order.status')}</th>
+                  <th className="px-4 py-3">{t('common.status')}</th>
                   <th className="px-4 py-3">{t('order.createdAt')}</th>
                   <th className="px-4 py-3 text-end">{t('common.actions')}</th>
                 </tr>

@@ -116,8 +116,8 @@ export function NodesPage() {
             <table className="w-full text-start text-sm">
               <thead>
                 <tr className="border-b border-border bg-subtle/45 text-xs font-medium text-secondary">
-                  <th className="px-5 py-3.5">{t('order.status')}</th>
-                  <th className="px-5 py-3.5">{t('nav.nodes')}</th>
+                  <th className="px-5 py-3.5">{t('common.status')}</th>
+                  <th className="px-5 py-3.5">{t('node.name')}</th>
                   <th className="px-5 py-3.5">{t('node.protocol')}</th>
                   <th className="px-5 py-3.5">{t('dash.rate')}</th>
                   <th className="px-5 py-3.5">{t('node.tags')}</th>

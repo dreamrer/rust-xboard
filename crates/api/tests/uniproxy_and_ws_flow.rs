@@ -626,6 +626,11 @@ async fn live_axum_websocket_auth_full_sync_and_cross_node_device_broadcast_work
     assert_eq!(f1["data"]["node_id"], 1);
     assert_eq!(f2["event"], "sync.config");
     assert_eq!(f2["data"]["config"]["protocol"], "vless");
+    assert_eq!(
+        f2["data"]["config"]["base_config"]["push_interval"], 60,
+        "WS sync.config must match HTTP /config base_config so Xboard-Node config hashes stay identical"
+    );
+    assert_eq!(f2["data"]["config"]["base_config"]["pull_interval"], 60);
     assert_eq!(f3["event"], "sync.users");
     assert_eq!(f3["data"]["users"][0]["id"], 101);
 
@@ -642,6 +647,7 @@ async fn live_axum_websocket_auth_full_sync_and_cross_node_device_broadcast_work
     assert_eq!(mf2["event"], "sync.config");
     assert_eq!(mf2["data"]["node_id"], 2); // Multiplexed machine socket carries `node_id`!
     assert_eq!(mf2["data"]["config"]["protocol"], "hysteria");
+    assert_eq!(mf2["data"]["config"]["base_config"]["push_interval"], 60);
     assert_eq!(mf3["event"], "sync.users");
 
     // 3. Node #1 reports active device IP -> Machine #3 receives real-time `sync.devices`!
@@ -935,4 +941,230 @@ async fn cached_uniproxy_pull_etag_invalidation_and_coalesced_ws_broadcast_work(
         rx_peer.try_recv().is_err(),
         "10 rapid triggers inside 120ms window must coalesce into 1 sync.devices broadcast"
     );
+}
+
+#[tokio::test]
+async fn xboard_node_body_auth_inline_alive_and_ipv6_reality_dest_compat() {
+    let (app, backend) = setup_node_router();
+
+    // 1. POST /api/v2/server/handshake authenticates via JSON body (zero query params)
+    let hs_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v2/server/handshake")
+                .header("content-type", "application/json")
+                .header("host", "panel.example.com")
+                .header("x-forwarded-proto", "https")
+                .body(Body::from(
+                    r#"{"machine_id": 3, "token": "machine-3-secret-token"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hs_res.status(), StatusCode::OK);
+    let hs_json: Value =
+        serde_json::from_slice(&to_bytes(hs_res.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(hs_json["websocket"]["enabled"], true);
+
+    // 2. POST /api/v2/server/report authenticates via JSON body + deduplicates `batch_id`
+    let report_body = json!({
+        "token": "secret-node-token-2026",
+        "node_id": 1,
+        "node_type": "vless",
+        "batch_id": "v2-body-auth-batch-1",
+        "traffic": { "101": [200, 400] },
+        "alive": { "101": ["198.51.100.88:55555"] }
+    })
+    .to_string();
+    for _ in 0..2 {
+        let rep = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/server/report")
+                    .header("content-type", "application/json")
+                    .body(Body::from(report_body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep.status(), StatusCode::OK);
+    }
+    {
+        let users = backend.users.lock().await;
+        // 1.5x multiplier applied exactly once: [300, 600]
+        assert_eq!(users[0].1, 300);
+        assert_eq!(users[0].2, 600);
+    }
+
+    // 3. POST /api/v1/server/UniProxy/alive accepts Xboard-Node inline auth metadata in JSON body
+    let alive_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/server/UniProxy/alive")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"token":"secret-node-token-2026","node_id":1,"node_type":"vless","101":["203.0.113.55:443"]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(alive_res.status(), StatusCode::OK);
+
+    let alivelist_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/server/UniProxy/alivelist?token=secret-node-token-2026&node_id=1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let alivelist_json: Value = serde_json::from_slice(
+        &to_bytes(alivelist_res.into_body(), 65536).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(alivelist_json["alive"]["101"], 1);
+
+    // 4. IPv6 REALITY dest formatting differentiates V2bX (`go-resty`) vs Xboard-Node V1 vs V2
+    let now = Utc::now();
+    let ipv6_node = Server {
+        id: 77,
+        server_type: "vless".to_string(),
+        code: Some("ipv6-reality".to_string()),
+        parent_id: None,
+        machine_id: None,
+        group_ids: Json(vec![json!(1)]),
+        route_ids: Json(vec![]),
+        name: "IPv6 REALITY".to_string(),
+        rate_bps: 10_000,
+        rate_time_enable: false,
+        rate_time_ranges: None,
+        transfer_enable: None,
+        u: 0,
+        d: 0,
+        tags: Json(vec![]),
+        excludes: None,
+        ips: None,
+        host: "ipv6.example.com".to_string(),
+        port: "443".to_string(),
+        server_port: 443,
+        protocol_settings: Json(json!({
+            "tls": 2,
+            "flow": "xtls-rprx-vision-udp443",
+            "reality_settings": {
+                "dest": "[2001:db8::1]:8443",
+                "server_port": "8443",
+                "server_name": "www.microsoft.com",
+                "public_key": "pub_v6",
+                "private_key": "priv_v6",
+                "short_id": "abcd"
+            }
+        })),
+        custom_outbounds: None,
+        custom_routes: None,
+        cert_config: None,
+        show: true,
+        enabled: Some(true),
+        sort: Some(1),
+        config_version: 1,
+        created_at: now,
+        updated_at: now,
+    };
+
+    let v6_backend = Arc::new(NodeTestBackend {
+        settings_db: Mutex::new(HashMap::new()),
+        settings_cache: Mutex::new(None),
+        kv_cache: DashMap::new(),
+        servers: vec![ipv6_node],
+        machines: vec![],
+        routes: vec![],
+        users: Mutex::new(vec![]),
+        server_traffic: DashMap::new(),
+        traffic_dedup: DashMap::new(),
+        fetch_users_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let settings = SettingService::with_store(v6_backend.clone(), Duration::from_secs(60));
+    let jwt = JwtManager::new("node-integration-jwt-secret-key!", 3600).unwrap();
+    let auth = AuthService::new(v6_backend.clone(), jwt);
+    let devices = DeviceStateService::new(Arc::new(InMemoryDeviceStore::default()));
+    let registry = NodeRegistry::new();
+    let server_node = ServerNodeService::new(settings, devices, registry, v6_backend);
+    let v6_app = build_router(AppState::from_auth_only(auth).with_server_node(server_node));
+
+    // V2bX (`go-resty`) receives split bracketed IPv6 host + server_port + stripped server flow
+    let v2bx_res = v6_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/server/UniProxy/config?token=secret-node-token-2026&node_id=77&node_type=vless")
+                .header("user-agent", "go-resty/2.16.5 (https://github.com/go-resty/resty)")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let v2bx_etag = v2bx_res
+        .headers()
+        .get("etag")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let v2bx_json: Value =
+        serde_json::from_slice(&to_bytes(v2bx_res.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(v2bx_json["tls_settings"]["dest"], "[2001:db8::1]");
+    assert_eq!(v2bx_json["tls_settings"]["server_port"], "8443");
+    assert_eq!(v2bx_json["flow"], "xtls-rprx-vision");
+
+    // Xboard-Node V1 (`Content-Type` + `Accept: application/json`) receives combined `[host]:port`
+    let xbn_res = v6_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/server/UniProxy/config?token=secret-node-token-2026&node_id=77&node_type=vless")
+                .header("content-type", "application/json")
+                .header("accept", "application/json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let xbn_etag = xbn_res
+        .headers()
+        .get("etag")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let xbn_json: Value =
+        serde_json::from_slice(&to_bytes(xbn_res.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(xbn_json["tls_settings"]["dest"], "[2001:db8::1]:8443");
+    assert_eq!(xbn_json["tls_settings"]["server_port"], "8443");
+    assert_ne!(
+        v2bx_etag, xbn_etag,
+        "V2bX and Xboard-Node config cache entries must not collide on ETag"
+    );
+
+    // V2 `/api/v2/server/config` always uses combined `[host]:port`
+    let v2_res = v6_app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v2/server/config?token=secret-node-token-2026&node_id=77&node_type=vless")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let v2_json: Value =
+        serde_json::from_slice(&to_bytes(v2_res.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(v2_json["tls_settings"]["dest"], "[2001:db8::1]:8443");
 }

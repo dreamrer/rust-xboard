@@ -5,8 +5,9 @@ use serde_json::{Map, Value, json};
 use crate::helpers::{
     b64_std, b64_url_nopad, build_query_rfc1738, extract_alpn, extract_finalmask_json,
     extract_reality_mldsa65_verify, extract_reality_spider_x, extract_vless_encryption,
-    extract_xhttp_extra, extract_xhttp_host, first_str, get_tls_fingerprint, json_bool, json_i64,
-    json_str, raw_urlencode, string_vec, subscription_userinfo_value, wrap_ipv6,
+    extract_xhttp_extra, extract_xhttp_host, first_str, get_reality_fingerprint,
+    get_tls_fingerprint, json_bool, json_i64, json_str, raw_urlencode, string_vec,
+    subscription_userinfo_value, wrap_ipv6,
 };
 use crate::{ClientProtocolFlag, NodeConfig, ProtocolError, RenderedSubscription, UserSubscriptionInfo};
 
@@ -223,9 +224,7 @@ fn build_vless(uuid: &str, node: &NodeConfig) -> String {
             if let Some(pqv) = extract_reality_mldsa65_verify(s) {
                 tls_pairs.push(("pqv", pqv.to_string()));
             }
-            if let Some(fp) = get_tls_fingerprint(s) {
-                tls_pairs.push(("fp", fp));
-            }
+            tls_pairs.push(("fp", get_reality_fingerprint(s)));
         }
         _ => {}
     }
@@ -330,9 +329,7 @@ fn build_trojan(password: &str, node: &NodeConfig) -> String {
             if let Some(pqv) = extract_reality_mldsa65_verify(s) {
                 q.push(("pqv", pqv.to_string()));
             }
-            if let Some(fp) = get_tls_fingerprint(s) {
-                q.push(("fp", fp));
-            }
+            q.push(("fp", get_reality_fingerprint(s)));
         }
         _ => {
             let insecure = if json_bool(s, "/tls_settings/allow_insecure") {

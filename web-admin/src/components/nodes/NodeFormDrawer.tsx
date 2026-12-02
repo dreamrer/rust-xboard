@@ -61,7 +61,7 @@ const nodeFormSchema = z.object({
   code: z.string().trim(),
   host: z.string().trim().min(1, '请输入连接地址'),
   port: z.string().trim().min(1, '请输入连接端口或端口段'),
-  serverPort: z.coerce.number().int().min(1, '监听端口范围 1-65535').max(65535),
+  serverPort: z.coerce.number<number>().int().min(1, '监听端口范围 1-65535').max(65535),
   rate: z.string().trim().min(1, '请输入计费倍率'),
   tagsText: z.string(),
   parentId: z.string(),
@@ -91,7 +91,7 @@ const nodeFormSchema = z.object({
   vlessDecryption: z.string(),
 
   // TLS / Reality / ECH / uTLS
-  tlsMode: z.coerce.number().int(),
+  tlsMode: z.coerce.number<number>().int(),
   tlsServerName: z.string(),
   tlsAllowInsecure: z.boolean(),
   tlsAlpnText: z.string(),
@@ -104,7 +104,7 @@ const nodeFormSchema = z.object({
   echKey: z.string(),
 
   realityServerName: z.string(),
-  realityServerPort: z.coerce.number().int(),
+  realityServerPort: z.coerce.number<number>().int(),
   realityPrivateKey: z.string(),
   realityPublicKey: z.string(),
   realityShortId: z.string(),
@@ -119,15 +119,15 @@ const nodeFormSchema = z.object({
   customRoutesText: z.string(),
 
   // Hysteria2 specific
-  hyVersion: z.coerce.number().int(),
-  hyUpMbps: z.coerce.number().int().min(0),
-  hyDownMbps: z.coerce.number().int().min(0),
-  hyHopInterval: z.coerce.number().int().min(0),
+  hyVersion: z.coerce.number<number>().int(),
+  hyUpMbps: z.coerce.number<number>().int().min(0),
+  hyDownMbps: z.coerce.number<number>().int().min(0),
+  hyHopInterval: z.coerce.number<number>().int().min(0),
   hyObfsOpen: z.boolean(),
   hyObfsPassword: z.string(),
 
   // TUIC specific
-  tuicVersion: z.coerce.number().int(),
+  tuicVersion: z.coerce.number<number>().int(),
   tuicCongestion: z.string(),
   tuicUdpRelayMode: z.string(),
 
@@ -213,6 +213,33 @@ function stripHostHeader(headersVal: unknown): Record<string, unknown> | undefin
     }
   }
   return Object.keys(nextHeaders).length > 0 ? nextHeaders : undefined;
+}
+
+function splitRealityDestHostPort(raw: string): { host: string; port: number | null } {
+  const s = raw.trim();
+  if (!s) return { host: '', port: null };
+  if (s.startsWith('[')) {
+    const closeIdx = s.indexOf(']');
+    if (closeIdx > 0) {
+      const host = s.slice(0, closeIdx + 1);
+      const after = s.slice(closeIdx + 1);
+      if (after.startsWith(':')) {
+        const parsed = Number.parseInt(after.slice(1), 10);
+        if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 65535) {
+          return { host, port: parsed };
+        }
+      }
+      return { host, port: null };
+    }
+  }
+  const lastColon = s.lastIndexOf(':');
+  if (lastColon > 0 && s.indexOf(':') === lastColon) {
+    const parsed = Number.parseInt(s.slice(lastColon + 1), 10);
+    if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 65535) {
+      return { host: s.slice(0, lastColon).trim(), port: parsed };
+    }
+  }
+  return { host: s, port: null };
 }
 
 function readTransportHost(
@@ -301,7 +328,15 @@ function buildDefaultValues(node: Schemas['AdminServerDto'] | null): NodeFormVal
   const netHeaders = readObj(netSettings.headers);
   const tlsSettings = readObj(ps.tls_settings);
   const tlsObj = readObj(ps.tls);
-  const realitySettings = readObj(ps.reality_settings);
+  const rawRealitySettings = readObj(ps.reality_settings);
+  const parsedTlsMode = readNum(ps, 'tls', node.type === 'trojan' ? 1 : 0);
+  // Fall back to `tls_settings` for legacy/external REALITY nodes that store REALITY keys there
+  const realitySettings =
+    Object.keys(rawRealitySettings).length > 0
+      ? rawRealitySettings
+      : parsedTlsMode === 2
+        ? tlsSettings
+        : {};
   const encryptionObj = readObj(ps.encryption);
   const utlsObj = readObj(ps.utls);
   const echObj = readObj(tlsSettings.ech ?? tlsObj.ech);
@@ -373,7 +408,13 @@ function buildDefaultValues(node: Schemas['AdminServerDto'] | null): NodeFormVal
     echConfig: readStr(echObj, 'config', ''),
     echKey: readStr(echObj, 'key', ''),
     realityServerName: readStr(realitySettings, 'server_name', 'www.microsoft.com'),
-    realityServerPort: readNum(realitySettings, 'server_port', 443),
+    realityServerPort: (() => {
+      const destParsed = splitRealityDestHostPort(readStr(realitySettings, 'dest', ''));
+      if (destParsed.port !== null) {
+        return destParsed.port;
+      }
+      return readNum(realitySettings, 'server_port', 443);
+    })(),
     realityPrivateKey: readStr(realitySettings, 'private_key', ''),
     realityPublicKey: readStr(realitySettings, 'public_key', ''),
     realityShortId: readStr(realitySettings, 'short_id', ''),
@@ -530,6 +571,14 @@ function serializeProtocolSettings(
       short_id: v.realityShortId.trim(),
       allow_insecure: readBool(existingReality, 'allow_insecure', false),
     };
+    // Keep any preserved legacy `dest` port in sync with `server_port` so editing an old node
+    // neither loses its original target port nor ignores deliberate port changes.
+    if (typeof next.dest === 'string' && next.dest.trim().length > 0) {
+      const parsedDest = splitRealityDestHostPort(next.dest);
+      if (parsedDest.host) {
+        next.dest = parsedDest.port !== null ? `${parsedDest.host}:${v.realityServerPort}` : parsedDest.host;
+      }
+    }
     const spiderX = v.realitySpiderX.trim();
     if (spiderX) {
       next.spider_x = spiderX;

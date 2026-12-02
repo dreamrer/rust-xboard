@@ -205,8 +205,9 @@ impl CoreContext {
             node_registry.clone(),
         )
         .with_auth(auth.clone());
-        let ops_cli = OpsCliService::from_pg_redis(
+        let ops_cli = OpsCliService::from_pg_redis_with_migrator(
             db.clone(),
+            config.migration_database_url.clone(),
             redis.clone(),
             settings.clone(),
             telegram.clone(),

@@ -1,17 +1,36 @@
 import {
-  type ColumnDef,
+  type ColumnDef as TanStackColumnDef,
+  createSortedRowModel,
   flexRender,
-  getCoreRowModel,
-  getSortedRowModel,
   type OnChangeFn,
+  type RowData,
   type RowSelectionState,
+  rowSelectionFeature,
+  rowSortingFeature,
   type SortingState,
-  useReactTable,
+  sortFns,
+  tableFeatures,
+  useTable,
 } from '@tanstack/react-table';
 import { ArrowDown, ArrowUp, ArrowUpDown, ChevronLeft, ChevronRight } from 'lucide-react';
 import { useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
+
+const dataTableFeatures = tableFeatures({
+  rowSortingFeature,
+  rowSelectionFeature,
+  sortedRowModel: createSortedRowModel(),
+  sortFns,
+});
+
+export type DataTableFeatures = typeof dataTableFeatures;
+export type ColumnDef<TData extends RowData, TValue = unknown> = TanStackColumnDef<
+  DataTableFeatures,
+  TData,
+  TValue
+>;
+export type { OnChangeFn, RowSelectionState, SortingState };
 
 export interface ServerPaginationProps {
   page: number;
@@ -20,7 +39,7 @@ export interface ServerPaginationProps {
   onPageChange: (nextPage: number) => void;
 }
 
-interface DataTableProps<TData> {
+interface DataTableProps<TData extends RowData> {
   columns: ColumnDef<TData>[];
   data: TData[];
   isLoading?: boolean;
@@ -34,7 +53,7 @@ interface DataTableProps<TData> {
   pagination?: ServerPaginationProps;
 }
 
-export function DataTable<TData>({
+export function DataTable<TData extends RowData>({
   columns,
   data,
   isLoading = false,
@@ -50,7 +69,8 @@ export function DataTable<TData>({
   const [internalSorting, setInternalSorting] = useState<SortingState>([]);
   const sorting = controlledSorting ?? internalSorting;
 
-  const table = useReactTable({
+  const table = useTable({
+    features: dataTableFeatures,
     data,
     columns,
     state: {
@@ -62,8 +82,6 @@ export function DataTable<TData>({
     onRowSelectionChange,
     onSortingChange: onSortingChange ?? setInternalSorting,
     manualSorting,
-    getCoreRowModel: getCoreRowModel(),
-    ...(manualSorting ? {} : { getSortedRowModel: getSortedRowModel() }),
   });
 
   const totalPages = pagination
@@ -139,7 +157,7 @@ export function DataTable<TData>({
                     row.getIsSelected() && 'bg-brand-soft/60',
                   )}
                 >
-                  {row.getVisibleCells().map((cell) => (
+                  {row.getAllCells().map((cell) => (
                     <td key={cell.id} className="px-4 py-3.5 align-middle">
                       {flexRender(cell.column.columnDef.cell, cell.getContext())}
                     </td>

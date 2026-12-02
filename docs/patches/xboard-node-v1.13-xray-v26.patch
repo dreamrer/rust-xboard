@@ -11,7 +11,7 @@ index 69f769f..c5bfc43 100644
  	CustomRouteRules []StandaloneCustomRouteRule `yaml:"custom_route_rules,omitempty"`
  
 diff --git a/internal/controlplane/mailbox.go b/internal/controlplane/mailbox.go
-index 3dc4fb4..a8773fd 100644
+index 3dc4fb4..d81aafe 100644
 --- a/internal/controlplane/mailbox.go
 +++ b/internal/controlplane/mailbox.go
 @@ -151,6 +151,12 @@ func cloneNodeSpec(spec *model.NodeSpec) *model.NodeSpec {
@@ -27,6 +27,31 @@ index 3dc4fb4..a8773fd 100644
  	if spec.TLSSettings != nil {
  		clone.TLSSettings = make(map[string]interface{}, len(spec.TLSSettings))
  		for k, v := range spec.TLSSettings {
+@@ -158,10 +164,12 @@ func cloneNodeSpec(spec *model.NodeSpec) *model.NodeSpec {
+ 		}
+ 	}
+ 	if spec.Routes != nil {
+-		clone.Routes = append([]model.RouteRule(nil), spec.Routes...)
++		clone.Routes = make([]model.RouteRule, len(spec.Routes))
++		copy(clone.Routes, spec.Routes)
+ 	}
+ 	if spec.CustomOutbounds != nil {
+-		clone.CustomOutbounds = append([]model.OutboundConfig(nil), spec.CustomOutbounds...)
++		clone.CustomOutbounds = make([]model.OutboundConfig, len(spec.CustomOutbounds))
++		copy(clone.CustomOutbounds, spec.CustomOutbounds)
+ 	}
+ 	if spec.CustomRoutes != nil {
+ 		clone.CustomRoutes = make([]map[string]any, len(spec.CustomRoutes))
+@@ -177,7 +185,8 @@ func cloneNodeSpec(spec *model.NodeSpec) *model.NodeSpec {
+ 		}
+ 	}
+ 	if spec.CustomRouteRules != nil {
+-		clone.CustomRouteRules = append([]model.CustomRouteRule(nil), spec.CustomRouteRules...)
++		clone.CustomRouteRules = make([]model.CustomRouteRule, len(spec.CustomRouteRules))
++		copy(clone.CustomRouteRules, spec.CustomRouteRules)
+ 	}
+ 	if spec.CertConfig != nil {
+ 		certCopy := *spec.CertConfig
 diff --git a/internal/kernel/singbox/config.go b/internal/kernel/singbox/config.go
 index fe11766..ab411ca 100644
 --- a/internal/kernel/singbox/config.go

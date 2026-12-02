@@ -164,7 +164,9 @@ jobs:
           tar -xzf frontend-dist.tar.gz -C "staging/${bundle}"
           cp -r migrations "staging/${bundle}/migrations"
           cp -r rules "staging/${bundle}/rules"
-          cp docker-compose.yml .env.example README.md LICENSE "staging/${bundle}/"
+          cp -r deploy "staging/${bundle}/deploy"
+          cp install.sh docker-compose.yml .env.example README.md LICENSE "staging/${bundle}/"
+          chmod +x "staging/${bundle}/install.sh" "staging/${bundle}/deploy/postgres/01-init-roles.sh"
 
           mkdir -p release-out
           tar -C staging -czf "release-out/${bundle}.tar.gz" "${bundle}"

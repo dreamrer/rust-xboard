@@ -4,9 +4,9 @@ use serde_json::{Map, Value, json};
 
 use crate::helpers::{
     build_clash_xhttp_opts, extract_alpn, extract_reality_support_x25519mlkem768,
-    extract_vless_encryption, get_tls_fingerprint, json_bool, json_i64, json_str, normalize_ech,
-    normalize_vless_flow_standard, parse_plugin_opts, raw_urlencode, render_clash_family_yaml,
-    string_vec, subscription_userinfo_value, to_mihomo_ech_config,
+    extract_vless_encryption, get_reality_fingerprint, get_tls_fingerprint, json_bool, json_i64,
+    json_str, normalize_ech, normalize_vless_flow_standard, parse_plugin_opts, raw_urlencode,
+    render_clash_family_yaml, string_vec, subscription_userinfo_value, to_mihomo_ech_config,
 };
 use crate::templates::DEFAULT_CLASH_YAML;
 use crate::{ClientProtocolFlag, NodeConfig, ProtocolError, RenderedSubscription, UserSubscriptionInfo};
@@ -271,7 +271,10 @@ pub fn build_vless(uuid: &str, node: &NodeConfig) -> Value {
                 reality_opts.insert("support-x25519mlkem768".to_string(), json!(true));
             }
             obj.insert("reality-opts".to_string(), Value::Object(reality_opts));
-            append_utls(&mut obj, s);
+            obj.insert(
+                "client-fingerprint".to_string(),
+                json!(get_reality_fingerprint(s)),
+            );
         }
         _ => {}
     }
@@ -314,6 +317,10 @@ pub fn build_trojan(password: &str, node: &NodeConfig) -> Value {
                 reality_opts.insert("support-x25519mlkem768".to_string(), json!(true));
             }
             obj.insert("reality-opts".to_string(), Value::Object(reality_opts));
+            obj.insert(
+                "client-fingerprint".to_string(),
+                json!(get_reality_fingerprint(s)),
+            );
         }
         _ => {
             obj.insert(
@@ -327,10 +334,10 @@ pub fn build_trojan(password: &str, node: &NodeConfig) -> Value {
                 obj.insert("alpn".to_string(), json!(alpn));
             }
             append_ech(&mut obj, s.pointer("/tls_settings/ech"));
+            append_utls(&mut obj, s);
         }
     }
 
-    append_utls(&mut obj, s);
     append_multiplex(&mut obj, s);
 
     match json_str(s, "/network") {

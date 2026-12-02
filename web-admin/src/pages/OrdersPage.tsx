@@ -1,5 +1,4 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import type { ColumnDef } from '@tanstack/react-table';
 import { CheckCircle2, Eye, Plus, Search, XCircle } from 'lucide-react';
 import { type FormEvent, useMemo, useState } from 'react';
 import {
@@ -11,7 +10,7 @@ import {
 } from '@/api/client';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/controls';
-import { DataTable } from '@/components/ui/data-table';
+import { type ColumnDef, DataTable } from '@/components/ui/data-table';
 import {
   Dialog,
   DialogContent,

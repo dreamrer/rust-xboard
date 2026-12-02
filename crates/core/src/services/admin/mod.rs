@@ -2626,12 +2626,7 @@ impl AdminService {
                 },
                 messages,
             };
-            return Ok(json!({
-                "status": "success",
-                "message": "操作成功",
-                "data": detail,
-                "error": null
-            }));
+            return Ok(json!(detail));
         }
 
         let (rows, total) = self.store.query_tickets(query).await?;

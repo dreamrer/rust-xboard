@@ -148,9 +148,38 @@ git apply /path/to/rust-xboard/docs/patches/xboard-node-v1.13-xray-v26.patch
 
 ---
 
-## 🚀 快速部署（Docker Compose）
+## 🚀 快速部署（一键脚本 / Docker Compose）
 
-### 第 1 步：准备环境变量
+### 方式一：VPS 一键安装脚本（推荐）
+
+支持全新 Linux VPS（Ubuntu / Debian / CentOS / Rocky / AlmaLinux / Arch / Alpine，`x86_64` & `arm64`），自动检测并安装 Docker / Docker Compose、生成三组独立数据库角色随机密钥与 256-bit `JWT_SECRET`、完成容器拉起、健康检查与管理员初始化，并注册全局 `xboard` 快捷运维命令：
+
+```bash
+# 交互式一键部署（默认安装至 /opt/xboard-rust）
+curl -fsSL https://raw.githubusercontent.com/huangming774/rust-xboard/main/install.sh | sudo bash
+
+# 或非交互式指定邮箱与端口直接部署
+curl -fsSL https://raw.githubusercontent.com/huangming774/rust-xboard/main/install.sh | sudo bash -s -- \
+  --email admin@example.com \
+  --port 7001 \
+  --yes
+```
+
+部署完成后可直接使用 `xboard` 命令管理面板：
+
+```bash
+xboard status           # 查看容器状态与 API 健康检查
+xboard logs             # 实时查看面板运行日志
+xboard update           # 拉取最新镜像并平滑升级重启
+xboard enable-redis     # 一键拉起 Redis 7 容器（随后在后台开启热缓存开关）
+xboard reset-password <email> [new_password]
+```
+
+---
+
+### 方式二：手动 Docker Compose 部署
+
+#### 第 1 步：准备环境变量
 
 ```bash
 git clone https://github.com/huangming774/rust-xboard.git
@@ -308,6 +337,7 @@ rust-xboard/
 │   ├── PROGRESS.md      # 全阶段迭代、审计加固与性能优化明细
 │   └── patches/         # Xboard-Node v1.13 适配 Xray-core v26.11.9 补丁
 ├── openapi.json         # 自动导出的 OpenAPI 3.0.3 规范
+├── install.sh           # VPS 一键安装与全局 `xboard` 快捷运维脚本
 ├── Dockerfile           # 多阶段生产构建（前端构建+gzip 预压缩 + Rust Release + debian-slim）
 ├── docker-compose.yml   # 一键编排（默认 postgres + xboard-rust，可选 --profile redis）
 └── .env.example         # 环境变量配置模板

@@ -240,8 +240,8 @@ export function GiftCardsPage() {
                 <thead>
                   <tr className="border-b border-border text-xs font-medium text-secondary">
                     <th className="pb-2.5 pe-4">{t('gift.title')}</th>
-                    <th className="pb-2.5 pe-4">Code</th>
-                    <th className="pb-2.5 pe-4">{t('dash.rate')}</th>
+                    <th className="pb-2.5 pe-4">{t('gift.code')}</th>
+                    <th className="pb-2.5 pe-4">{t('gift.multiplier')}</th>
                     <th className="pb-2.5 pe-4">{t('order.createdAt')}</th>
                     <th className="pb-2.5 text-end">{t('common.actions')}</th>
                   </tr>

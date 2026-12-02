@@ -127,7 +127,11 @@ impl JobExecutorDeps {
                 Ok(())
             }
             AsyncJob::SendEmail(req) => {
-                self.mail.send_email(req.clone()).await?;
+                if let Some(err_msg) = self.mail.send_email(req.clone()).await? {
+                    return Err(AppError::Internal(anyhow::anyhow!(
+                        "Email delivery failed: {err_msg}"
+                    )));
+                }
                 Ok(())
             }
             AsyncJob::SendTelegram {

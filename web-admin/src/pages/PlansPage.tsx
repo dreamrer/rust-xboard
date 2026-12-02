@@ -49,7 +49,7 @@ import { useToast } from '@/providers/toast';
 const planFormSchema = z.object({
   name: z.string().trim().min(1, '请输入套餐名称'),
   groupId: z.string(),
-  transferEnableGb: z.coerce.number().int().min(1, '流量配额至少 1 GB'),
+  transferEnableGb: z.coerce.number<number>().int().min(1, '流量配额至少 1 GB'),
   speedLimit: z.string(),
   deviceLimit: z.string(),
   capacityLimit: z.string(),
@@ -244,10 +244,19 @@ export function PlansPage() {
 
   const saveMutation = useMutation({
     mutationFn: async (values: PlanFormValues) => {
-      const prices: Record<string, number | null> = {};
+      const prices: Record<string, string | null> = {};
       for (const periodKey of PLAN_PERIOD_KEYS) {
         const raw = values[periodKey].trim();
-        prices[periodKey] = raw ? parseYuanToCents(raw) : null;
+        if (!raw) {
+          prices[periodKey] = null;
+          continue;
+        }
+        const validatedCents = parseYuanToCents(raw);
+        if (validatedCents === null || validatedCents < 0) {
+          throw new ApiRequestError(`${PLAN_PERIOD_LABELS[periodKey] ?? periodKey} 价格格式不正确`);
+        }
+        // Backend `plan/save` normalizes yuan decimal strings into exact integer cents.
+        prices[periodKey] = raw;
       }
 
       return unwrapEnvelope(
@@ -324,14 +333,14 @@ export function PlansPage() {
       tagsText: plan?.tags.join(', ') ?? '',
       content: plan?.content ?? '',
       forceUpdate: false,
-      month_price: centsToYuanString(plan?.prices.month_price),
-      quarter_price: centsToYuanString(plan?.prices.quarter_price),
-      half_year_price: centsToYuanString(plan?.prices.half_year_price),
-      year_price: centsToYuanString(plan?.prices.year_price),
-      two_year_price: centsToYuanString(plan?.prices.two_year_price),
-      three_year_price: centsToYuanString(plan?.prices.three_year_price),
-      onetime_price: centsToYuanString(plan?.prices.onetime_price),
-      reset_price: centsToYuanString(plan?.prices.reset_price),
+      month_price: centsToYuanString(plan?.prices.monthly ?? plan?.prices.month_price),
+      quarter_price: centsToYuanString(plan?.prices.quarterly ?? plan?.prices.quarter_price),
+      half_year_price: centsToYuanString(plan?.prices.half_yearly ?? plan?.prices.half_year_price),
+      year_price: centsToYuanString(plan?.prices.yearly ?? plan?.prices.year_price),
+      two_year_price: centsToYuanString(plan?.prices.two_yearly ?? plan?.prices.two_year_price),
+      three_year_price: centsToYuanString(plan?.prices.three_yearly ?? plan?.prices.three_year_price),
+      onetime_price: centsToYuanString(plan?.prices.onetime ?? plan?.prices.onetime_price),
+      reset_price: centsToYuanString(plan?.prices.reset_traffic ?? plan?.prices.reset_price),
     });
     setDrawerOpen(true);
   };

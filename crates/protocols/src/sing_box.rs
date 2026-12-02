@@ -7,9 +7,9 @@ use regex::{Regex, RegexBuilder};
 use serde_json::{Map, Value, json};
 
 use crate::helpers::{
-    b64_std, compare_versions, extract_alpn, first_str, get_tls_fingerprint, json_bool, json_i64,
-    json_str, matches_singbox_pattern, normalize_ech, normalize_vless_flow_standard,
-    subscription_userinfo_value, template_content_key,
+    b64_std, compare_versions, extract_alpn, first_str, get_reality_fingerprint,
+    get_tls_fingerprint, json_bool, json_i64, json_str, matches_singbox_pattern, normalize_ech,
+    normalize_vless_flow_standard, subscription_userinfo_value, template_content_key,
 };
 use crate::templates::DEFAULT_SINGBOX_JSON;
 use crate::{
@@ -493,6 +493,13 @@ fn build_vless(uuid: &str, node: &NodeConfig) -> Value {
                         "short_id": json_str(s, "/reality_settings/short_id").unwrap_or(""),
                     }),
                 );
+                tls.insert(
+                    "utls".to_string(),
+                    json!({
+                        "enabled": true,
+                        "fingerprint": get_reality_fingerprint(s),
+                    }),
+                );
             }
             _ => {}
         }
@@ -536,6 +543,13 @@ fn build_trojan(password: &str, node: &NodeConfig) -> Value {
                 "short_id": json_str(s, "/reality_settings/short_id").unwrap_or(""),
             }),
         );
+        tls.insert(
+            "utls".to_string(),
+            json!({
+                "enabled": true,
+                "fingerprint": get_reality_fingerprint(s),
+            }),
+        );
     } else {
         tls.insert(
             "insecure".to_string(),
@@ -548,8 +562,8 @@ fn build_trojan(password: &str, node: &NodeConfig) -> Value {
         if let Some(sni) = json_str(s, "/tls_settings/server_name") {
             tls.insert("server_name".to_string(), json!(sni));
         }
+        append_utls(&mut tls, s);
     }
-    append_utls(&mut tls, s);
     obj.insert("tls".to_string(), Value::Object(tls));
 
     append_multiplex(&mut obj, s);
@@ -668,14 +682,15 @@ fn build_tuic(password: &str, node: &NodeConfig) -> Value {
 
 fn build_anytls(password: &str, node: &NodeConfig) -> Value {
     let s = &node.protocol_settings;
-    let alpn = extract_alpn(s).unwrap_or_else(|| vec!["h3".to_string()]);
     let mut tls = Map::new();
     tls.insert("enabled".to_string(), json!(true));
     tls.insert(
         "insecure".to_string(),
         json!(json_bool(s, "/tls/allow_insecure")),
     );
-    tls.insert("alpn".to_string(), json!(alpn));
+    if let Some(alpn) = extract_alpn(s) {
+        tls.insert("alpn".to_string(), json!(alpn));
+    }
     if let Some(sni) = json_str(s, "/tls/server_name") {
         tls.insert("server_name".to_string(), json!(sni));
     }

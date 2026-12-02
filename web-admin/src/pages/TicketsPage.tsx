@@ -276,30 +276,33 @@ export function TicketsPage() {
               </div>
 
               <div className="flex-1 max-h-[50dvh] space-y-4 overflow-y-auto p-5">
-                {detail.messages.map((msg) => (
-                  <div
-                    key={msg.id}
-                    className={cn(
-                      'flex flex-col max-w-[80%]',
-                      msg.is_me ? 'ml-auto items-end' : 'mr-auto items-start',
-                    )}
-                  >
-                    <div className="mb-1 flex items-center gap-2 text-xs text-muted tabular-nums">
-                      <span>{msg.is_me ? '管理员' : '用户'}</span>
-                      <span>{formatDateTime(msg.created_at)}</span>
-                    </div>
+                {detail.messages.map((msg) => {
+                  const isAdminReply = msg.user_id !== detail.user_id;
+                  return (
                     <div
+                      key={msg.id}
                       className={cn(
-                        'rounded-xl px-4 py-2.5 text-sm whitespace-pre-wrap break-words leading-relaxed',
-                        msg.is_me
-                          ? 'bg-brand text-brand-fg'
-                          : 'border border-border bg-subtle/60 text-foreground',
+                        'flex flex-col max-w-[80%]',
+                        isAdminReply ? 'ml-auto items-end' : 'mr-auto items-start',
                       )}
                     >
-                      {msg.message}
+                      <div className="mb-1 flex items-center gap-2 text-xs text-muted tabular-nums">
+                        <span>{isAdminReply ? '管理员' : '用户'}</span>
+                        <span>{formatDateTime(msg.created_at)}</span>
+                      </div>
+                      <div
+                        className={cn(
+                          'rounded-xl px-4 py-2.5 text-sm whitespace-pre-wrap break-words leading-relaxed',
+                          isAdminReply
+                            ? 'bg-brand text-brand-fg'
+                            : 'border border-border bg-subtle/60 text-foreground',
+                        )}
+                      >
+                        {msg.message}
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
 
               {detail.status === 0 && (

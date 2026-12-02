@@ -4,8 +4,8 @@ use serde_json::{Map, Value, json};
 
 use crate::helpers::{
     build_clash_xhttp_opts, extract_alpn, extract_reality_support_x25519mlkem768,
-    extract_vless_encryption, get_tls_fingerprint, json_bool, json_i64, json_str,
-    normalize_vless_flow_standard, raw_urlencode, render_clash_family_yaml, string_vec,
+    extract_vless_encryption, get_reality_fingerprint, get_tls_fingerprint, json_bool, json_i64,
+    json_str, normalize_vless_flow_standard, raw_urlencode, render_clash_family_yaml, string_vec,
     subscription_userinfo_value,
 };
 use crate::templates::DEFAULT_CLASH_YAML;
@@ -224,6 +224,10 @@ fn build_vless(uuid: &str, node: &NodeConfig) -> Value {
                 reality_opts.insert("support-x25519mlkem768".to_string(), json!(true));
             }
             obj.insert("reality-opts".to_string(), Value::Object(reality_opts));
+            obj.insert(
+                "client-fingerprint".to_string(),
+                json!(get_reality_fingerprint(s)),
+            );
         }
         _ => {
             if enc != "none"
@@ -326,6 +330,10 @@ fn build_trojan(password: &str, node: &NodeConfig) -> Value {
                     "short-id": json_str(s, "/reality_settings/short_id").unwrap_or(""),
                 }),
             );
+            obj.insert(
+                "client-fingerprint".to_string(),
+                json!(get_reality_fingerprint(s)),
+            );
         }
         _ => {
             if let Some(sni) = json_str(s, "/tls_settings/server_name") {
@@ -338,11 +346,10 @@ fn build_trojan(password: &str, node: &NodeConfig) -> Value {
             if let Some(alpn) = extract_alpn(s) {
                 obj.insert("alpn".to_string(), json!(alpn));
             }
+            if let Some(fp) = get_tls_fingerprint(s) {
+                obj.insert("client-fingerprint".to_string(), json!(fp));
+            }
         }
-    }
-
-    if let Some(fp) = get_tls_fingerprint(s) {
-        obj.insert("client-fingerprint".to_string(), json!(fp));
     }
 
     match json_str(s, "/network") {

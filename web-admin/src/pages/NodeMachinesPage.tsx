@@ -1,6 +1,5 @@
 import { zodResolver } from '@hookform/resolvers/zod';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import type { ColumnDef } from '@tanstack/react-table';
 import { Activity, Copy, Edit3, KeyRound, Plus, Terminal, Trash2 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { useForm } from 'react-hook-form';
@@ -23,7 +22,7 @@ import {
 } from '@/api/client';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/controls';
-import { DataTable } from '@/components/ui/data-table';
+import { type ColumnDef, DataTable } from '@/components/ui/data-table';
 import {
   Dialog,
   DialogContent,

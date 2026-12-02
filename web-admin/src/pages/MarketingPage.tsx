@@ -1,5 +1,4 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import type { ColumnDef } from '@tanstack/react-table';
 import { Download, Edit3, Plus, Trash2 } from 'lucide-react';
 import { type FormEvent, useMemo, useState } from 'react';
 import {
@@ -12,7 +11,7 @@ import {
 } from '@/api/client';
 import { Button } from '@/components/ui/button';
 import { Switch, Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/controls';
-import { DataTable } from '@/components/ui/data-table';
+import { type ColumnDef, DataTable } from '@/components/ui/data-table';
 import {
   Dialog,
   DialogContent,

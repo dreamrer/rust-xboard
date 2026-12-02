@@ -1354,3 +1354,141 @@ fn test_13_xray_v26_11_9_vless_xhttp_pqv_encryption_and_finalmask_alignment() {
     assert!(qx_decoded.contains("vless-flow=xtls-rprx-vision,"));
     assert!(!qx_decoded.contains("xtls-rprx-vision-udp443"));
 }
+
+#[test]
+fn test_14_v2bx_e2e_regressions_default_tcp_reality_utls_and_anytls_alpn() {
+    let user = sample_user();
+    let nodes = vec![
+        // 1. Default-TCP Trojan (omitted `network`) must not be filtered out of Clash Meta
+        NodeConfig {
+            id: 201,
+            name: "Default-TCP-Trojan".to_string(),
+            node_type: "trojan".to_string(),
+            host: "tr.e2e.test".to_string(),
+            port: 443,
+            ports: None,
+            password: None,
+            created_at: 1_700_000_000,
+            tags: vec![],
+            protocol_settings: json!({
+                "tls": 1,
+                "tls_settings": { "server_name": "tr.e2e.test", "allow_insecure": true }
+            }),
+        },
+        // 2. REALITY node without explicit `utls` block must still emit default uTLS fingerprint `"chrome"`
+        NodeConfig {
+            id: 202,
+            name: "Reality-No-UTLS".to_string(),
+            node_type: "vless".to_string(),
+            host: "rl.e2e.test".to_string(),
+            port: 443,
+            ports: None,
+            password: None,
+            created_at: 1_700_000_000,
+            tags: vec![],
+            protocol_settings: json!({
+                "tls": 2,
+                "reality_settings": {
+                    "server_name": "www.microsoft.com",
+                    "public_key": "PUB_KEY_E2E",
+                    "short_id": "a1b2"
+                }
+            }),
+        },
+        // 3. AnyTLS without explicit ALPN must NOT default to QUIC `["h3"]` in Sing-Box
+        NodeConfig {
+            id: 203,
+            name: "AnyTLS-No-ALPN".to_string(),
+            node_type: "anytls".to_string(),
+            host: "any.e2e.test".to_string(),
+            port: 443,
+            ports: None,
+            password: None,
+            created_at: 1_700_000_000,
+            tags: vec![],
+            protocol_settings: json!({
+                "tls": { "server_name": "any.e2e.test", "allow_insecure": true }
+            }),
+        },
+        // 4. Trojan REALITY without explicit `utls` block must also emit default `fp=chrome`
+        NodeConfig {
+            id: 204,
+            name: "Trojan-Reality-No-UTLS".to_string(),
+            node_type: "trojan".to_string(),
+            host: "tr-rl.e2e.test".to_string(),
+            port: 443,
+            ports: None,
+            password: None,
+            created_at: 1_700_000_000,
+            tags: vec![],
+            protocol_settings: json!({
+                "tls": 2,
+                "reality_settings": {
+                    "server_name": "www.microsoft.com",
+                    "public_key": "TR_PUB_KEY_E2E",
+                    "short_id": "c3d4"
+                }
+            }),
+        },
+    ];
+
+    // Clash Meta keeps default-TCP Trojan + default-TCP VLESS Reality with `client-fingerprint: chrome`
+    let cm = render_subscription_structured(&user, nodes.clone(), ClientProtocolFlag::ClashMeta)
+        .unwrap();
+    let cm_yaml: Value = serde_saphyr::from_str(&cm.body).expect("valid Mihomo YAML");
+    let proxies = cm_yaml["proxies"].as_array().unwrap();
+    assert!(proxies.iter().any(|p| p["name"] == "Default-TCP-Trojan"));
+    let rl_cm = proxies
+        .iter()
+        .find(|p| p["name"] == "Reality-No-UTLS")
+        .expect("Reality node in Mihomo");
+    assert_eq!(rl_cm["client-fingerprint"], "chrome");
+
+    // Sing-Box sets `tls.utls.fingerprint = chrome` on REALITY and omits `alpn` on AnyTLS
+    let sb = render_subscription_structured(&user, nodes.clone(), ClientProtocolFlag::SingBox)
+        .unwrap();
+    let sb_json: Value = serde_json::from_str(&sb.body).unwrap();
+    let outbounds = sb_json["outbounds"].as_array().unwrap();
+    let rl_sb = outbounds
+        .iter()
+        .find(|o| o["tag"] == "Reality-No-UTLS")
+        .expect("Reality node in Sing-Box");
+    assert_eq!(rl_sb["tls"]["utls"]["enabled"], true);
+    assert_eq!(rl_sb["tls"]["utls"]["fingerprint"], "chrome");
+    let any_sb = outbounds
+        .iter()
+        .find(|o| o["tag"] == "AnyTLS-No-ALPN")
+        .expect("AnyTLS node in Sing-Box");
+    assert!(any_sb["tls"].get("alpn").is_none());
+
+    // Stash sets `client-fingerprint: chrome` on REALITY
+    let stash = render_subscription_structured(&user, nodes.clone(), ClientProtocolFlag::Stash)
+        .unwrap();
+    let stash_yaml: Value = serde_saphyr::from_str(&stash.body).expect("valid Stash YAML");
+    let rl_stash = stash_yaml["proxies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "Reality-No-UTLS")
+        .expect("Reality node in Stash");
+    assert_eq!(rl_stash["client-fingerprint"], "chrome");
+
+    // General share URIs include `fp=chrome` on BOTH VLESS REALITY and Trojan REALITY
+    let gen_sub = render_subscription_structured(&user, nodes, ClientProtocolFlag::General).unwrap();
+    let gen_decoded = String::from_utf8(BASE64_STD.decode(gen_sub.body.trim()).unwrap()).unwrap();
+    let rl_line = gen_decoded
+        .lines()
+        .find(|l| l.starts_with("vless://"))
+        .expect("VLESS URI");
+    let rl_url = Url::parse(rl_line).unwrap();
+    let q: std::collections::HashMap<_, _> = rl_url.query_pairs().into_owned().collect();
+    assert_eq!(q.get("fp").map(String::as_str), Some("chrome"));
+
+    let tr_rl_line = gen_decoded
+        .lines()
+        .find(|l| l.starts_with("trojan://") && l.contains("security=reality"))
+        .expect("Trojan REALITY URI");
+    let tr_rl_url = Url::parse(tr_rl_line).unwrap();
+    let tr_q: std::collections::HashMap<_, _> = tr_rl_url.query_pairs().into_owned().collect();
+    assert_eq!(tr_q.get("fp").map(String::as_str), Some("chrome"));
+}
