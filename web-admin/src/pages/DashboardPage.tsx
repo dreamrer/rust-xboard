@@ -279,7 +279,7 @@ export function DashboardPage() {
       {/* Charts Row: Revenue Trend + Node Traffic Ranking */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         {/* Daily Revenue & Commission Trend */}
-        <section className="xb-surface rounded-2xl p-6 lg:col-span-7">
+        <section className="xb-surface min-w-0 overflow-hidden rounded-2xl p-6 lg:col-span-7">
           <div className="mb-5 flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-base font-bold text-foreground">近期收入与返佣趋势</h2>
@@ -296,8 +296,8 @@ export function DashboardPage() {
               暂无历史日结统计数据
             </div>
           ) : (
-            <div className="h-72 w-full">
-              <ResponsiveContainer width="100%" height="100%">
+            <div className="h-72 w-full min-w-0">
+              <ResponsiveContainer width="100%" height="100%" minWidth={0}>
                 <AreaChart data={orderChartData} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
                   <defs>
                     <linearGradient id="paidFill" x1="0" y1="0" x2="0" y2="1">
@@ -344,7 +344,7 @@ export function DashboardPage() {
         </section>
 
         {/* Node Traffic Ranking Bar Chart */}
-        <section className="xb-surface rounded-2xl p-6 lg:col-span-5">
+        <section className="xb-surface min-w-0 overflow-hidden rounded-2xl p-6 lg:col-span-5">
           <div className="mb-5 flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Server className="h-4 w-4 text-brand" />
@@ -382,8 +382,8 @@ export function DashboardPage() {
               暂无节点流量统计排行
             </div>
           ) : (
-            <div className="h-72 w-full">
-              <ResponsiveContainer width="100%" height="100%">
+            <div className="h-72 w-full min-w-0">
+              <ResponsiveContainer width="100%" height="100%" minWidth={0}>
                 <BarChart
                   data={nodeRankChartData}
                   layout="vertical"

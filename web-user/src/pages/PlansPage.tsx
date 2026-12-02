@@ -247,13 +247,21 @@ export function PlansPage() {
                     <div>
                       <span className="text-secondary">{t('plan.trafficQuota')}</span>
                       <p className="mt-0.5 text-sm font-semibold text-foreground tabular-nums">
-                        {formatPlanQuota(plan.transfer_enable)}
+                        <span dir="ltr" className="inline-block">
+                          {formatPlanQuota(plan.transfer_enable)}
+                        </span>
                       </p>
                     </div>
                     <div>
                       <span className="text-secondary">{t('dash.speedLimit')}</span>
                       <p className="mt-0.5 text-sm font-semibold text-foreground tabular-nums">
-                        {plan.speed_limit ? `${plan.speed_limit} Mbps` : t('dash.unlimitedSpeed')}
+                        {plan.speed_limit ? (
+                          <span dir="ltr" className="inline-block">
+                            {`${plan.speed_limit} Mbps`}
+                          </span>
+                        ) : (
+                          t('dash.unlimitedSpeed')
+                        )}
                       </p>
                     </div>
                   </div>

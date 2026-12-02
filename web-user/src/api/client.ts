@@ -64,8 +64,9 @@ const authMiddleware: Middleware = {
     }
     return request;
   },
-  async onResponse({ response }) {
-    if (response.status === 401) {
+  async onResponse({ request, response }) {
+    const isProtectedUserEndpoint = /\/api\/v[12]\/user\//.test(request.url);
+    if (response.status === 401 || (response.status === 403 && isProtectedUserEndpoint && readStoredAuth())) {
       writeStoredAuth(null);
       window.dispatchEvent(new CustomEvent(UNAUTHORIZED_EVENT));
     }

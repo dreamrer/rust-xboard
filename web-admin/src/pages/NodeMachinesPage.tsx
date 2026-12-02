@@ -428,8 +428,8 @@ export function NodeMachinesPage() {
           {chartData.length === 0 ? (
             <p className="py-10 text-center text-sm text-secondary">暂无近期负载上报记录</p>
           ) : (
-            <div className="h-64 w-full">
-              <ResponsiveContainer width="100%" height="100%">
+            <div className="h-64 w-full min-w-0">
+              <ResponsiveContainer width="100%" height="100%" minWidth={0}>
                 <LineChart data={chartData}>
                   <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
                   <XAxis dataKey="time" tick={{ fontSize: 11, fill: 'var(--secondary)' }} />

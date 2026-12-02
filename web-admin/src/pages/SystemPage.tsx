@@ -4,7 +4,7 @@ import { adminPathParams, apiClient, type Schemas, unwrapEnvelope } from '@/api/
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/controls';
 import { type ColumnDef, DataTable } from '@/components/ui/data-table';
 import { Input } from '@/components/ui/input';
-import { formatDateTime } from '@/lib/format';
+import { formatBytes, formatDateTime } from '@/lib/format';
 
 export function SystemPage() {
   const [auditPage, setAuditPage] = useState(1);
@@ -147,14 +147,20 @@ export function SystemPage() {
         header: '触发来源',
       },
       {
-        accessorKey: 'old_total_formatted',
+        id: 'old_traffic',
         header: '清零前已用流量',
+        enableSorting: false,
+        cell: ({ row }) => (
+          <span className="text-xs font-medium text-foreground">
+            {row.original.old_traffic?.formatted || formatBytes(row.original.old_traffic?.total)}
+          </span>
+        ),
       },
       {
         accessorKey: 'reset_time',
         header: '执行时间',
         cell: ({ row }) => (
-          <span className="text-xs text-secondary">{row.original.reset_time}</span>
+          <span className="text-xs text-secondary">{formatDateTime(row.original.reset_time)}</span>
         ),
       },
     ],

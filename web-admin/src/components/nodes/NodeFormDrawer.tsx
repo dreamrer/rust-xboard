@@ -258,6 +258,18 @@ function readTransportHost(
   return hostHeader || hostDirect;
 }
 
+function resolveExistingRealitySettings(
+  ps: Record<string, unknown>,
+  defaultTlsMode: number,
+): Record<string, unknown> {
+  const rawRealitySettings = readObj(ps.reality_settings);
+  if (Object.keys(rawRealitySettings).length > 0) {
+    return rawRealitySettings;
+  }
+  const parsedTlsMode = readNum(ps, 'tls', defaultTlsMode);
+  return parsedTlsMode === 2 ? readObj(ps.tls_settings) : {};
+}
+
 function buildDefaultValues(node: Schemas['AdminServerDto'] | null): NodeFormValues {
   if (!node) {
     return {
@@ -328,15 +340,8 @@ function buildDefaultValues(node: Schemas['AdminServerDto'] | null): NodeFormVal
   const netHeaders = readObj(netSettings.headers);
   const tlsSettings = readObj(ps.tls_settings);
   const tlsObj = readObj(ps.tls);
-  const rawRealitySettings = readObj(ps.reality_settings);
-  const parsedTlsMode = readNum(ps, 'tls', node.type === 'trojan' ? 1 : 0);
   // Fall back to `tls_settings` for legacy/external REALITY nodes that store REALITY keys there
-  const realitySettings =
-    Object.keys(rawRealitySettings).length > 0
-      ? rawRealitySettings
-      : parsedTlsMode === 2
-        ? tlsSettings
-        : {};
+  const realitySettings = resolveExistingRealitySettings(ps, node.type === 'trojan' ? 1 : 0);
   const encryptionObj = readObj(ps.encryption);
   const utlsObj = readObj(ps.utls);
   const echObj = readObj(tlsSettings.ech ?? tlsObj.ech);
@@ -461,7 +466,9 @@ function serializeProtocolSettings(
   const existingNetSettings = preserveExisting ? readObj(base.network_settings) : {};
   const existingTlsSettings = preserveExisting ? readObj(base.tls_settings) : {};
   const existingTlsObj = preserveExisting ? readObj(base.tls) : {};
-  const existingReality = preserveExisting ? readObj(base.reality_settings) : {};
+  const existingReality = preserveExisting
+    ? resolveExistingRealitySettings(base, v.serverType === 'trojan' ? 1 : 0)
+    : {};
   const existingEncryption = preserveExisting ? readObj(base.encryption) : {};
   const existingUtls = preserveExisting ? readObj(base.utls) : {};
   const existingBw = preserveExisting ? readObj(base.bandwidth) : {};

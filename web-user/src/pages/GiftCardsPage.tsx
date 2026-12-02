@@ -143,7 +143,7 @@ export function GiftCardsPage() {
               }
             }}
             placeholder={t('gift.inputPlaceholder')}
-            className="flex-1 font-mono"
+            className="flex-1 font-mono placeholder:font-sans"
           />
           <div className="flex items-center gap-2">
             <Button

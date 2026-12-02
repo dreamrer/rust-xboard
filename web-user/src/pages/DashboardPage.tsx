@@ -201,7 +201,10 @@ export function DashboardPage() {
                 <span className="text-sm font-medium text-secondary">
                   {t('dash.remainingTraffic')}
                 </span>
-                <span className="font-[var(--font-display)] text-3xl sm:text-4xl font-bold tracking-tight text-foreground tabular-nums">
+                <span
+                  dir="ltr"
+                  className="inline-block font-[var(--font-display)] text-3xl sm:text-4xl font-bold tracking-tight text-foreground tabular-nums"
+                >
                   {formatBytes(remainingBytes)}
                 </span>
               </div>
@@ -232,7 +235,13 @@ export function DashboardPage() {
               <div>
                 <span className="text-xs text-secondary">{t('dash.speedLimit')}</span>
                 <p className="mt-0.5 font-semibold text-foreground tabular-nums">
-                  {sub.speed_limit ? `${sub.speed_limit} Mbps` : t('dash.unlimitedSpeed')}
+                  {sub.speed_limit ? (
+                    <span dir="ltr" className="inline-block">
+                      {`${sub.speed_limit} Mbps`}
+                    </span>
+                  ) : (
+                    t('dash.unlimitedSpeed')
+                  )}
                 </p>
               </div>
               <div>
@@ -283,7 +292,9 @@ export function DashboardPage() {
                     <p className="truncate text-xs font-semibold text-foreground group-hover:text-brand">
                       {client.label}
                     </p>
-                    <p className="truncate text-[11px] text-muted">{client.platform}</p>
+                    <p dir="ltr" className="truncate text-[11px] text-muted text-start rtl:text-end">
+                      {client.platform}
+                    </p>
                   </div>
                   <ExternalLink className="h-3.5 w-3.5 shrink-0 text-muted group-hover:text-brand transition-colors duration-150" />
                 </a>

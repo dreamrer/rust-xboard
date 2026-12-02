@@ -88,10 +88,19 @@
     letter-spacing: -0.025em;
   }
 
+  th {
+    text-align: inherit;
+  }
+
   html[dir="rtl"] h1,
   html[dir="rtl"] h2,
   html[dir="rtl"] h3,
   html[dir="rtl"] * {
+    letter-spacing: 0 !important;
+  }
+
+  html[dir="rtl"] ::placeholder {
+    font-family: var(--font-display);
     letter-spacing: 0 !important;
   }
 }
