@@ -4,6 +4,7 @@ import { ArrowLeft, Lock, Send } from 'lucide-react';
 import { type FormEvent, useEffect, useRef, useState } from 'react';
 import { ApiRequestError, apiClient, unwrapEnvelope } from '@/api/client';
 import { Button } from '@/components/ui/button';
+import { Textarea } from '@/components/ui/input';
 import { formatDateTime } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { useI18n } from '@/providers/i18n';
@@ -92,7 +93,7 @@ export function TicketDetailPage({ ticketId }: { ticketId: number }) {
         <div className="flex items-center gap-3 min-w-0">
           <Button asChild variant="ghost" size="sm">
             <Link to="/tickets">
-              <ArrowLeft className="h-4 w-4" />
+              <ArrowLeft className="h-4 w-4 rtl:rotate-180" />
               <span>{t('common.back')}</span>
             </Link>
           </Button>
@@ -121,13 +122,13 @@ export function TicketDetailPage({ ticketId }: { ticketId: number }) {
       </div>
 
       {ticketQuery.isLoading || !ticket ? (
-        <div className="rounded-xl border border-border bg-surface p-8 text-sm text-secondary">
+        <div className="xb-surface rounded-2xl p-8 text-sm text-secondary">
           {t('common.loading')}
         </div>
       ) : (
-        <div className="flex flex-col rounded-xl border border-border bg-surface overflow-hidden">
+        <div className="xb-surface flex flex-col rounded-2xl overflow-hidden">
           {/* Conversation Stream */}
-          <div className="max-h-[60dvh] min-h-80 space-y-4 overflow-y-auto p-5">
+          <div className="max-h-[62dvh] min-h-80 space-y-4 overflow-y-auto p-5 sm:p-6">
             {messages.length === 0 ? (
               <p className="py-8 text-center text-sm text-secondary">{t('common.empty')}</p>
             ) : (
@@ -136,7 +137,7 @@ export function TicketDetailPage({ ticketId }: { ticketId: number }) {
                   key={msg.id}
                   className={cn(
                     'flex flex-col max-w-[85%] sm:max-w-[72%]',
-                    msg.is_me ? 'ml-auto items-end' : 'mr-auto items-start',
+                    msg.is_me ? 'ms-auto items-end' : 'me-auto items-start',
                   )}
                 >
                   <div className="mb-1 flex items-center gap-2 text-xs text-muted tabular-nums">
@@ -147,10 +148,10 @@ export function TicketDetailPage({ ticketId }: { ticketId: number }) {
                   </div>
                   <div
                     className={cn(
-                      'rounded-xl px-4 py-2.5 text-sm whitespace-pre-wrap break-words leading-relaxed',
+                      'rounded-2xl px-4 py-2.5 text-sm whitespace-pre-wrap break-words leading-relaxed shadow-xs',
                       msg.is_me
-                        ? 'bg-brand text-brand-fg'
-                        : 'border border-border bg-subtle/60 text-foreground',
+                        ? 'bg-brand text-brand-fg rounded-br-md'
+                        : 'border border-border bg-subtle/65 text-foreground rounded-bl-md',
                     )}
                   >
                     {msg.message}
@@ -162,16 +163,16 @@ export function TicketDetailPage({ ticketId }: { ticketId: number }) {
           </div>
 
           {/* Composer or Closed Notice */}
-          <div className="border-t border-border bg-subtle/30 p-4">
+          <div className="border-t border-border/80 bg-subtle/35 p-4">
             {ticket.status === 0 ? (
               <form onSubmit={handleReply} className="flex flex-col gap-3 sm:flex-row sm:items-end">
-                <textarea
+                <Textarea
                   rows={3}
                   required
                   value={replyText}
                   onChange={(e) => setReplyText(e.target.value)}
                   placeholder={t('ticket.messagePlaceholder')}
-                  className="flex-1 rounded-lg border border-border bg-surface p-3 text-sm text-foreground placeholder:text-muted focus:border-brand focus:outline-none focus:ring-2 focus:ring-brand/25"
+                  className="flex-1"
                 />
                 <Button
                   type="submit"

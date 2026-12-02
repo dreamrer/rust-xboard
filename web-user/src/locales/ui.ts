@@ -1,11 +1,45 @@
-export type SupportedLocale = 'zh-CN' | 'zh-TW' | 'en-US' | 'ru-RU';
+import {
+  AR_SA_MESSAGES,
+  ES_ES_MESSAGES,
+  FR_FR_MESSAGES,
+  JA_JP_MESSAGES,
+} from './extra-ui';
+
+export type SupportedLocale =
+  | 'zh-CN'
+  | 'zh-TW'
+  | 'en-US'
+  | 'fr-FR'
+  | 'ja-JP'
+  | 'ru-RU'
+  | 'es-ES'
+  | 'ar-SA';
+
+export const SUPPORTED_LOCALES: readonly SupportedLocale[] = [
+  'zh-CN',
+  'zh-TW',
+  'en-US',
+  'fr-FR',
+  'ja-JP',
+  'ru-RU',
+  'es-ES',
+  'ar-SA',
+] as const;
 
 export const LOCALE_LABELS: Record<SupportedLocale, string> = {
   'zh-CN': '简体中文',
   'zh-TW': '繁體中文',
   'en-US': 'English',
+  'fr-FR': 'Français',
+  'ja-JP': '日本語',
   'ru-RU': 'Русский',
+  'es-ES': 'Español',
+  'ar-SA': 'العربية',
 };
+
+export function isRtlLocale(locale: SupportedLocale): boolean {
+  return locale === 'ar-SA';
+}
 
 export const UI_MESSAGES: Record<SupportedLocale, Record<string, string>> = {
   'zh-CN': {
@@ -972,4 +1006,8 @@ export const UI_MESSAGES: Record<SupportedLocale, Record<string, string>> = {
     'profile.sessionsTitle': 'Активные сессии устройств',
     'profile.revokeSession': 'Завершить',
   },
+  'fr-FR': FR_FR_MESSAGES,
+  'ja-JP': JA_JP_MESSAGES,
+  'es-ES': ES_ES_MESSAGES,
+  'ar-SA': AR_SA_MESSAGES,
 };

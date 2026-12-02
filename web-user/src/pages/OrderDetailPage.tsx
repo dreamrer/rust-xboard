@@ -175,32 +175,34 @@ export function OrderDetailPage({ tradeNo }: { tradeNo: string }) {
     <div className="space-y-6">
       <div className="flex items-center justify-between gap-4">
         <div className="flex items-center gap-3">
-          <Button asChild variant="ghost" size="sm">
+          <Button asChild variant="outline" size="sm">
             <Link to="/orders">
-              <ArrowLeft className="h-4 w-4" />
+              <ArrowLeft className="h-4 w-4 rtl:rotate-180" />
               <span>{t('common.back')}</span>
             </Link>
           </Button>
-          <h1 className="text-xl font-semibold text-foreground">{t('order.detailTitle')}</h1>
+          <h1 className="text-2xl font-bold tracking-tight text-foreground">
+            {t('order.detailTitle')}
+          </h1>
         </div>
       </div>
 
       {orderQuery.isLoading || !order ? (
-        <div className="rounded-xl border border-border bg-surface p-8 text-sm text-secondary">
+        <div className="xb-surface rounded-2xl p-8 text-sm text-secondary">
           {t('common.loading')}
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
           {/* Left: Order Breakdown */}
-          <section className="rounded-xl border border-border bg-surface p-6 lg:col-span-7 space-y-5">
-            <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border pb-4">
+          <section className="xb-surface rounded-2xl p-6 sm:p-7 lg:col-span-7 space-y-5">
+            <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border/80 pb-4">
               <div>
                 <p className="text-xs text-secondary">{t('order.tradeNo')}</p>
                 <p className="mt-1 font-mono text-sm font-semibold text-foreground">
                   {order.trade_no}
                 </p>
               </div>
-              <span className="rounded-md bg-brand-soft px-2.5 py-1 text-xs font-medium text-brand">
+              <span className="rounded-lg bg-brand-soft px-2.5 py-1 text-xs font-semibold text-brand">
                 {t(`order.status.${order.status}`)}
               </span>
             </div>
@@ -279,16 +281,16 @@ export function OrderDetailPage({ tradeNo }: { tradeNo: string }) {
           </section>
 
           {/* Right: Payment Gateway Selection & Polling */}
-          <section className="rounded-xl border border-border bg-surface p-6 lg:col-span-5 flex flex-col justify-between gap-5">
+          <section className="xb-surface rounded-2xl p-6 sm:p-7 lg:col-span-5 flex flex-col justify-between gap-5">
             {order.status === 0 ? (
               <>
                 <div className="space-y-4">
-                  <h2 className="text-base font-semibold text-foreground">
+                  <h2 className="text-base font-bold text-foreground">
                     {t('order.paymentMethod')}
                   </h2>
 
                   {order.total_amount > 0 && (
-                    <div className="space-y-2">
+                    <div className="space-y-2.5">
                       {paymentMethods.map((method) => {
                         const selected = method.id === selectedMethodId;
                         return (
@@ -297,10 +299,10 @@ export function OrderDetailPage({ tradeNo }: { tradeNo: string }) {
                             type="button"
                             onClick={() => setSelectedMethodId(method.id)}
                             className={cn(
-                              'flex w-full items-center justify-between rounded-lg border px-3.5 py-3 text-left text-sm transition-colors duration-150 cursor-pointer',
+                              'flex w-full items-center justify-between rounded-xl border px-4 py-3 text-start text-sm transition-[border-color,background-color,color] duration-180 cursor-pointer',
                               selected
-                                ? 'border-brand bg-brand-soft text-brand font-medium'
-                                : 'border-border bg-surface text-foreground hover:bg-subtle',
+                                ? 'border-brand bg-brand-soft text-brand font-semibold'
+                                : 'border-border bg-surface text-foreground hover:bg-subtle/60',
                             )}
                           >
                             <span className="flex items-center gap-2.5">

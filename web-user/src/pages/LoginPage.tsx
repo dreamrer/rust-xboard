@@ -105,13 +105,15 @@ export function LoginPage() {
       appDescription={guestConfig.data?.app_description}
       logo={guestConfig.data?.logo}
     >
-      <div className="mb-6">
-        <h1 className="text-2xl font-semibold text-foreground">{t('auth.signInTitle')}</h1>
-        <p className="mt-1.5 text-sm text-secondary">{t('auth.signInSubtitle')}</p>
+      <div className="mb-7">
+        <h1 className="text-2xl sm:text-[1.75rem] font-bold tracking-tight text-foreground">
+          {t('auth.signInTitle')}
+        </h1>
+        <p className="mt-1.5 text-sm text-secondary leading-relaxed">{t('auth.signInSubtitle')}</p>
       </div>
 
       <Tabs defaultValue="password" className="w-full">
-        <TabsList className="grid w-full grid-cols-2 mb-5">
+        <TabsList className="grid w-full grid-cols-2 mb-6">
           <TabsTrigger value="password">{t('auth.passwordTab')}</TabsTrigger>
           <TabsTrigger value="magic">{t('auth.magicLinkTab')}</TabsTrigger>
         </TabsList>

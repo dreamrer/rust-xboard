@@ -163,16 +163,16 @@ export function ProfilePage() {
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-xl font-semibold text-foreground">{t('profile.title')}</h1>
+        <h1 className="text-2xl font-bold tracking-tight text-foreground">{t('profile.title')}</h1>
         {user?.email && <p className="mt-1 text-sm text-secondary">{user.email}</p>}
       </div>
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         {/* Change Password */}
-        <section className="rounded-xl border border-border bg-surface p-6">
+        <section className="xb-surface rounded-2xl p-6">
           <div className="mb-4 flex items-center gap-2">
             <KeyRound className="h-4 w-4 text-brand" />
-            <h2 className="text-base font-semibold text-foreground">
+            <h2 className="text-base font-bold text-foreground">
               {t('profile.changePassword')}
             </h2>
           </div>
@@ -224,13 +224,16 @@ export function ProfilePage() {
 
         {/* Subscription Credential Rotation & Email Reminders */}
         <div className="space-y-6">
-          <section className="rounded-xl border border-border bg-surface p-6 space-y-4">
-            <h2 className="text-base font-semibold text-foreground">
+          <section className="xb-surface rounded-2xl p-6 space-y-4">
+            <h2 className="text-base font-bold text-foreground">
               {t('profile.resetSubTitle')}
             </h2>
             <p className="text-xs text-secondary leading-relaxed">{t('profile.resetSubDesc')}</p>
             {user?.uuid && (
-              <div className="rounded-lg bg-subtle px-3 py-2 font-mono text-xs text-secondary break-all">
+              <div
+                dir="ltr"
+                className="rounded-xl bg-subtle px-3.5 py-2.5 text-left font-mono text-xs text-secondary break-all"
+              >
                 UUID: {user.uuid}
               </div>
             )}
@@ -244,8 +247,8 @@ export function ProfilePage() {
             </Button>
           </section>
 
-          <section className="rounded-xl border border-border bg-surface p-6 space-y-4">
-            <h2 className="text-base font-semibold text-foreground">
+          <section className="xb-surface rounded-2xl p-6 space-y-4">
+            <h2 className="text-base font-bold text-foreground">
               {t('profile.notifications')}
             </h2>
 
@@ -275,16 +278,16 @@ export function ProfilePage() {
       </div>
 
       {/* Telegram Bot Binding */}
-      <section className="rounded-xl border border-border bg-surface p-6 space-y-4">
+      <section className="xb-surface rounded-2xl p-6 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Send className="h-4 w-4 text-brand" />
-            <h2 className="text-base font-semibold text-foreground">
+            <h2 className="text-base font-bold text-foreground">
               {t('profile.telegramTitle')}
             </h2>
           </div>
 
-          <span className="rounded-md bg-subtle px-2.5 py-1 text-xs font-medium text-secondary tabular-nums">
+          <span className="rounded-lg bg-subtle px-2.5 py-1 text-xs font-medium text-secondary tabular-nums">
             {user?.telegram_id
               ? t('profile.telegramBound', { id: user.telegram_id })
               : t('profile.telegramUnbound')}
@@ -295,7 +298,10 @@ export function ProfilePage() {
           <div className="space-y-3 text-sm">
             <p className="text-xs text-secondary">{t('profile.telegramStep1')}</p>
             <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-              <code className="flex-1 break-all rounded-lg border border-border bg-subtle px-3 py-2 text-xs text-foreground">
+              <code
+                dir="ltr"
+                className="flex-1 break-all rounded-xl border border-border bg-subtle px-3.5 py-2.5 text-left text-xs text-foreground"
+              >
                 {bindCommand}
               </code>
               <Button
@@ -336,8 +342,8 @@ export function ProfilePage() {
       </section>
 
       {/* Active Sessions */}
-      <section className="rounded-xl border border-border bg-surface p-6">
-        <h2 className="mb-4 text-base font-semibold text-foreground">
+      <section className="xb-surface rounded-2xl p-6">
+        <h2 className="mb-4 text-base font-bold text-foreground">
           {t('profile.sessionsTitle')}
         </h2>
 

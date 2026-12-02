@@ -60,8 +60,8 @@ function GrowthBadge({ value }: { value: number }) {
   return (
     <span
       className={cn(
-        'inline-flex items-center gap-0.5 text-xs font-medium tabular-nums',
-        positive ? 'text-success' : 'text-danger',
+        'inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-xs font-semibold tabular-nums',
+        positive ? 'bg-success/12 text-success' : 'bg-danger/12 text-danger',
       )}
     >
       {positive ? (
@@ -162,17 +162,17 @@ export function DashboardPage() {
   return (
     <div className="space-y-6">
       {/* Header */}
-      <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
-          <h1 className="text-xl font-semibold text-foreground">运营与财务概览</h1>
-          <p className="text-xs text-secondary">
+          <h1 className="text-2xl font-bold tracking-tight text-foreground">运营与财务概览</h1>
+          <p className="mt-1 text-sm text-secondary">
             实时聚合订单实收金额、用户增长、在线节点心跳与线路流量消耗排行。
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2.5">
           {systemStatusQuery.data && (
-            <span className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface px-3 py-1.5 text-xs text-secondary">
+            <span className="inline-flex items-center gap-2 rounded-xl border border-border bg-surface px-3.5 py-1.5 text-xs font-medium text-secondary shadow-2xs">
               <span
                 className={cn(
                   'h-2 w-2 rounded-full',
@@ -197,70 +197,78 @@ export function DashboardPage() {
 
       {/* Primary KPI Grid */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <div className="rounded-xl border border-border bg-surface p-5">
-          <div className="flex items-center justify-between text-xs text-secondary">
+        <div className="xb-surface rounded-2xl p-5">
+          <div className="flex items-center justify-between text-xs font-medium text-secondary">
             <span>今日实收金额</span>
-            <Coins className="h-4 w-4 text-brand" />
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-brand-soft text-brand">
+              <Coins className="h-4 w-4" />
+            </div>
           </div>
-          <div className="mt-2 flex items-baseline justify-between gap-2">
-            <span className="text-2xl font-semibold text-foreground tabular-nums">
+          <div className="mt-3 flex items-baseline justify-between gap-2">
+            <span className="font-[var(--font-display)] text-2xl font-bold text-foreground tabular-nums">
               {formatCents(s?.todayIncome)}
             </span>
             {s && <GrowthBadge value={s.dayIncomeGrowth} />}
           </div>
-          <p className="mt-2 text-xs text-muted tabular-nums">
+          <p className="mt-2.5 text-xs text-muted tabular-nums">
             今日消耗流量: {formatBytes(s?.todayTraffic.total)}
           </p>
         </div>
 
-        <div className="rounded-xl border border-border bg-surface p-5">
-          <div className="flex items-center justify-between text-xs text-secondary">
+        <div className="xb-surface rounded-2xl p-5">
+          <div className="flex items-center justify-between text-xs font-medium text-secondary">
             <span>本月累计收入</span>
-            <TrendingUp className="h-4 w-4 text-success" />
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-success/12 text-success">
+              <TrendingUp className="h-4 w-4" />
+            </div>
           </div>
-          <div className="mt-2 flex items-baseline justify-between gap-2">
-            <span className="text-2xl font-semibold text-foreground tabular-nums">
+          <div className="mt-3 flex items-baseline justify-between gap-2">
+            <span className="font-[var(--font-display)] text-2xl font-bold text-foreground tabular-nums">
               {formatCents(s?.currentMonthIncome)}
             </span>
             {s && <GrowthBadge value={s.monthIncomeGrowth} />}
           </div>
-          <p className="mt-2 text-xs text-muted tabular-nums">
+          <p className="mt-2.5 text-xs text-muted tabular-nums">
             上月实收: {formatCents(s?.lastMonthIncome)} · 待审佣金:{' '}
             {formatCents(s?.commissionPendingTotal)}
           </p>
         </div>
 
-        <div className="rounded-xl border border-border bg-surface p-5">
-          <div className="flex items-center justify-between text-xs text-secondary">
+        <div className="xb-surface rounded-2xl p-5">
+          <div className="flex items-center justify-between text-xs font-medium text-secondary">
             <span>本月新增用户</span>
-            <Users className="h-4 w-4 text-brand" />
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-brand-soft text-brand">
+              <Users className="h-4 w-4" />
+            </div>
           </div>
-          <div className="mt-2 flex items-baseline justify-between gap-2">
-            <span className="text-2xl font-semibold text-foreground tabular-nums">
+          <div className="mt-3 flex items-baseline justify-between gap-2">
+            <span className="font-[var(--font-display)] text-2xl font-bold text-foreground tabular-nums">
               {s?.currentMonthNewUsers ?? 0}
             </span>
             {s && <GrowthBadge value={s.userGrowth} />}
           </div>
-          <p className="mt-2 text-xs text-muted tabular-nums">
+          <p className="mt-2.5 text-xs text-muted tabular-nums">
             总用户: {s?.totalUsers ?? 0} · 有效订阅: {s?.activeUsers ?? 0}
           </p>
         </div>
 
-        <div className="rounded-xl border border-border bg-surface p-5">
-          <div className="flex items-center justify-between text-xs text-secondary">
+        <div className="xb-surface rounded-2xl p-5">
+          <div className="flex items-center justify-between text-xs font-medium text-secondary">
             <span>实时在线与待办</span>
-            <Activity className="h-4 w-4 text-brand" />
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-brand-soft text-brand">
+              <Activity className="h-4 w-4" />
+            </div>
           </div>
-          <div className="mt-2 flex items-baseline justify-between gap-2 tabular-nums">
-            <span className="text-2xl font-semibold text-foreground">
+          <div className="mt-3 flex items-baseline justify-between gap-2 tabular-nums">
+            <span className="font-[var(--font-display)] text-2xl font-bold text-foreground">
               {s?.onlineUsers ?? 0}{' '}
-              <span className="text-xs font-normal text-secondary">在线用户</span>
+              <span className="font-sans text-xs font-normal text-secondary">在线用户</span>
             </span>
-            <span className="text-xs text-secondary">{s?.onlineNodes ?? 0} 在线节点</span>
+            <span className="text-xs font-medium text-secondary">{s?.onlineNodes ?? 0} 在线节点</span>
           </div>
-          <div className="mt-2 flex items-center justify-between text-xs text-muted tabular-nums">
+          <div className="mt-2.5 flex items-center justify-between text-xs text-muted tabular-nums">
             <span>在线设备: {s?.onlineDevices ?? 0}</span>
-            <Link to="/tickets" className="inline-flex items-center gap-1 text-brand hover:underline">
+            <Link to="/tickets" className="inline-flex items-center gap-1 font-medium text-brand hover:underline">
               <MessageSquare className="h-3 w-3" />
               <span>待办工单: {s?.ticketPendingTotal ?? 0}</span>
             </Link>
@@ -271,11 +279,11 @@ export function DashboardPage() {
       {/* Charts Row: Revenue Trend + Node Traffic Ranking */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         {/* Daily Revenue & Commission Trend */}
-        <section className="rounded-xl border border-border bg-surface p-5 lg:col-span-7">
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+        <section className="xb-surface rounded-2xl p-6 lg:col-span-7">
+          <div className="mb-5 flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h2 className="text-base font-semibold text-foreground">近期收入与返佣趋势</h2>
-              <p className="text-xs text-secondary tabular-nums">
+              <h2 className="text-base font-bold text-foreground">近期收入与返佣趋势</h2>
+              <p className="mt-0.5 text-xs text-secondary tabular-nums">
                 区间总实收 {formatCents(orderTrendQuery.data?.summary.paid_total)}（
                 {orderTrendQuery.data?.summary.paid_count ?? 0} 笔）· 佣金支出{' '}
                 {formatCents(orderTrendQuery.data?.summary.commission_total)}
@@ -293,18 +301,23 @@ export function DashboardPage() {
                 <AreaChart data={orderChartData} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
                   <defs>
                     <linearGradient id="paidFill" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#3b82f6" stopOpacity={0.28} />
-                      <stop offset="95%" stopColor="#3b82f6" stopOpacity={0} />
+                      <stop offset="5%" stopColor="var(--brand)" stopOpacity={0.28} />
+                      <stop offset="95%" stopColor="var(--brand)" stopOpacity={0} />
+                    </linearGradient>
+                    <linearGradient id="commFill" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor="var(--success)" stopOpacity={0.18} />
+                      <stop offset="95%" stopColor="var(--success)" stopOpacity={0} />
                     </linearGradient>
                   </defs>
-                  <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
-                  <XAxis dataKey="date" tick={{ fontSize: 11, fill: 'var(--secondary)' }} />
-                  <YAxis tick={{ fontSize: 11, fill: 'var(--secondary)' }} />
+                  <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" vertical={false} />
+                  <XAxis dataKey="date" tick={{ fontSize: 11, fill: 'var(--secondary)' }} axisLine={false} tickLine={false} />
+                  <YAxis tick={{ fontSize: 11, fill: 'var(--secondary)' }} axisLine={false} tickLine={false} />
                   <Tooltip
                     contentStyle={{
                       backgroundColor: 'var(--surface)',
                       borderColor: 'var(--border)',
-                      borderRadius: '0.5rem',
+                      borderRadius: '0.75rem',
+                      boxShadow: 'var(--shadow-elevated)',
                       fontSize: '12px',
                     }}
                   />
@@ -312,17 +325,17 @@ export function DashboardPage() {
                     type="monotone"
                     dataKey="paidYuan"
                     name="实收金额 (元)"
-                    stroke="#3b82f6"
-                    strokeWidth={2}
+                    stroke="var(--brand)"
+                    strokeWidth={2.2}
                     fill="url(#paidFill)"
                   />
                   <Area
                     type="monotone"
                     dataKey="commissionYuan"
                     name="佣金支出 (元)"
-                    stroke="#10b981"
-                    strokeWidth={1.75}
-                    fillOpacity={0}
+                    stroke="var(--success)"
+                    strokeWidth={1.8}
+                    fill="url(#commFill)"
                   />
                 </AreaChart>
               </ResponsiveContainer>
@@ -331,20 +344,20 @@ export function DashboardPage() {
         </section>
 
         {/* Node Traffic Ranking Bar Chart */}
-        <section className="rounded-xl border border-border bg-surface p-5 lg:col-span-5">
-          <div className="mb-4 flex items-center justify-between gap-2">
+        <section className="xb-surface rounded-2xl p-6 lg:col-span-5">
+          <div className="mb-5 flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Server className="h-4 w-4 text-brand" />
-              <h2 className="text-base font-semibold text-foreground">节点流量排行 (GB)</h2>
+              <h2 className="text-base font-bold text-foreground">节点流量排行 (GB)</h2>
             </div>
 
-            <div className="inline-flex rounded-lg bg-subtle p-0.5 text-xs">
+            <div className="inline-flex rounded-xl border border-border/80 bg-subtle/85 p-1 text-xs">
               <button
                 type="button"
                 onClick={() => setRankDay('today')}
                 className={cn(
-                  'rounded-md px-2.5 py-1 font-medium transition-colors duration-150 cursor-pointer',
-                  rankDay === 'today' ? 'bg-surface text-foreground shadow-xs' : 'text-secondary',
+                  'rounded-lg px-2.5 py-1 font-medium transition-[background-color,color,box-shadow] duration-150 cursor-pointer',
+                  rankDay === 'today' ? 'bg-surface text-foreground shadow-xs' : 'text-secondary hover:text-foreground',
                 )}
               >
                 今日
@@ -353,10 +366,10 @@ export function DashboardPage() {
                 type="button"
                 onClick={() => setRankDay('yesterday')}
                 className={cn(
-                  'rounded-md px-2.5 py-1 font-medium transition-colors duration-150 cursor-pointer',
+                  'rounded-lg px-2.5 py-1 font-medium transition-[background-color,color,box-shadow] duration-150 cursor-pointer',
                   rankDay === 'yesterday'
                     ? 'bg-surface text-foreground shadow-xs'
-                    : 'text-secondary',
+                    : 'text-secondary hover:text-foreground',
                 )}
               >
                 昨日
@@ -377,18 +390,21 @@ export function DashboardPage() {
                   margin={{ top: 4, right: 16, left: 8, bottom: 4 }}
                 >
                   <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" horizontal={false} />
-                  <XAxis type="number" tick={{ fontSize: 11, fill: 'var(--secondary)' }} />
+                  <XAxis type="number" tick={{ fontSize: 11, fill: 'var(--secondary)' }} axisLine={false} tickLine={false} />
                   <YAxis
                     type="category"
                     dataKey="name"
                     width={108}
-                    tick={{ fontSize: 11, fill: 'var(--foreground)' }}
+                    tick={{ fontSize: 11, fill: 'var(--fg)' }}
+                    axisLine={false}
+                    tickLine={false}
                   />
                   <Tooltip
                     contentStyle={{
                       backgroundColor: 'var(--surface)',
                       borderColor: 'var(--border)',
-                      borderRadius: '0.5rem',
+                      borderRadius: '0.75rem',
+                      boxShadow: 'var(--shadow-elevated)',
                       fontSize: '12px',
                     }}
                   />
@@ -396,15 +412,15 @@ export function DashboardPage() {
                     dataKey="downloadGB"
                     name="下行 (GB)"
                     stackId="traffic"
-                    fill="#3b82f6"
+                    fill="var(--brand)"
                     radius={[0, 0, 0, 0]}
                   />
                   <Bar
                     dataKey="uploadGB"
                     name="上行 (GB)"
                     stackId="traffic"
-                    fill="#60a5fa"
-                    radius={[0, 4, 4, 0]}
+                    fill="#93c5fd"
+                    radius={[0, 5, 5, 0]}
                   />
                 </BarChart>
               </ResponsiveContainer>
@@ -415,32 +431,32 @@ export function DashboardPage() {
 
       {/* Traffic Totals Footer Strip */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-        <div className="rounded-xl border border-border bg-surface p-4 tabular-nums">
-          <span className="text-xs text-secondary">今日全站流量 (↑ / ↓)</span>
-          <p className="mt-1 text-base font-semibold text-foreground">
+        <div className="xb-surface rounded-2xl p-5 tabular-nums">
+          <span className="text-xs font-medium text-secondary">今日全站流量 (↑ / ↓)</span>
+          <p className="mt-1.5 font-[var(--font-display)] text-lg font-bold text-foreground">
             {formatBytes(s?.todayTraffic.total)}
           </p>
-          <p className="mt-0.5 text-xs text-muted">
+          <p className="mt-1 text-xs text-muted">
             ↑ {formatBytes(s?.todayTraffic.upload)} · ↓ {formatBytes(s?.todayTraffic.download)}
           </p>
         </div>
 
-        <div className="rounded-xl border border-border bg-surface p-4 tabular-nums">
-          <span className="text-xs text-secondary">本月全站流量 (↑ / ↓)</span>
-          <p className="mt-1 text-base font-semibold text-foreground">
+        <div className="xb-surface rounded-2xl p-5 tabular-nums">
+          <span className="text-xs font-medium text-secondary">本月全站流量 (↑ / ↓)</span>
+          <p className="mt-1.5 font-[var(--font-display)] text-lg font-bold text-foreground">
             {formatBytes(s?.monthTraffic.total)}
           </p>
-          <p className="mt-0.5 text-xs text-muted">
+          <p className="mt-1 text-xs text-muted">
             ↑ {formatBytes(s?.monthTraffic.upload)} · ↓ {formatBytes(s?.monthTraffic.download)}
           </p>
         </div>
 
-        <div className="rounded-xl border border-border bg-surface p-4 tabular-nums">
-          <span className="text-xs text-secondary">历史累计总流量</span>
-          <p className="mt-1 text-base font-semibold text-foreground">
+        <div className="xb-surface rounded-2xl p-5 tabular-nums">
+          <span className="text-xs font-medium text-secondary">历史累计总流量</span>
+          <p className="mt-1.5 font-[var(--font-display)] text-lg font-bold text-foreground">
             {formatBytes(s?.totalTraffic.total)}
           </p>
-          <p className="mt-0.5 text-xs text-muted">
+          <p className="mt-1 text-xs text-muted">
             本月已结佣金: {formatCents(s?.currentMonthCommissionPayout)}
           </p>
         </div>

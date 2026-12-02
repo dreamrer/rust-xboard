@@ -14,7 +14,7 @@ export function DialogOverlay({
   return (
     <DialogPrimitive.Overlay
       className={cn(
-        'fixed inset-0 z-50 bg-black/55 backdrop-blur-[2px] transition-opacity duration-150',
+        'fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-xs transition-opacity duration-180',
         className,
       )}
       {...props}
@@ -32,14 +32,14 @@ export function DialogContent({
       <DialogOverlay />
       <DialogPrimitive.Content
         className={cn(
-          'fixed top-1/2 left-1/2 z-50 grid w-[calc(100%-2rem)] max-w-xl max-h-[90dvh] overflow-y-auto -translate-x-1/2 -translate-y-1/2 gap-4 rounded-xl border border-border bg-surface p-6 text-foreground shadow-xl transition-opacity duration-150',
+          'fixed top-1/2 left-1/2 z-50 grid w-[calc(100%-2rem)] max-w-xl max-h-[90dvh] overflow-y-auto -translate-x-1/2 -translate-y-1/2 gap-4 rounded-2xl border border-border bg-surface p-6 text-foreground shadow-[var(--shadow-elevated)] transition-[opacity,transform] duration-180 ease-[cubic-bezier(0.22,1,0.36,1)]',
           className,
         )}
         {...props}
       >
         {children}
         <DialogPrimitive.Close
-          className="absolute top-4 right-4 rounded-md p-1 text-muted hover:bg-subtle hover:text-foreground transition-colors duration-150 cursor-pointer"
+          className="absolute top-4 right-4 rounded-lg p-1.5 text-muted hover:bg-subtle hover:text-foreground transition-colors duration-150 cursor-pointer"
           aria-label="关闭"
         >
           <X className="h-4 w-4" />
@@ -62,14 +62,14 @@ export function DrawerContent({
       <DialogOverlay />
       <DialogPrimitive.Content
         className={cn(
-          'fixed inset-y-0 right-0 z-50 flex w-full max-w-2xl flex-col border-l border-border bg-surface p-6 text-foreground shadow-2xl overflow-y-auto transition-transform duration-200',
+          'fixed inset-y-0 right-0 z-50 flex w-full max-w-2xl flex-col border-l border-border bg-surface p-6 text-foreground shadow-2xl overflow-y-auto transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]',
           className,
         )}
         {...props}
       >
         {children}
         <DialogPrimitive.Close
-          className="absolute top-4 right-4 rounded-md p-1.5 text-muted hover:bg-subtle hover:text-foreground transition-colors duration-150 cursor-pointer"
+          className="absolute top-4 right-4 rounded-lg p-1.5 text-muted hover:bg-subtle hover:text-foreground transition-colors duration-150 cursor-pointer"
           aria-label="关闭抽屉"
         >
           <X className="h-4 w-4" />
@@ -92,7 +92,7 @@ export function DialogTitle({
 }: ComponentPropsWithoutRef<typeof DialogPrimitive.Title>) {
   return (
     <DialogPrimitive.Title
-      className={cn('text-base font-semibold leading-snug text-foreground', className)}
+      className={cn('text-base font-bold leading-snug text-foreground', className)}
       {...props}
     />
   );

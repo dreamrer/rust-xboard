@@ -122,9 +122,13 @@ export function RegisterPage() {
       appDescription={guestConfig.data?.app_description}
       logo={guestConfig.data?.logo}
     >
-      <div className="mb-6">
-        <h1 className="text-2xl font-semibold text-foreground">{t('auth.registerTitle')}</h1>
-        <p className="mt-1.5 text-sm text-secondary">{t('auth.registerSubtitle')}</p>
+      <div className="mb-7">
+        <h1 className="text-2xl sm:text-[1.75rem] font-bold tracking-tight text-foreground">
+          {t('auth.registerTitle')}
+        </h1>
+        <p className="mt-1.5 text-sm text-secondary leading-relaxed">
+          {t('auth.registerSubtitle')}
+        </p>
       </div>
 
       <form onSubmit={handleSubmit} className="space-y-4">
@@ -143,7 +147,7 @@ export function RegisterPage() {
               <select
                 value={selectedSuffix}
                 onChange={(e) => setSelectedSuffix(e.target.value)}
-                className="h-10 rounded-lg border border-border bg-surface px-3 text-sm text-foreground focus:border-brand focus:outline-none"
+                className="h-10.5 rounded-xl border border-border bg-surface px-3 text-sm text-foreground focus:border-brand focus:outline-none focus:ring-3 focus:ring-brand/15"
               >
                 {whitelistSuffixes.map((suffix) => (
                   <option key={suffix} value={suffix}>

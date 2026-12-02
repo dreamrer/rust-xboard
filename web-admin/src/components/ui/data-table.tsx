@@ -71,20 +71,20 @@ export function DataTable<TData>({
     : 1;
 
   return (
-    <div className="overflow-hidden rounded-xl border border-border bg-surface">
+    <div className="xb-surface overflow-hidden rounded-2xl">
       <div className="overflow-x-auto">
         <table className="w-full text-left text-sm">
           <thead>
             {table.getHeaderGroups().map((headerGroup) => (
               <tr
                 key={headerGroup.id}
-                className="border-b border-border bg-subtle/45 text-xs font-medium text-secondary"
+                className="border-b border-border bg-subtle/50 text-xs font-medium text-secondary"
               >
                 {headerGroup.headers.map((header) => {
                   const canSort = header.column.getCanSort();
                   const sorted = header.column.getIsSorted();
                   return (
-                    <th key={header.id} className="px-4 py-3 whitespace-nowrap">
+                    <th key={header.id} className="px-4 py-3.5 whitespace-nowrap">
                       {header.isPlaceholder ? null : canSort ? (
                         <button
                           type="button"
@@ -111,12 +111,12 @@ export function DataTable<TData>({
               </tr>
             ))}
           </thead>
-          <tbody className="divide-y divide-border tabular-nums">
+          <tbody className="divide-y divide-border/75 tabular-nums">
             {isLoading ? (
               <tr>
                 <td
                   colSpan={columns.length}
-                  className="px-4 py-10 text-center text-sm text-secondary"
+                  className="px-4 py-12 text-center text-sm text-secondary"
                 >
                   正在加载数据...
                 </td>
@@ -125,7 +125,7 @@ export function DataTable<TData>({
               <tr>
                 <td
                   colSpan={columns.length}
-                  className="px-4 py-10 text-center text-sm text-secondary"
+                  className="px-4 py-12 text-center text-sm text-secondary"
                 >
                   {emptyText}
                 </td>
@@ -136,11 +136,11 @@ export function DataTable<TData>({
                   key={row.id}
                   className={cn(
                     'hover:bg-subtle/35 transition-colors duration-150',
-                    row.getIsSelected() && 'bg-brand-soft/45',
+                    row.getIsSelected() && 'bg-brand-soft/60',
                   )}
                 >
                   {row.getVisibleCells().map((cell) => (
-                    <td key={cell.id} className="px-4 py-3 align-middle">
+                    <td key={cell.id} className="px-4 py-3.5 align-middle">
                       {flexRender(cell.column.columnDef.cell, cell.getContext())}
                     </td>
                   ))}
@@ -152,9 +152,10 @@ export function DataTable<TData>({
       </div>
 
       {pagination && (
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border px-4 py-3 text-xs text-secondary tabular-nums">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border/80 bg-subtle/25 px-4 py-3 text-xs text-secondary tabular-nums">
           <span>
-            共 {pagination.total} 条记录 · 第 {pagination.page} / {totalPages} 页
+            共 <strong className="font-semibold text-foreground">{pagination.total}</strong> 条记录 · 第{' '}
+            {pagination.page} / {totalPages} 页
           </span>
           <div className="flex items-center gap-1.5">
             <Button

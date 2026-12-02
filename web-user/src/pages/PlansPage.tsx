@@ -6,6 +6,7 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { ApiRequestError, apiClient, type Schemas, unwrapEnvelope } from '@/api/client';
 import { Button } from '@/components/ui/button';
+import { SegmentedControl } from '@/components/ui/controls';
 import {
   Dialog,
   DialogContent,
@@ -42,8 +43,6 @@ function getAvailablePeriods(plan: Schemas['PublicPlanDto']): AvailablePeriod[] 
 }
 
 function formatPlanQuota(transferEnable: number): string {
-  // Backend PublicPlanDto formats transfer_enable in GB (e.g. 100 => 100 GB).
-  // Fallback to formatBytes if raw bytes are returned.
   if (transferEnable >= 1_048_576) {
     return formatBytes(transferEnable);
   }
@@ -82,15 +81,20 @@ export function PlansPage() {
     [plansQuery.data],
   );
 
-  const allTags = useMemo(() => {
+  const tagOptions = useMemo(() => {
     const set = new Set<string>();
     for (const plan of plans) {
       for (const tag of plan.tags) {
         if (tag.trim()) set.add(tag.trim());
       }
     }
-    return Array.from(set);
-  }, [plans]);
+    const tags = Array.from(set);
+    if (tags.length === 0) return [];
+    return [
+      { value: 'ALL', label: t('common.all') },
+      ...tags.map((tag) => ({ value: tag, label: tag })),
+    ];
+  }, [plans, t]);
 
   const filteredPlans = useMemo(() => {
     if (selectedTag === 'ALL') return plans;
@@ -178,54 +182,32 @@ export function PlansPage() {
   const estimatedTotalCents = Math.max(0, basePriceCents - discountCents);
 
   return (
-    <div className="space-y-6">
-      <div>
-        <h1 className="text-xl font-semibold text-foreground">{t('plan.title')}</h1>
-        <p className="mt-1 text-sm text-secondary">{t('plan.subtitle')}</p>
+    <div className="space-y-7">
+      <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight text-foreground">{t('plan.title')}</h1>
+          <p className="mt-1 text-sm text-secondary">{t('plan.subtitle')}</p>
+        </div>
+
+        {tagOptions.length > 0 && (
+          <SegmentedControl
+            options={tagOptions}
+            value={selectedTag}
+            onChange={setSelectedTag}
+          />
+        )}
       </div>
 
-      {allTags.length > 0 && (
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setSelectedTag('ALL')}
-            className={cn(
-              'rounded-lg px-3 py-1.5 text-xs font-medium transition-colors duration-150 cursor-pointer',
-              selectedTag === 'ALL'
-                ? 'bg-brand text-brand-fg'
-                : 'border border-border bg-surface text-secondary hover:text-foreground',
-            )}
-          >
-            {t('common.all')}
-          </button>
-          {allTags.map((tag) => (
-            <button
-              key={tag}
-              type="button"
-              onClick={() => setSelectedTag(tag)}
-              className={cn(
-                'rounded-lg px-3 py-1.5 text-xs font-medium transition-colors duration-150 cursor-pointer',
-                selectedTag === tag
-                  ? 'bg-brand text-brand-fg'
-                  : 'border border-border bg-surface text-secondary hover:text-foreground',
-              )}
-            >
-              {tag}
-            </button>
-          ))}
-        </div>
-      )}
-
       {plansQuery.isLoading ? (
-        <div className="rounded-xl border border-border bg-surface p-8 text-sm text-secondary">
+        <div className="xb-surface rounded-2xl p-8 text-sm text-secondary">
           {t('common.loading')}
         </div>
       ) : filteredPlans.length === 0 ? (
-        <div className="rounded-xl border border-border bg-surface p-8 text-center text-sm text-secondary">
+        <div className="xb-surface rounded-2xl p-10 text-center text-sm text-secondary">
           {t('common.empty')}
         </div>
       ) : (
-        <div className="grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-3">
+        <div className="grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3">
           {filteredPlans.map((plan) => {
             const periods = getAvailablePeriods(plan);
             const headlinePeriod = periods[0];
@@ -238,28 +220,21 @@ export function PlansPage() {
             return (
               <div
                 key={plan.id}
-                className="flex flex-col justify-between rounded-xl border border-border bg-surface p-6"
+                className="xb-surface-interactive flex flex-col justify-between rounded-2xl p-6 sm:p-7"
               >
                 <div>
-                  <div className="flex items-start justify-between gap-2">
-                    <h2 className="text-lg font-semibold text-foreground">{plan.name}</h2>
+                  <div>
+                    <h2 className="text-xl font-bold text-foreground">{plan.name}</h2>
                     {plan.tags.length > 0 && (
-                      <div className="flex flex-wrap gap-1">
-                        {plan.tags.map((tag) => (
-                          <span
-                            key={tag}
-                            className="rounded-md bg-brand-soft px-2 py-0.5 text-xs font-medium text-brand"
-                          >
-                            {tag}
-                          </span>
-                        ))}
-                      </div>
+                      <p className="mt-1 text-xs font-medium text-brand">
+                        {plan.tags.join(' · ')}
+                      </p>
                     )}
                   </div>
 
                   {headlinePeriod && (
-                    <div className="mt-4 flex items-baseline gap-1.5 tabular-nums">
-                      <span className="text-3xl font-semibold text-foreground">
+                    <div className="mt-5 flex items-baseline gap-1.5 tabular-nums">
+                      <span className="font-[var(--font-display)] text-3xl sm:text-4xl font-bold tracking-tight text-foreground">
                         {formatCents(headlinePeriod.priceCents, currencySymbol)}
                       </span>
                       <span className="text-sm text-secondary">
@@ -268,32 +243,33 @@ export function PlansPage() {
                     </div>
                   )}
 
-                  <div className="mt-4 grid grid-cols-2 gap-3 border-y border-border py-3 text-xs">
+                  <div className="mt-5 grid grid-cols-2 gap-4 border-y border-border/80 py-3.5 text-xs">
                     <div>
                       <span className="text-secondary">{t('plan.trafficQuota')}</span>
-                      <p className="mt-0.5 font-semibold text-foreground tabular-nums">
+                      <p className="mt-0.5 text-sm font-semibold text-foreground tabular-nums">
                         {formatPlanQuota(plan.transfer_enable)}
                       </p>
                     </div>
                     <div>
                       <span className="text-secondary">{t('dash.speedLimit')}</span>
-                      <p className="mt-0.5 font-semibold text-foreground tabular-nums">
+                      <p className="mt-0.5 text-sm font-semibold text-foreground tabular-nums">
                         {plan.speed_limit ? `${plan.speed_limit} Mbps` : t('dash.unlimitedSpeed')}
                       </p>
                     </div>
                   </div>
 
                   {plan.content && (
-                    <div className="xb-markdown mt-4 text-sm">
+                    <div className="xb-markdown mt-5 text-sm">
                       <ReactMarkdown remarkPlugins={[remarkGfm]}>{plan.content}</ReactMarkdown>
                     </div>
                   )}
                 </div>
 
-                <div className="mt-6 pt-2">
+                <div className="mt-7 pt-1">
                   <Button
                     type="button"
                     className="w-full"
+                    variant={isSoldOut ? 'secondary' : 'default'}
                     disabled={isSoldOut}
                     onClick={() => openPlanCheckout(plan)}
                   >
@@ -322,9 +298,9 @@ export function PlansPage() {
               </DialogHeader>
 
               <div className="space-y-5">
-                <div className="space-y-2">
+                <div className="space-y-2.5">
                   <Label>{t('plan.choosePeriod')}</Label>
-                  <div className="grid grid-cols-2 gap-2">
+                  <div className="grid grid-cols-2 gap-2.5">
                     {modalPeriods.map((period) => {
                       const active = period.key === selectedPeriod;
                       return (
@@ -342,10 +318,10 @@ export function PlansPage() {
                             }
                           }}
                           className={cn(
-                            'flex items-center justify-between rounded-lg border px-3 py-2.5 text-left text-sm transition-colors duration-150 cursor-pointer tabular-nums',
+                            'flex items-center justify-between rounded-xl border px-3.5 py-3 text-start text-sm transition-[border-color,background-color,color] duration-180 cursor-pointer tabular-nums',
                             active
-                              ? 'border-brand bg-brand-soft text-brand font-medium'
-                              : 'border-border bg-surface text-foreground hover:bg-subtle',
+                              ? 'border-brand bg-brand-soft text-brand font-semibold'
+                              : 'border-border bg-surface text-foreground hover:bg-subtle/60',
                           )}
                         >
                           <span>{t(`plan.period.${period.key}`)}</span>
@@ -390,7 +366,7 @@ export function PlansPage() {
                   )}
                 </div>
 
-                <div className="space-y-2 border-t border-border pt-4 text-sm tabular-nums">
+                <div className="space-y-2 rounded-xl bg-subtle/65 p-4 text-sm tabular-nums">
                   <div className="flex items-center justify-between text-secondary">
                     <span>{t('plan.subtotal')}</span>
                     <span>{formatCents(basePriceCents, currencySymbol)}</span>
@@ -401,7 +377,7 @@ export function PlansPage() {
                       <span>-{formatCents(discountCents, currencySymbol)}</span>
                     </div>
                   )}
-                  <div className="flex items-center justify-between pt-1 text-base font-semibold text-foreground">
+                  <div className="flex items-center justify-between border-t border-border/80 pt-2.5 text-base font-bold text-foreground">
                     <span>{t('plan.estimatedTotal')}</span>
                     <span>{formatCents(estimatedTotalCents, currencySymbol)}</span>
                   </div>

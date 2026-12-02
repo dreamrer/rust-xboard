@@ -111,6 +111,7 @@ const nodeFormSchema = z.object({
   realitySpiderX: z.string(),
   realityMldsa65Seed: z.string(),
   realityMldsa65Verify: z.string(),
+  realitySupportX25519Mlkem768: z.boolean(),
 
   // Xray v26 Finalmask & Node Custom Outbounds / Routes (JSON)
   finalmaskText: z.string(),
@@ -179,7 +180,11 @@ function formatOptionalJson(val: unknown): string {
   }
 }
 
-function parseOptionalJson(raw: string, label: string, expectArray = false): unknown | null {
+function parseOptionalJson(
+  raw: string,
+  label: string,
+  expectedType: 'object' | 'array',
+): unknown | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   let parsed: unknown;
@@ -188,13 +193,42 @@ function parseOptionalJson(raw: string, label: string, expectArray = false): unk
   } catch {
     throw new Error(`${label} 必须是合法的 JSON 格式`);
   }
-  if (expectArray && !Array.isArray(parsed)) {
-    throw new Error(`${label} 必须是 JSON 数组（例如 [...]）`);
+  if (expectedType === 'array') {
+    if (!Array.isArray(parsed)) {
+      throw new Error(`${label} 必须是 JSON 数组（例如 [...]）`);
+    }
+    return parsed;
   }
-  if (!expectArray && (typeof parsed !== 'object' || parsed === null)) {
-    throw new Error(`${label} 必须是 JSON 对象或数组`);
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new Error(`${label} 必须是 JSON 对象（例如 {...}），不能是数组或基础类型`);
   }
   return parsed;
+}
+
+function stripHostHeader(headersVal: unknown): Record<string, unknown> | undefined {
+  const nextHeaders: Record<string, unknown> = {};
+  for (const [k, val] of Object.entries(readObj(headersVal))) {
+    if (k.toLowerCase() !== 'host') {
+      nextHeaders[k] = val;
+    }
+  }
+  return Object.keys(nextHeaders).length > 0 ? nextHeaders : undefined;
+}
+
+function readTransportHost(
+  netSettings: Record<string, unknown>,
+  netHeaders: Record<string, unknown>,
+  network: string,
+): string {
+  const hostFromArray = Array.isArray(netSettings.host)
+    ? netSettings.host.find((item): item is string => typeof item === 'string' && item.trim().length > 0)?.trim() ?? ''
+    : '';
+  const hostDirect = readStr(netSettings, 'host', '') || hostFromArray;
+  const hostHeader = readStr(netHeaders, 'Host', readStr(netHeaders, 'host', ''));
+  if (network === 'xhttp' || network === 'h2') {
+    return hostDirect || hostHeader;
+  }
+  return hostHeader || hostDirect;
 }
 
 function buildDefaultValues(node: Schemas['AdminServerDto'] | null): NodeFormValues {
@@ -245,6 +279,7 @@ function buildDefaultValues(node: Schemas['AdminServerDto'] | null): NodeFormVal
       realitySpiderX: '/',
       realityMldsa65Seed: '',
       realityMldsa65Verify: '',
+      realitySupportX25519Mlkem768: false,
       finalmaskText: '',
       customOutboundsText: '',
       customRoutesText: '',
@@ -293,6 +328,8 @@ function buildDefaultValues(node: Schemas['AdminServerDto'] | null): NodeFormVal
     ? ps.padding_scheme.map(String).join('\n')
     : DEFAULT_ANYTLS_PADDING;
 
+  const networkVal = readStr(ps, 'network', 'tcp');
+
   return {
     serverType: normalizedType,
     name: node.name,
@@ -308,9 +345,9 @@ function buildDefaultValues(node: Schemas['AdminServerDto'] | null): NodeFormVal
     routeIds: node.route_ids,
     show: node.show,
     enabled: node.enabled,
-    network: readStr(ps, 'network', 'tcp'),
+    network: networkVal,
     wsPath: readStr(netSettings, 'path', '/'),
-    wsHost: readStr(netHeaders, 'Host', readStr(netSettings, 'host', '')),
+    wsHost: readTransportHost(netSettings, netHeaders, networkVal),
     grpcServiceName: readStr(netSettings, 'serviceName', 'grpc'),
     xhttpMode: readStr(netSettings, 'mode', 'auto'),
     xhttpExtraText: formatOptionalJson(netSettings.extra),
@@ -351,6 +388,11 @@ function buildDefaultValues(node: Schemas['AdminServerDto'] | null): NodeFormVal
       'mldsa65Verify',
       readStr(realitySettings, 'mldsa65_verify', readStr(realitySettings, 'pqv', '')),
     ),
+    realitySupportX25519Mlkem768: readBool(
+      realitySettings,
+      'support_x25519mlkem768',
+      readBool(realitySettings, 'support-x25519mlkem768', false),
+    ),
     finalmaskText: formatOptionalJson(ps.finalmask),
     customOutboundsText: formatOptionalJson(node.custom_outbounds),
     customRoutesText: formatOptionalJson(node.custom_routes),
@@ -389,7 +431,11 @@ function serializeProtocolSettings(
     .map((s) => s.trim())
     .filter(Boolean);
 
-  const parsedFinalmask = parseOptionalJson(v.finalmaskText, 'Finalmask 配置', false);
+  const parsedFinalmask = parseOptionalJson(v.finalmaskText, 'Finalmask 配置', 'object');
+  const preservedTlsSettings =
+    preserveExisting && base.tls_settings !== undefined ? base.tls_settings : null;
+  const preservedRealitySettings =
+    preserveExisting && base.reality_settings !== undefined ? base.reality_settings : null;
 
   const buildTransportSettings = () => {
     const netBase =
@@ -397,15 +443,27 @@ function serializeProtocolSettings(
         ? { ...existingNetSettings }
         : {};
     if (v.network === 'xhttp') {
-      const parsedExtra = parseOptionalJson(v.xhttpExtraText, 'XHTTP extra 配置', false);
+      const parsedExtra = parseOptionalJson(v.xhttpExtraText, 'XHTTP extra 配置', 'object');
+      if (parsedExtra !== null) {
+        const extraHeaders = readObj((parsedExtra as Record<string, unknown>).headers);
+        if (Object.keys(extraHeaders).some((k) => k.toLowerCase() === 'host')) {
+          throw new Error('XHTTP extra.headers 不能包含 Host 字段，请使用上方伪装域名 (Host)');
+        }
+      }
       const next: Record<string, unknown> = {
         ...netBase,
         path: v.wsPath.trim() || '/',
         mode: v.xhttpMode.trim() || 'auto',
       };
+      // Xray XHTTP uses top-level `host` and forbids `Host` inside `headers`; strip stale `headers.Host`
+      const cleanedHeaders = stripHostHeader(netBase.headers);
+      if (cleanedHeaders) {
+        next.headers = cleanedHeaders;
+      } else {
+        delete next.headers;
+      }
       if (v.wsHost.trim()) {
         next.host = v.wsHost.trim();
-        next.headers = { ...readObj(netBase.headers), Host: v.wsHost.trim() };
       } else {
         delete next.host;
       }
@@ -421,11 +479,17 @@ function serializeProtocolSettings(
         ...netBase,
         path: v.wsPath.trim() || '/',
       };
+      const cleanedHeaders = stripHostHeader(netBase.headers);
       if (v.wsHost.trim()) {
-        next.headers = { ...readObj(netBase.headers), Host: v.wsHost.trim() };
+        next.headers = { ...(cleanedHeaders ?? {}), Host: v.wsHost.trim() };
         next.host = v.wsHost.trim();
       } else {
         delete next.host;
+        if (cleanedHeaders) {
+          next.headers = cleanedHeaders;
+        } else {
+          delete next.headers;
+        }
       }
       return next;
     }
@@ -440,6 +504,12 @@ function serializeProtocolSettings(
         ...netBase,
         path: v.wsPath.trim() || '/',
       };
+      const cleanedHeaders = stripHostHeader(netBase.headers);
+      if (cleanedHeaders) {
+        next.headers = cleanedHeaders;
+      } else {
+        delete next.headers;
+      }
       if (v.wsHost.trim()) {
         next.host = [v.wsHost.trim()];
       } else {
@@ -480,6 +550,13 @@ function serializeProtocolSettings(
       delete next.mldsa65Verify;
       delete next.mldsa65_verify;
       delete next.pqv;
+    }
+    if (v.realitySupportX25519Mlkem768) {
+      next.support_x25519mlkem768 = true;
+      delete next['support-x25519mlkem768'];
+    } else {
+      delete next.support_x25519mlkem768;
+      delete next['support-x25519mlkem768'];
     }
     return next;
   };
@@ -528,7 +605,7 @@ function serializeProtocolSettings(
                 alpn,
                 ech: buildEchBlock(existingTlsSettings.ech),
               }
-            : null,
+            : preservedTlsSettings,
         utls: {
           ...existingUtls,
           enabled: v.utlsEnabled,
@@ -565,8 +642,8 @@ function serializeProtocolSettings(
                 alpn,
                 ech: buildEchBlock(existingTlsSettings.ech),
               }
-            : null,
-        reality_settings: v.tlsMode === 2 ? buildRealityBlock() : null,
+            : preservedTlsSettings,
+        reality_settings: v.tlsMode === 2 ? buildRealityBlock() : preservedRealitySettings,
         utls: {
           ...existingUtls,
           enabled: v.utlsEnabled,
@@ -591,8 +668,8 @@ function serializeProtocolSettings(
                 alpn,
                 ech: buildEchBlock(existingTlsSettings.ech),
               }
-            : null,
-        reality_settings: tls === 2 ? buildRealityBlock() : null,
+            : preservedTlsSettings,
+        reality_settings: tls === 2 ? buildRealityBlock() : preservedRealitySettings,
         utls: {
           ...existingUtls,
           enabled: v.utlsEnabled,
@@ -745,12 +822,12 @@ export function NodeFormDrawer({
       const customOutbounds = parseOptionalJson(
         values.customOutboundsText,
         '自定义出站 (custom_outbounds)',
-        true,
+        'array',
       );
       const customRoutes = parseOptionalJson(
         values.customRoutesText,
         '自定义路由 (custom_routes)',
-        true,
+        'array',
       );
 
       return unwrapEnvelope(
@@ -1052,7 +1129,7 @@ export function NodeFormDrawer({
                       <option value="">无流控 (XHTTP / WS / gRPC 推荐)</option>
                       <option value="xtls-rprx-vision">xtls-rprx-vision (TCP + Reality/TLS)</option>
                       <option value="xtls-rprx-vision-udp443">
-                        xtls-rprx-vision-udp443 (允许 UDP 443)
+                        xtls-rprx-vision-udp443 (仅客户端放行 UDP 443，服务端自动规范为 vision)
                       </option>
                     </Select>
                   </div>
@@ -1156,13 +1233,16 @@ export function NodeFormDrawer({
                       </Select>
                     </div>
                     <div className="space-y-1.5 sm:col-span-2">
-                      <Label>XHTTP 扩展参数 extra (选填 JSON)</Label>
+                      <Label>XHTTP 扩展参数 extra (选填 JSON 对象)</Label>
                       <Textarea
                         rows={3}
                         className="font-mono text-xs"
                         placeholder='{"noGRPCHeader":true,"xPaddingBytes":"100-1000","scMaxEachPostBytes":1000000}'
                         {...form.register('xhttpExtraText')}
                       />
+                      <p className="text-[11px] text-secondary">
+                        必须为 JSON 对象（不可填数组）。注意：sing-box 官方不支持 XHTTP，会跳过此类节点，若需兼容 sing-box 请同时保留 TCP/WS/gRPC 节点。
+                      </p>
                     </div>
                   </div>
                 )}
@@ -1283,9 +1363,23 @@ export function NodeFormDrawer({
                     <Label>ML-DSA-65 客户端验证公钥 mldsa65Verify / pqv (选填)</Label>
                     <Input
                       className="font-mono text-xs"
-                      placeholder="自动编码至订阅 pqv 参数"
+                      placeholder="仅 Xray v26+ / Shadowrocket 支持 pqv，Mihomo / Stash / Loon / sing-box 暂不支持"
                       {...form.register('realityMldsa65Verify')}
                     />
+                    <p className="text-[11px] text-secondary">
+                      启用 mldsa65Seed 需要节点端支持读取并传入 Xray-core v26.11.9+（官方未打补丁的 Xboard-Node v1.13 不会消费该字段），且启用后未支持 pqv 的客户端将无法握手。
+                    </p>
+                  </div>
+                  <div className="sm:col-span-2 pt-1">
+                    <label className="inline-flex items-center gap-2 text-xs font-medium text-foreground cursor-pointer">
+                      <Switch
+                        checked={form.watch('realitySupportX25519Mlkem768')}
+                        onCheckedChange={(v) => form.setValue('realitySupportX25519Mlkem768', v)}
+                      />
+                      <span>
+                        Mihomo / Stash 启用 X25519MLKEM768 混合密钥交换 (support-x25519mlkem768，独立于 ML-DSA-65)
+                      </span>
+                    </label>
                   </div>
                 </div>
               </div>
@@ -1474,13 +1568,16 @@ export function NodeFormDrawer({
                 </p>
               </div>
               <div className="space-y-1.5">
-                <Label>Finalmask 流量遮蔽配置 (finalmask JSON)</Label>
+                <Label>Finalmask 流量遮蔽配置 (finalmask JSON 对象)</Label>
                 <Textarea
                   rows={3}
                   className="font-mono text-xs"
                   placeholder='{"tcp":[{"type":"fragment","settings":{"packets":"tlshello","length":"10-20","interval":"10-20"}}]}'
                   {...form.register('finalmaskText')}
                 />
+                <p className="text-[11px] text-secondary">
+                  必须为 JSON 对象（不可填数组）。需要节点后端实际消费 UniProxy 顶层 <code className="font-mono">finalmask</code> 并运行 Xray-core v26.11.9+（未打补丁的 Xboard-Node v1.13 会忽略此字段）。
+                </p>
               </div>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="space-y-1.5">

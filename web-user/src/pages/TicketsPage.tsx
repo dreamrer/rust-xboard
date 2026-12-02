@@ -11,7 +11,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
-import { Input } from '@/components/ui/input';
+import { Input, Textarea } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { formatDateTime } from '@/lib/format';
 import { cn } from '@/lib/utils';
@@ -73,9 +73,9 @@ export function TicketsPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
-          <h1 className="text-xl font-semibold text-foreground">{t('ticket.title')}</h1>
+          <h1 className="text-2xl font-bold tracking-tight text-foreground">{t('ticket.title')}</h1>
           <p className="mt-1 text-sm text-secondary">{t('ticket.subtitle')}</p>
         </div>
 
@@ -86,17 +86,17 @@ export function TicketsPage() {
       </div>
 
       {ticketsQuery.isLoading ? (
-        <div className="rounded-xl border border-border bg-surface p-8 text-sm text-secondary">
+        <div className="xb-surface rounded-2xl p-8 text-sm text-secondary">
           {t('common.loading')}
         </div>
       ) : tickets.length === 0 ? (
-        <div className="rounded-xl border border-border bg-surface p-10 text-center text-sm text-secondary">
+        <div className="xb-surface rounded-2xl p-10 text-center text-sm text-secondary">
           {t('common.empty')}
         </div>
       ) : (
-        <div className="overflow-hidden rounded-xl border border-border bg-surface">
+        <div className="xb-surface overflow-hidden rounded-2xl">
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-sm">
+            <table className="w-full text-start text-sm">
               <thead>
                 <tr className="border-b border-border bg-subtle/40 text-xs font-medium text-secondary">
                   <th className="px-4 py-3">#</th>
@@ -104,7 +104,7 @@ export function TicketsPage() {
                   <th className="px-4 py-3">{t('ticket.level')}</th>
                   <th className="px-4 py-3">{t('order.status')}</th>
                   <th className="px-4 py-3">{t('order.createdAt')}</th>
-                  <th className="px-4 py-3 text-right">{t('common.actions')}</th>
+                  <th className="px-4 py-3 text-end">{t('common.actions')}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-border tabular-nums">
@@ -148,14 +148,14 @@ export function TicketsPage() {
                     <td className="px-4 py-3.5 text-xs text-secondary">
                       {formatDateTime(ticket.updated_at)}
                     </td>
-                    <td className="px-4 py-3.5 text-right">
+                    <td className="px-4 py-3.5 text-end">
                       <Button asChild variant="outline" size="sm">
                         <Link
                           to="/tickets/$ticketId"
                           params={{ ticketId: String(ticket.id) }}
                         >
                           <span>{t('dash.viewNotice')}</span>
-                          <ArrowRight className="h-3.5 w-3.5" />
+                          <ArrowRight className="h-3.5 w-3.5 rtl:rotate-180" />
                         </Link>
                       </Button>
                     </td>
@@ -210,14 +210,13 @@ export function TicketsPage() {
 
             <div className="space-y-1.5">
               <Label htmlFor="ticket-msg">{t('common.submit')}</Label>
-              <textarea
+              <Textarea
                 id="ticket-msg"
                 rows={4}
                 required
                 value={message}
                 onChange={(e) => setMessage(e.target.value)}
                 placeholder={t('ticket.messagePlaceholder')}
-                className="w-full rounded-lg border border-border bg-surface p-3 text-sm text-foreground placeholder:text-muted focus:border-brand focus:outline-none focus:ring-2 focus:ring-brand/25"
               />
             </div>
 

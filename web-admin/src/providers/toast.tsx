@@ -52,12 +52,12 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       {children}
       <div
         aria-live="polite"
-        className="pointer-events-none fixed right-4 bottom-4 z-50 flex max-w-sm flex-col gap-2"
+        className="pointer-events-none fixed right-4 bottom-4 z-50 flex max-w-sm flex-col gap-2.5"
       >
         {items.map((item) => (
           <div
             key={item.id}
-            className="pointer-events-auto flex items-start gap-2.5 rounded-lg border border-border bg-surface px-4 py-3 text-sm text-foreground shadow-lg transition-opacity duration-150"
+            className="pointer-events-auto flex items-start gap-3 rounded-xl border border-border bg-surface/95 backdrop-blur-md px-4 py-3 text-sm text-foreground shadow-[var(--shadow-elevated)] transition-opacity duration-180"
           >
             {item.variant === 'success' && (
               <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-success" />
@@ -72,7 +72,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
             <button
               type="button"
               onClick={() => dismiss(item.id)}
-              className="text-muted hover:text-foreground transition-colors duration-150 cursor-pointer"
+              className="rounded-md p-0.5 text-muted hover:bg-subtle hover:text-foreground transition-colors duration-150 cursor-pointer"
               aria-label="关闭通知"
             >
               <X className="h-4 w-4" />

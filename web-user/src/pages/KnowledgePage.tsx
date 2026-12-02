@@ -1,9 +1,10 @@
 import { useQuery } from '@tanstack/react-query';
-import { BookOpen, Search } from 'lucide-react';
+import { Search } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { ApiRequestError, apiClient, type Schemas, unwrapEnvelope } from '@/api/client';
+import { SegmentedControl } from '@/components/ui/controls';
 import { Input } from '@/components/ui/input';
 import { formatDate } from '@/lib/format';
 import { cn } from '@/lib/utils';
@@ -94,120 +95,93 @@ export function KnowledgePage() {
     enabled: activeId !== null,
   });
 
-  const categories = useMemo(() => {
-    if (categoriesQuery.data && categoriesQuery.data.length > 0) {
-      return categoriesQuery.data;
-    }
-    return Object.keys(listQuery.data ?? {});
-  }, [categoriesQuery.data, listQuery.data]);
+  const categoryOptions = useMemo(() => {
+    const cats =
+      categoriesQuery.data && categoriesQuery.data.length > 0
+        ? categoriesQuery.data
+        : Object.keys(listQuery.data ?? {});
+    if (cats.length === 0) return [];
+    return [
+      { value: 'ALL', label: t('common.all') },
+      ...cats.map((cat) => ({ value: cat, label: cat })),
+    ];
+  }, [categoriesQuery.data, listQuery.data, t]);
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
-          <h1 className="text-xl font-semibold text-foreground">{t('docs.title')}</h1>
+          <h1 className="text-2xl font-bold tracking-tight text-foreground">{t('docs.title')}</h1>
           <p className="mt-1 text-sm text-secondary">{t('docs.subtitle')}</p>
         </div>
 
-        <div className="relative w-full sm:w-64">
-          <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-muted" />
+        <div className="relative w-full sm:w-68">
+          <Search className="pointer-events-none absolute top-1/2 start-3.5 h-4 w-4 -translate-y-1/2 text-muted" />
           <Input
             value={keyword}
             onChange={(e) => setKeyword(e.target.value)}
             placeholder={t('common.search')}
-            className="pl-9"
+            className="ps-9.5"
           />
         </div>
       </div>
 
-      {/* Category Filter */}
-      {categories.length > 0 && (
-        <div className="flex flex-wrap items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => setSelectedCategory('ALL')}
-            className={cn(
-              'rounded-lg px-3 py-1.5 text-xs font-medium transition-colors duration-150 cursor-pointer',
-              selectedCategory === 'ALL'
-                ? 'bg-brand text-brand-fg'
-                : 'border border-border bg-surface text-secondary hover:text-foreground',
-            )}
-          >
-            {t('common.all')}
-          </button>
-          {categories.map((cat) => (
-            <button
-              key={cat}
-              type="button"
-              onClick={() => setSelectedCategory(cat)}
-              className={cn(
-                'rounded-lg px-3 py-1.5 text-xs font-medium transition-colors duration-150 cursor-pointer',
-                selectedCategory === cat
-                  ? 'bg-brand text-brand-fg'
-                  : 'border border-border bg-surface text-secondary hover:text-foreground',
-              )}
-            >
-              {cat}
-            </button>
-          ))}
-        </div>
+      {categoryOptions.length > 0 && (
+        <SegmentedControl
+          options={categoryOptions}
+          value={selectedCategory}
+          onChange={setSelectedCategory}
+        />
       )}
 
       {listQuery.isLoading ? (
-        <div className="rounded-xl border border-border bg-surface p-8 text-sm text-secondary">
+        <div className="xb-surface rounded-2xl p-8 text-sm text-secondary">
           {t('common.loading')}
         </div>
       ) : flatArticles.length === 0 ? (
-        <div className="rounded-xl border border-border bg-surface p-10 text-center text-sm text-secondary">
+        <div className="xb-surface rounded-2xl p-10 text-center text-sm text-secondary">
           {t('common.empty')}
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
           {/* Article Sidebar */}
-          <aside className="rounded-xl border border-border bg-surface p-3 lg:col-span-4 h-fit">
-            <div className="divide-y divide-border">
-              {flatArticles.map((doc) => {
-                const selected = doc.id === activeId;
-                return (
-                  <button
-                    key={doc.id}
-                    type="button"
-                    onClick={() => setActiveId(doc.id)}
-                    className={cn(
-                      'flex w-full flex-col gap-1 rounded-lg px-3 py-3 text-left transition-colors duration-150 cursor-pointer',
-                      selected
-                        ? 'bg-brand-soft text-brand'
-                        : 'text-foreground hover:bg-subtle',
-                    )}
-                  >
-                    <span className="text-sm font-medium leading-snug">{doc.title}</span>
-                    <span className="text-xs opacity-75 tabular-nums">
-                      {doc.category} · {formatDate(doc.updated_at)}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
+          <aside className="xb-surface rounded-2xl p-2.5 lg:col-span-4 h-fit space-y-1">
+            {flatArticles.map((doc) => {
+              const selected = doc.id === activeId;
+              return (
+                <button
+                  key={doc.id}
+                  type="button"
+                  onClick={() => setActiveId(doc.id)}
+                  className={cn(
+                    'flex w-full flex-col gap-1 rounded-xl px-3.5 py-3 text-start transition-[background-color,color] duration-150 cursor-pointer',
+                    selected
+                      ? 'bg-brand-soft text-brand'
+                      : 'text-foreground hover:bg-subtle/75',
+                  )}
+                >
+                  <span className="text-sm font-semibold leading-snug">{doc.title}</span>
+                  <span className="text-xs opacity-75 tabular-nums">
+                    {doc.category} · {formatDate(doc.updated_at)}
+                  </span>
+                </button>
+              );
+            })}
           </aside>
 
           {/* Markdown Article Reader */}
-          <article className="rounded-xl border border-border bg-surface p-6 sm:p-8 lg:col-span-8 min-h-96">
+          <article className="xb-surface rounded-2xl p-6 sm:p-8 lg:col-span-8 min-h-96">
             {articleQuery.isLoading ? (
               <p className="text-sm text-secondary">{t('common.loading')}</p>
             ) : articleQuery.data ? (
               <div>
-                <div className="mb-6 border-b border-border pb-4">
-                  <div className="flex items-center gap-2 text-xs text-brand font-medium">
-                    <BookOpen className="h-3.5 w-3.5" />
-                    <span>{articleQuery.data.category}</span>
-                    <span className="text-muted">·</span>
-                    <span className="text-secondary tabular-nums">
-                      {formatDate(articleQuery.data.updated_at)}
-                    </span>
-                  </div>
-                  <h2 className="mt-2 text-xl font-semibold text-foreground">
+                <div className="mb-6 border-b border-border/80 pb-5">
+                  <h2 className="text-xl sm:text-2xl font-bold text-foreground">
                     {articleQuery.data.title}
                   </h2>
+                  <p className="mt-1.5 text-xs text-secondary tabular-nums">
+                    {articleQuery.data.category} · {formatDate(articleQuery.data.updated_at)}
+                  </p>
                 </div>
 
                 <div className="xb-markdown">

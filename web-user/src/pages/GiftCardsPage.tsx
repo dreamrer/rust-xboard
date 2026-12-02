@@ -127,12 +127,12 @@ export function GiftCardsPage() {
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-xl font-semibold text-foreground">{t('gift.title')}</h1>
+        <h1 className="text-2xl font-bold tracking-tight text-foreground">{t('gift.title')}</h1>
         <p className="mt-1 text-sm text-secondary">{t('gift.subtitle')}</p>
       </div>
 
       {/* Redemption Box */}
-      <section className="rounded-xl border border-border bg-surface p-6 space-y-5">
+      <section className="xb-surface rounded-2xl p-6 space-y-5">
         <div className="flex flex-col gap-2.5 sm:flex-row">
           <Input
             value={code}
@@ -226,8 +226,8 @@ export function GiftCardsPage() {
       </section>
 
       {/* Redemption History */}
-      <section className="rounded-xl border border-border bg-surface p-6">
-        <h2 className="mb-4 text-base font-semibold text-foreground">{t('gift.historyTitle')}</h2>
+      <section className="xb-surface rounded-2xl p-6">
+        <h2 className="mb-4 text-base font-bold text-foreground">{t('gift.historyTitle')}</h2>
 
         {historyQuery.isLoading ? (
           <p className="py-6 text-sm text-secondary">{t('common.loading')}</p>
@@ -236,31 +236,31 @@ export function GiftCardsPage() {
         ) : (
           <>
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-sm">
+              <table className="w-full text-start text-sm">
                 <thead>
                   <tr className="border-b border-border text-xs font-medium text-secondary">
-                    <th className="pb-2.5 pr-4">{t('gift.title')}</th>
-                    <th className="pb-2.5 pr-4">Code</th>
-                    <th className="pb-2.5 pr-4">{t('dash.rate')}</th>
-                    <th className="pb-2.5 pr-4">{t('order.createdAt')}</th>
-                    <th className="pb-2.5 text-right">{t('common.actions')}</th>
+                    <th className="pb-2.5 pe-4">{t('gift.title')}</th>
+                    <th className="pb-2.5 pe-4">Code</th>
+                    <th className="pb-2.5 pe-4">{t('dash.rate')}</th>
+                    <th className="pb-2.5 pe-4">{t('order.createdAt')}</th>
+                    <th className="pb-2.5 text-end">{t('common.actions')}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border tabular-nums">
                   {records.map((rec) => (
                     <tr key={rec.id}>
-                      <td className="py-3 pr-4">
+                      <td className="py-3 pe-4">
                         <span className="font-medium text-foreground">{rec.template_name}</span>
-                        <span className="ml-2 rounded bg-subtle px-1.5 py-0.5 text-xs text-secondary">
+                        <span className="ms-2 rounded bg-subtle px-1.5 py-0.5 text-xs text-secondary">
                           {rec.template_type_name}
                         </span>
                       </td>
-                      <td className="py-3 pr-4 font-mono text-xs text-secondary">{rec.code}</td>
-                      <td className="py-3 pr-4 text-secondary">{String(rec.multiplier_applied)}x</td>
-                      <td className="py-3 pr-4 text-xs text-secondary">
+                      <td className="py-3 pe-4 font-mono text-xs text-secondary">{rec.code}</td>
+                      <td className="py-3 pe-4 text-secondary">{String(rec.multiplier_applied)}x</td>
+                      <td className="py-3 pe-4 text-xs text-secondary">
                         {formatDateTime(rec.created_at)}
                       </td>
-                      <td className="py-3 text-right">
+                      <td className="py-3 text-end">
                         <Button
                           type="button"
                           variant="ghost"

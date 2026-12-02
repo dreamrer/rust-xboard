@@ -160,9 +160,9 @@ export function InvitesPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
-          <h1 className="text-xl font-semibold text-foreground">{t('invite.title')}</h1>
+          <h1 className="text-2xl font-bold tracking-tight text-foreground">{t('invite.title')}</h1>
           <p className="mt-1 text-sm text-secondary">{t('invite.subtitle')}</p>
         </div>
 
@@ -189,43 +189,43 @@ export function InvitesPage() {
       </div>
 
       {/* 5 Commission Metrics */}
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
-        <div className="rounded-xl border border-border bg-surface p-4">
+      <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 lg:grid-cols-5">
+        <div className="xb-surface rounded-2xl p-4.5">
           <p className="text-xs text-secondary">{t('invite.availableCommission')}</p>
-          <p className="mt-1.5 text-xl font-semibold text-brand tabular-nums">
+          <p className="mt-1.5 font-[var(--font-display)] text-xl font-bold text-brand tabular-nums">
             {formatCents(availableCommissionCents, currencySymbol)}
           </p>
         </div>
-        <div className="rounded-xl border border-border bg-surface p-4">
+        <div className="xb-surface rounded-2xl p-4.5">
           <p className="text-xs text-secondary">{t('invite.settledCommission')}</p>
-          <p className="mt-1.5 text-xl font-semibold text-foreground tabular-nums">
+          <p className="mt-1.5 font-[var(--font-display)] text-xl font-bold text-foreground tabular-nums">
             {formatCents(settledCommissionCents, currencySymbol)}
           </p>
         </div>
-        <div className="rounded-xl border border-border bg-surface p-4">
+        <div className="xb-surface rounded-2xl p-4.5">
           <p className="text-xs text-secondary">{t('invite.pendingCommission')}</p>
-          <p className="mt-1.5 text-xl font-semibold text-foreground tabular-nums">
+          <p className="mt-1.5 font-[var(--font-display)] text-xl font-bold text-foreground tabular-nums">
             {formatCents(pendingCommissionCents, currencySymbol)}
           </p>
         </div>
-        <div className="rounded-xl border border-border bg-surface p-4">
+        <div className="xb-surface rounded-2xl p-4.5">
           <p className="text-xs text-secondary">{t('invite.commissionRate')}</p>
-          <p className="mt-1.5 text-xl font-semibold text-foreground tabular-nums">
+          <p className="mt-1.5 font-[var(--font-display)] text-xl font-bold text-foreground tabular-nums">
             {commissionRatePct}%
           </p>
         </div>
-        <div className="rounded-xl border border-border bg-surface p-4 col-span-2 sm:col-span-1">
+        <div className="xb-surface rounded-2xl p-4.5 col-span-2 sm:col-span-1">
           <p className="text-xs text-secondary">{t('invite.registeredCount')}</p>
-          <p className="mt-1.5 text-xl font-semibold text-foreground tabular-nums">
+          <p className="mt-1.5 font-[var(--font-display)] text-xl font-bold text-foreground tabular-nums">
             {registeredCount}
           </p>
         </div>
       </div>
 
       {/* Invitation Codes Section */}
-      <section className="rounded-xl border border-border bg-surface p-6">
+      <section className="xb-surface rounded-2xl p-6">
         <div className="mb-4 flex items-center justify-between gap-3">
-          <h2 className="text-base font-semibold text-foreground">{t('invite.myCodes')}</h2>
+          <h2 className="text-base font-bold text-foreground">{t('invite.myCodes')}</h2>
           <Button
             type="button"
             variant="outline"
@@ -242,26 +242,26 @@ export function InvitesPage() {
           <p className="py-6 text-center text-sm text-secondary">{t('common.empty')}</p>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-sm">
+            <table className="w-full text-start text-sm">
               <thead>
                 <tr className="border-b border-border text-xs font-medium text-secondary">
-                  <th className="pb-2.5 pr-4">{t('auth.inviteCode')}</th>
-                  <th className="pb-2.5 pr-4">{t('invite.pvCount')}</th>
-                  <th className="pb-2.5 pr-4">{t('order.createdAt')}</th>
-                  <th className="pb-2.5 text-right">{t('common.actions')}</th>
+                  <th className="pb-2.5 pe-4">{t('auth.inviteCode')}</th>
+                  <th className="pb-2.5 pe-4">{t('invite.pvCount')}</th>
+                  <th className="pb-2.5 pe-4">{t('order.createdAt')}</th>
+                  <th className="pb-2.5 text-end">{t('common.actions')}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-border tabular-nums">
                 {codes.map((item) => (
                   <tr key={item.code}>
-                    <td className="py-3 pr-4 font-mono text-sm font-semibold text-foreground">
+                    <td className="py-3 pe-4 font-mono text-sm font-semibold text-foreground">
                       {item.code}
                     </td>
-                    <td className="py-3 pr-4 text-secondary">{item.pv}</td>
-                    <td className="py-3 pr-4 text-xs text-secondary">
+                    <td className="py-3 pe-4 text-secondary">{item.pv}</td>
+                    <td className="py-3 pe-4 text-xs text-secondary">
                       {formatDateTime(item.created_at)}
                     </td>
-                    <td className="py-3 text-right">
+                    <td className="py-3 text-end">
                       <Button
                         type="button"
                         variant="ghost"
@@ -281,8 +281,8 @@ export function InvitesPage() {
       </section>
 
       {/* Commission History Section */}
-      <section className="rounded-xl border border-border bg-surface p-6">
-        <h2 className="mb-4 text-base font-semibold text-foreground">
+      <section className="xb-surface rounded-2xl p-6">
+        <h2 className="mb-4 text-base font-bold text-foreground">
           {t('invite.commissionLogs')}
         </h2>
 
@@ -291,28 +291,28 @@ export function InvitesPage() {
         ) : (
           <>
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-sm">
+              <table className="w-full text-start text-sm">
                 <thead>
                   <tr className="border-b border-border text-xs font-medium text-secondary">
-                    <th className="pb-2.5 pr-4">{t('order.tradeNo')}</th>
-                    <th className="pb-2.5 pr-4">{t('invite.orderAmount')}</th>
-                    <th className="pb-2.5 pr-4">{t('invite.commissionEarned')}</th>
-                    <th className="pb-2.5 text-right">{t('order.createdAt')}</th>
+                    <th className="pb-2.5 pe-4">{t('order.tradeNo')}</th>
+                    <th className="pb-2.5 pe-4">{t('invite.orderAmount')}</th>
+                    <th className="pb-2.5 pe-4">{t('invite.commissionEarned')}</th>
+                    <th className="pb-2.5 text-end">{t('order.createdAt')}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border tabular-nums">
                   {logs.map((log) => (
                     <tr key={log.id}>
-                      <td className="py-3 pr-4 font-mono text-xs text-foreground">
+                      <td className="py-3 pe-4 font-mono text-xs text-foreground">
                         {log.trade_no}
                       </td>
-                      <td className="py-3 pr-4 text-secondary">
+                      <td className="py-3 pe-4 text-secondary">
                         {formatCents(log.order_amount, currencySymbol)}
                       </td>
-                      <td className="py-3 pr-4 font-semibold text-success">
+                      <td className="py-3 pe-4 font-semibold text-success">
                         +{formatCents(log.get_amount, currencySymbol)}
                       </td>
-                      <td className="py-3 text-right text-xs text-secondary">
+                      <td className="py-3 text-end text-xs text-secondary">
                         {formatDateTime(log.created_at)}
                       </td>
                     </tr>

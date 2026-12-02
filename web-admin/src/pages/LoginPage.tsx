@@ -1,7 +1,7 @@
 import { zodResolver } from '@hookform/resolvers/zod';
 import { useMutation } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
-import { Moon, Shield, Sun } from 'lucide-react';
+import { Moon, Sun } from 'lucide-react';
 import { useForm } from 'react-hook-form';
 import { z } from 'zod';
 import {
@@ -72,79 +72,164 @@ export function LoginPage() {
   });
 
   return (
-    <div className="min-h-dvh flex flex-col justify-between bg-background p-4 sm:p-8">
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-2.5">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-brand text-brand-fg">
-            <Shield className="h-4 w-4" />
-          </div>
-          <span className="text-base font-semibold tracking-tight">Xboard 管理控制台</span>
-        </div>
-        <Button variant="ghost" size="icon" onClick={toggleTheme} aria-label="切换主题">
-          {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-        </Button>
-      </div>
-
-      <div className="mx-auto w-full max-w-md rounded-xl border border-border bg-surface p-6 sm:p-8 shadow-sm">
-        <h1 className="text-xl font-semibold text-foreground">管理员身份认证</h1>
-        <p className="mt-1 text-xs text-secondary">
-          请使用具备管理员权限的账号登录系统运维与财务后台。
-        </p>
-
-        <form
-          onSubmit={form.handleSubmit((vals) => loginMutation.mutate(vals))}
-          className="mt-6 space-y-4"
+    <div className="min-h-dvh grid grid-cols-1 lg:grid-cols-12 bg-background text-foreground">
+      {/* Left Engineering Showcase Stage */}
+      <aside className="relative hidden lg:flex lg:col-span-5 xl:col-span-6 flex-col justify-between overflow-hidden bg-[#060b18] p-10 xl:p-14 text-slate-100">
+        <svg
+          viewBox="0 0 800 900"
+          fill="none"
+          className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-90"
+          aria-hidden="true"
         >
-          <div className="space-y-1.5">
-            <Label htmlFor="admin-email">管理员邮箱</Label>
-            <Input
-              id="admin-email"
-              type="email"
-              autoComplete="email"
-              placeholder="admin@example.com"
-              {...form.register('email')}
-            />
-            {form.formState.errors.email && (
-              <p className="text-xs text-danger">{form.formState.errors.email.message}</p>
-            )}
-          </div>
+          <defs>
+            <radialGradient id="adm-glow-1" cx="20%" cy="22%" r="65%">
+              <stop offset="0%" stopColor="#2563eb" stopOpacity="0.34" />
+              <stop offset="55%" stopColor="#1e3a8a" stopOpacity="0.12" />
+              <stop offset="100%" stopColor="#060b18" stopOpacity="0" />
+            </radialGradient>
+            <linearGradient id="adm-grid-line" x1="0" y1="0" x2="800" y2="900" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stopColor="#60a5fa" stopOpacity="0.45" />
+              <stop offset="60%" stopColor="#2563eb" stopOpacity="0.16" />
+              <stop offset="100%" stopColor="#64748b" stopOpacity="0.04" />
+            </linearGradient>
+          </defs>
+          <rect width="800" height="900" fill="url(#adm-glow-1)" />
+          <circle cx="700" cy="170" r="320" stroke="url(#adm-grid-line)" strokeWidth="1.2" />
+          <circle cx="700" cy="170" r="480" stroke="url(#adm-grid-line)" strokeWidth="1" strokeDasharray="6 8" />
+          <circle cx="700" cy="170" r="640" stroke="url(#adm-grid-line)" strokeWidth="1" />
+          <path d="M-40 650 L 840 310" stroke="url(#adm-grid-line)" strokeWidth="1.2" />
+          <path d="M-40 740 L 840 430" stroke="url(#adm-grid-line)" strokeWidth="0.9" />
+          <circle cx="380" cy="488" r="4.5" fill="#60a5fa" />
+          <circle cx="380" cy="488" r="13" stroke="#60a5fa" strokeOpacity="0.28" />
+          <circle cx="575" cy="358" r="4" fill="#93c5fd" />
+        </svg>
 
-          <div className="space-y-1.5">
-            <Label htmlFor="admin-password">登录密码</Label>
-            <Input
-              id="admin-password"
-              type="password"
-              autoComplete="current-password"
-              placeholder="请输入管理员密码"
-              {...form.register('password')}
-            />
-            {form.formState.errors.password && (
-              <p className="text-xs text-danger">{form.formState.errors.password.message}</p>
-            )}
-          </div>
-
-          {!isInjectedSecurePath && (
-            <div className="space-y-1.5">
-              <Label htmlFor="admin-secure-path">后台安全路径 (secure_path)</Label>
-              <Input
-                id="admin-secure-path"
-                placeholder="admin"
-                className="font-mono"
-                {...form.register('securePath')}
+        <div className="relative z-10 flex items-center gap-3">
+          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-blue-500/20 ring-1 ring-blue-300/30 text-blue-300">
+            <svg viewBox="0 0 24 24" fill="none" className="h-5 w-5" aria-hidden="true">
+              <path
+                d="M4 12C4 7.58172 7.58172 4 12 4C16.4183 4 20 7.58172 20 12C20 16.4183 16.4183 20 12 20"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
               />
-              {form.formState.errors.securePath && (
-                <p className="text-xs text-danger">{form.formState.errors.securePath.message}</p>
+              <path
+                d="M7.5 16.5L16.5 7.5M16.5 7.5H11M16.5 7.5V13"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </div>
+          <span className="font-[var(--font-display)] text-xl font-bold tracking-tight text-white">
+            Xboard Admin
+          </span>
+        </div>
+
+        <div className="relative z-10 max-w-lg space-y-3.5">
+          <h2 className="font-[var(--font-display)] text-3xl xl:text-4xl font-semibold leading-[1.16] tracking-tight text-white">
+            集中管控全球节点编排、订阅账务与系统运行状态
+          </h2>
+          <p className="text-sm leading-relaxed text-slate-300/80">
+            支持实时节点心跳同步、多网关收银结算、三级邀请返佣及操作审计追踪。
+          </p>
+        </div>
+      </aside>
+
+      {/* Right Login Form */}
+      <div className="flex min-h-dvh flex-col justify-between lg:col-span-7 xl:col-span-6 bg-background lg:bg-surface p-5 sm:p-8">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2.5 lg:invisible">
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-brand text-brand-fg">
+              <svg viewBox="0 0 24 24" fill="none" className="h-4 w-4" aria-hidden="true">
+                <path
+                  d="M4 12C4 7.58172 7.58172 4 12 4C16.4183 4 20 7.58172 20 12C20 16.4183 16.4183 20 12 20"
+                  stroke="currentColor"
+                  strokeWidth="2.2"
+                  strokeLinecap="round"
+                />
+                <path
+                  d="M7.5 16.5L16.5 7.5M16.5 7.5H11M16.5 7.5V13"
+                  stroke="currentColor"
+                  strokeWidth="2.2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </div>
+            <span className="font-[var(--font-display)] text-base font-bold tracking-tight">
+              Xboard 管理控制台
+            </span>
+          </div>
+          <Button variant="outline" size="icon" onClick={toggleTheme} aria-label="切换主题">
+            {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+          </Button>
+        </div>
+
+        <div className="mx-auto w-full max-w-[410px] rounded-2xl border border-border bg-surface p-6 sm:p-8 shadow-[var(--shadow-card)] lg:border-0 lg:bg-transparent lg:p-2 lg:shadow-none">
+          <h1 className="text-2xl font-bold tracking-tight text-foreground">管理员身份认证</h1>
+          <p className="mt-1.5 text-sm text-secondary">
+            请使用具备管理员权限的账号登录系统运维与财务后台。
+          </p>
+
+          <form
+            onSubmit={form.handleSubmit((vals) => loginMutation.mutate(vals))}
+            className="mt-7 space-y-4"
+          >
+            <div className="space-y-1.5">
+              <Label htmlFor="admin-email">管理员邮箱</Label>
+              <Input
+                id="admin-email"
+                type="email"
+                autoComplete="email"
+                placeholder="admin@example.com"
+                {...form.register('email')}
+              />
+              {form.formState.errors.email && (
+                <p className="text-xs text-danger">{form.formState.errors.email.message}</p>
               )}
             </div>
-          )}
 
-          <Button type="submit" className="w-full" disabled={loginMutation.isPending}>
-            {loginMutation.isPending ? '正在验证权限...' : '进入管理后台'}
-          </Button>
-        </form>
+            <div className="space-y-1.5">
+              <Label htmlFor="admin-password">登录密码</Label>
+              <Input
+                id="admin-password"
+                type="password"
+                autoComplete="current-password"
+                placeholder="请输入管理员密码"
+                {...form.register('password')}
+              />
+              {form.formState.errors.password && (
+                <p className="text-xs text-danger">{form.formState.errors.password.message}</p>
+              )}
+            </div>
+
+            {!isInjectedSecurePath && (
+              <div className="space-y-1.5">
+                <Label htmlFor="admin-secure-path">后台安全路径 (secure_path)</Label>
+                <Input
+                  id="admin-secure-path"
+                  placeholder="admin"
+                  className="font-mono"
+                  {...form.register('securePath')}
+                />
+                {form.formState.errors.securePath && (
+                  <p className="text-xs text-danger">{form.formState.errors.securePath.message}</p>
+                )}
+              </div>
+            )}
+
+            <Button type="submit" size="lg" className="w-full mt-2" disabled={loginMutation.isPending}>
+              {loginMutation.isPending ? '正在验证权限...' : '进入管理后台'}
+            </Button>
+          </form>
+        </div>
+
+        <div className="text-center text-xs text-muted lg:text-left lg:px-2">
+          Xboard Admin Console
+        </div>
       </div>
-
-      <div className="text-center text-xs text-muted">Xboard Rust + PostgreSQL + React 19</div>
     </div>
   );
 }
