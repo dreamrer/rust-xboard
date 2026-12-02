@@ -15,7 +15,9 @@ use crate::crypto::password::{
     validate_new_password, verify_password_async,
 };
 use crate::crypto::{constant_time_eq_str, sha256_hex};
-use crate::db::{pg_kv_del, pg_kv_get, pg_kv_set, pg_kv_take};
+use crate::db::{
+    pg_kv_del, pg_kv_get, pg_kv_incr_with_ttl, pg_kv_set, pg_kv_set_nx, pg_kv_take,
+};
 use crate::error::{AppError, AppResult};
 use crate::models::{Plan, User};
 use crate::security::{sanitize_relative_redirect, validate_public_http_url};
@@ -152,6 +154,32 @@ pub trait PassportStore: Send + Sync {
     fn cache_del(&self, key: &str) -> BoxFuture<'_, AppResult<()>>;
     /// Atomically retrieves and removes `key` (`GETDEL` / Lua script) so one-time tokens cannot be replayed concurrently (`M13`).
     fn cache_take(&self, key: &str) -> BoxFuture<'_, AppResult<Option<String>>>;
+    /// Atomically sets `key` only when absent or expired (`SET key val NX EX ttl`).
+    fn cache_set_nx(&self, key: &str, value: &str, ttl_secs: u64) -> BoxFuture<'_, AppResult<bool>> {
+        let k = key.to_string();
+        let v = value.to_string();
+        Box::pin(async move {
+            if self.cache_get(&k).await?.is_some() {
+                return Ok(false);
+            }
+            self.cache_set(&k, &v, ttl_secs).await?;
+            Ok(true)
+        })
+    }
+    /// Atomically increments an integer rate/failure counter inside a fixed TTL window.
+    fn cache_incr_with_ttl(&self, key: &str, ttl_secs: u64) -> BoxFuture<'_, AppResult<i64>> {
+        let k = key.to_string();
+        Box::pin(async move {
+            let current = self
+                .cache_get(&k)
+                .await?
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(0);
+            let next = current.saturating_add(1);
+            self.cache_set(&k, &next.to_string(), ttl_secs).await?;
+            Ok(next)
+        })
+    }
 
     fn user_exists_by_email(&self, email: &str) -> BoxFuture<'_, AppResult<bool>>;
     fn find_user_by_email(&self, email: &str) -> BoxFuture<'_, AppResult<Option<User>>>;
@@ -222,6 +250,17 @@ impl PassportStore for PgRedisPassportStore {
     fn cache_take(&self, key: &str) -> BoxFuture<'_, AppResult<Option<String>>> {
         let k = key.to_string();
         Box::pin(async move { pg_kv_take(&self.db, &k).await })
+    }
+
+    fn cache_set_nx(&self, key: &str, value: &str, ttl_secs: u64) -> BoxFuture<'_, AppResult<bool>> {
+        let k = key.to_string();
+        let v = value.to_string();
+        Box::pin(async move { pg_kv_set_nx(&self.db, &k, &v, ttl_secs).await })
+    }
+
+    fn cache_incr_with_ttl(&self, key: &str, ttl_secs: u64) -> BoxFuture<'_, AppResult<i64>> {
+        let k = key.to_string();
+        Box::pin(async move { pg_kv_incr_with_ttl(&self.db, &k, ttl_secs).await })
     }
 
     fn user_exists_by_email(&self, email: &str) -> BoxFuture<'_, AppResult<bool>> {
@@ -590,9 +629,13 @@ impl PassportService {
             }
         }
 
-        // Risk-control 3: 60-second per-email send cooldown
+        // Risk-control 3: atomic 60-second per-email send cooldown (`SET NX EX 60`)
         let cooldown_key = cache_keys::last_send_email_verify_timestamp(&email);
-        if self.store.cache_get(&cooldown_key).await?.is_some() {
+        let acquired = self
+            .store
+            .cache_set_nx(&cooldown_key, &Utc::now().timestamp().to_string(), 60)
+            .await?;
+        if !acquired {
             return Err(AppError::business(
                 400,
                 400001,
@@ -617,11 +660,8 @@ impl PassportService {
             .store
             .cache_del(&cache_keys::email_verify_attempts(&email))
             .await;
-        self.store
-            .cache_set(&cooldown_key, &Utc::now().timestamp().to_string(), 60)
-            .await?;
 
-        let _ = self
+        if let Err(err) = self
             .mail
             .send_email(SendMailRequest {
                 email,
@@ -629,7 +669,11 @@ impl PassportService {
                 template_name: "verify".to_string(),
                 template_vars: vars,
             })
-            .await?;
+            .await
+        {
+            let _ = self.store.cache_del(&cooldown_key).await;
+            return Err(err);
+        }
 
         Ok(true)
     }
@@ -660,10 +704,9 @@ impl PassportService {
             .get_bool("register_limit_by_ip_enable", false)
             .await?;
         let ip_key = client_ip.map(cache_keys::register_ip_rate_limit);
-        let mut current_ip_count: i64 = 0;
 
         if ip_limit_enabled && let Some(ref key) = ip_key {
-            current_ip_count = self
+            let current_ip_count = self
                 .store
                 .cache_get(key)
                 .await?
@@ -765,11 +808,11 @@ impl PassportService {
             match cached_code {
                 Some(ref expected) if constant_time_eq_str(expected, code) => {}
                 _ => {
-                    let next_attempts = attempts + 1;
-                    let _ = self
+                    let next_attempts = self
                         .store
-                        .cache_set(&attempts_key, &next_attempts.to_string(), 300)
-                        .await;
+                        .cache_incr_with_ttl(&attempts_key, 300)
+                        .await
+                        .unwrap_or(attempts + 1);
                     if next_attempts >= MAX_EMAIL_CODE_ATTEMPTS {
                         let _ = self.store.cache_del(&verify_key).await;
                     }
@@ -865,10 +908,7 @@ impl PassportService {
                 .await?
                 .max(1);
             let ttl = u64::try_from(expire_mins.saturating_mul(60)).unwrap_or(3600);
-            let _ = self
-                .store
-                .cache_set(key, &(current_ip_count + 1).to_string(), ttl)
-                .await;
+            let _ = self.store.cache_incr_with_ttl(key, ttl).await;
         }
 
         self.issue_auth_data(&created_user).await
@@ -927,10 +967,7 @@ impl PassportService {
             // L14: Run dummy Argon2id verification so non-existent email takes identical CPU time!
             dummy_verify_password_async(&req.password).await;
             if let Some(ref ikey) = ip_err_key {
-                let _ = self
-                    .store
-                    .cache_set(ikey, &(ip_errors + 1).to_string(), 900)
-                    .await;
+                let _ = self.store.cache_incr_with_ttl(ikey, 900).await;
             }
             return Err(AppError::business(
                 400,
@@ -955,16 +992,10 @@ impl PassportService {
                     .await?
                     .max(1);
                 let ttl = u64::try_from(expire_mins.saturating_mul(60)).unwrap_or(3600);
-                let _ = self
-                    .store
-                    .cache_set(&err_key, &(current_errors + 1).to_string(), ttl)
-                    .await;
+                let _ = self.store.cache_incr_with_ttl(&err_key, ttl).await;
             }
             if let Some(ref ikey) = ip_err_key {
-                let _ = self
-                    .store
-                    .cache_set(ikey, &(ip_errors + 1).to_string(), 900)
-                    .await;
+                let _ = self.store.cache_incr_with_ttl(ikey, 900).await;
             }
             return Err(AppError::business(
                 400,
@@ -1036,11 +1067,11 @@ impl PassportService {
         match cached_code {
             Some(ref expected) if constant_time_eq_str(expected, code) => {}
             _ => {
-                let next_attempts = attempts + 1;
-                let _ = self
+                let next_attempts = self
                     .store
-                    .cache_set(&forget_key, &next_attempts.to_string(), 300)
-                    .await;
+                    .cache_incr_with_ttl(&forget_key, 300)
+                    .await
+                    .unwrap_or(attempts + 1);
                 if next_attempts >= 3 {
                     let _ = self.store.cache_del(&verify_key).await;
                 }

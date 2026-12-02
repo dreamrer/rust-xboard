@@ -41,6 +41,9 @@ pub const SOURCE_USER_ACCESS: &str = "user_access";
 pub const SOURCE_ORDER: &str = "order";
 pub const SOURCE_GIFT_CARD: &str = "gift_card";
 
+/// Number of due users processed per atomic `FOR UPDATE` batch transaction during scheduled resets.
+pub const TRAFFIC_RESET_TX_CHUNK_SIZE: usize = 100;
+
 /// Formats raw byte count into human-readable string (`B`, `KB`, `MB`, `GB`, `TB`).
 pub fn format_traffic_bytes(bytes: i64) -> String {
     let clamped = bytes.max(0) as u64;
@@ -326,6 +329,18 @@ pub struct NewTrafficResetLog {
 }
 
 #[derive(Debug, Clone)]
+pub struct ResetUserRequest {
+    pub user_id: i64,
+    pub now: DateTime<Utc>,
+    pub system_reset_method: i16,
+    pub trigger_source: String,
+    pub metadata: Option<Value>,
+    /// When `true` (scheduled/cron resets), re-verifies inside the `FOR UPDATE` row lock
+    /// that the user is still active, holds a valid plan, and `next_reset_at <= now`.
+    pub require_due: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct TrafficResetLogRowWithEmail {
     pub log: TrafficResetLog,
     pub user_email: String,
@@ -351,7 +366,113 @@ pub trait TrafficResetStore: Send + Sync {
         log: NewTrafficResetLog,
     ) -> BoxFuture<'_, AppResult<User>>;
 
+    /// Atomically locks the user row (`FOR UPDATE`), re-validates eligibility/due state,
+    /// computes `old_upload`/`old_download`/`next_reset_at` from the locked snapshot,
+    /// zeroes `u`/`d`, and records `v2_traffic_reset_logs` inside one transaction.
+    /// Returns `Ok(None)` when `req.require_due` is true and the user is no longer due.
+    fn perform_locked_reset_tx(
+        &self,
+        req: ResetUserRequest,
+    ) -> BoxFuture<'_, AppResult<Option<User>>> {
+        Box::pin(async move {
+            let Some((user, plan)) = self.find_user_and_plan(req.user_id).await? else {
+                return if req.require_due {
+                    Ok(None)
+                } else {
+                    Err(AppError::NotFound("用户不存在".to_string()))
+                };
+            };
+            if !user.is_active(req.now) || plan.is_none() {
+                return if req.require_due {
+                    Ok(None)
+                } else {
+                    Err(AppError::business(
+                        400,
+                        400,
+                        "该用户当前不可重置流量（账号未激活、已封禁或无有效套餐）",
+                    ))
+                };
+            }
+            if req.require_due && !user.next_reset_at.is_some_and(|nr| nr <= req.now) {
+                return Ok(None);
+            }
+            let next_reset_at = plan.as_ref().and_then(|p| {
+                calculate_next_reset_at(
+                    p.reset_traffic_method,
+                    req.system_reset_method,
+                    user.expired_at,
+                    req.now,
+                )
+            });
+            let reset_type = plan
+                .as_ref()
+                .map(|p| reset_type_from_method(p.reset_traffic_method, req.system_reset_method))
+                .unwrap_or(RESET_TYPE_MANUAL);
+            let old_total = user.u.saturating_add(user.d);
+            let log = NewTrafficResetLog {
+                user_id: user.id,
+                reset_type: reset_type.to_string(),
+                reset_time: req.now,
+                old_upload: user.u,
+                old_download: user.d,
+                old_total,
+                new_upload: 0,
+                new_download: 0,
+                new_total: 0,
+                trigger_source: req.trigger_source,
+                metadata: req.metadata,
+            };
+            let updated = self
+                .apply_reset_tx(user.id, req.now, next_reset_at, log)
+                .await?;
+            Ok(Some(updated))
+        })
+    }
+
+    /// Atomically locks a small batch of due users (`ORDER BY id ASC FOR UPDATE`), re-validates
+    /// due eligibility under lock, zeroes `u`/`d` in bulk via `UNNEST`, and bulk-inserts
+    /// `v2_traffic_reset_logs` inside a single transaction.
+    fn perform_locked_reset_batch_tx(
+        &self,
+        user_ids: &[i64],
+        now: DateTime<Utc>,
+        system_reset_method: i16,
+        trigger_source: &str,
+    ) -> BoxFuture<'_, AppResult<Vec<User>>> {
+        let ids = user_ids.to_vec();
+        let src = trigger_source.to_string();
+        Box::pin(async move {
+            let mut updated_users = Vec::with_capacity(ids.len());
+            for uid in ids {
+                if let Some(updated) = self
+                    .perform_locked_reset_tx(ResetUserRequest {
+                        user_id: uid,
+                        now,
+                        system_reset_method,
+                        trigger_source: src.clone(),
+                        metadata: None,
+                        require_due: true,
+                    })
+                    .await?
+                {
+                    updated_users.push(updated);
+                }
+            }
+            Ok(updated_users)
+        })
+    }
+
     fn clear_user_cache(&self, user_id: i64, token: &str) -> BoxFuture<'_, AppResult<()>>;
+
+    fn clear_users_cache_batch(&self, items: &[(i64, String)]) -> BoxFuture<'_, AppResult<()>> {
+        let owned = items.to_vec();
+        Box::pin(async move {
+            for (uid, token) in &owned {
+                let _ = self.clear_user_cache(*uid, token).await;
+            }
+            Ok(())
+        })
+    }
 
     fn query_logs(
         &self,
@@ -448,6 +569,258 @@ impl TrafficResetStore for PgRedisTrafficResetStore {
         })
     }
 
+    fn perform_locked_reset_tx(
+        &self,
+        req: ResetUserRequest,
+    ) -> BoxFuture<'_, AppResult<Option<User>>> {
+        Box::pin(async move {
+            let mut tx = self.db.begin().await?;
+            let Some(locked_user): Option<User> =
+                sqlx::query_as("SELECT * FROM v2_user WHERE id = $1 FOR UPDATE")
+                    .bind(req.user_id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+            else {
+                tx.rollback().await?;
+                return if req.require_due {
+                    Ok(None)
+                } else {
+                    Err(AppError::NotFound("用户不存在".to_string()))
+                };
+            };
+
+            let plan: Option<Plan> = if let Some(pid) = locked_user.plan_id {
+                sqlx::query_as("SELECT * FROM v2_plan WHERE id = $1")
+                    .bind(pid)
+                    .fetch_optional(&mut *tx)
+                    .await?
+            } else {
+                None
+            };
+
+            if !locked_user.is_active(req.now) || plan.is_none() {
+                tx.rollback().await?;
+                return if req.require_due {
+                    Ok(None)
+                } else {
+                    Err(AppError::business(
+                        400,
+                        400,
+                        "该用户当前不可重置流量（账号未激活、已封禁或无有效套餐）",
+                    ))
+                };
+            }
+
+            if req.require_due && !locked_user.next_reset_at.is_some_and(|nr| nr <= req.now) {
+                tx.rollback().await?;
+                return Ok(None);
+            }
+
+            let next_reset_at = plan.as_ref().and_then(|p| {
+                calculate_next_reset_at(
+                    p.reset_traffic_method,
+                    req.system_reset_method,
+                    locked_user.expired_at,
+                    req.now,
+                )
+            });
+            let reset_type = plan
+                .as_ref()
+                .map(|p| reset_type_from_method(p.reset_traffic_method, req.system_reset_method))
+                .unwrap_or(RESET_TYPE_MANUAL);
+
+            let old_upload = locked_user.u;
+            let old_download = locked_user.d;
+            let old_total = old_upload.saturating_add(old_download);
+
+            let updated: User = sqlx::query_as(
+                r#"
+                UPDATE v2_user
+                SET u = 0,
+                    d = 0,
+                    last_reset_at = $1,
+                    reset_count = reset_count + 1,
+                    next_reset_at = $2,
+                    updated_at = NOW()
+                WHERE id = $3
+                RETURNING *
+                "#,
+            )
+            .bind(req.now)
+            .bind(next_reset_at)
+            .bind(locked_user.id)
+            .fetch_one(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                r#"
+                INSERT INTO v2_traffic_reset_logs (
+                    user_id, reset_type, reset_time,
+                    old_upload, old_download, old_total,
+                    new_upload, new_download, new_total,
+                    trigger_source, metadata, created_at, updated_at
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, 0, 0, 0, $7, $8, NOW(), NOW())
+                "#,
+            )
+            .bind(locked_user.id)
+            .bind(reset_type)
+            .bind(req.now)
+            .bind(old_upload)
+            .bind(old_download)
+            .bind(old_total)
+            .bind(&req.trigger_source)
+            .bind(req.metadata.map(sqlx::types::Json))
+            .execute(&mut *tx)
+            .await?;
+
+            tx.commit().await?;
+            Ok(Some(updated))
+        })
+    }
+
+    fn perform_locked_reset_batch_tx(
+        &self,
+        user_ids: &[i64],
+        now: DateTime<Utc>,
+        system_reset_method: i16,
+        trigger_source: &str,
+    ) -> BoxFuture<'_, AppResult<Vec<User>>> {
+        let mut sorted_ids = user_ids.to_vec();
+        sorted_ids.sort_unstable();
+        sorted_ids.dedup();
+        let src = trigger_source.to_string();
+        Box::pin(async move {
+            if sorted_ids.is_empty() {
+                return Ok(Vec::new());
+            }
+
+            let mut tx = self.db.begin().await?;
+
+            // 1. Lock all candidate rows in deterministic ascending ID order to prevent deadlocks.
+            let locked_users: Vec<User> = sqlx::query_as(
+                "SELECT * FROM v2_user WHERE id = ANY($1) ORDER BY id ASC FOR UPDATE",
+            )
+            .bind(&sorted_ids)
+            .fetch_all(&mut *tx)
+            .await?;
+
+            if locked_users.is_empty() {
+                tx.rollback().await?;
+                return Ok(Vec::new());
+            }
+
+            // 2. Batch-load referenced plans in one query.
+            let mut plan_ids: Vec<i64> = locked_users.iter().filter_map(|u| u.plan_id).collect();
+            plan_ids.sort_unstable();
+            plan_ids.dedup();
+            let plans_map: std::collections::HashMap<i64, Plan> = if plan_ids.is_empty() {
+                std::collections::HashMap::new()
+            } else {
+                let plans: Vec<Plan> = sqlx::query_as("SELECT * FROM v2_plan WHERE id = ANY($1)")
+                    .bind(&plan_ids)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                plans.into_iter().map(|p| (p.id, p)).collect()
+            };
+
+            // 3. Re-validate active + plan + due status under the row locks and compute next schedules.
+            let mut reset_uids = Vec::with_capacity(locked_users.len());
+            let mut next_resets: Vec<Option<DateTime<Utc>>> = Vec::with_capacity(locked_users.len());
+            let mut reset_types: Vec<String> = Vec::with_capacity(locked_users.len());
+            let mut old_uploads = Vec::with_capacity(locked_users.len());
+            let mut old_downloads = Vec::with_capacity(locked_users.len());
+            let mut old_totals = Vec::with_capacity(locked_users.len());
+
+            for locked in &locked_users {
+                let Some(plan) = locked.plan_id.and_then(|pid| plans_map.get(&pid)) else {
+                    continue;
+                };
+                if !locked.is_active(now) || !locked.next_reset_at.is_some_and(|nr| nr <= now) {
+                    continue;
+                }
+                let next_reset = calculate_next_reset_at(
+                    plan.reset_traffic_method,
+                    system_reset_method,
+                    locked.expired_at,
+                    now,
+                );
+                let reset_type = reset_type_from_method(
+                    plan.reset_traffic_method,
+                    system_reset_method,
+                );
+                reset_uids.push(locked.id);
+                next_resets.push(next_reset);
+                reset_types.push(reset_type.to_string());
+                old_uploads.push(locked.u);
+                old_downloads.push(locked.d);
+                old_totals.push(locked.u.saturating_add(locked.d));
+            }
+
+            if reset_uids.is_empty() {
+                tx.rollback().await?;
+                return Ok(Vec::new());
+            }
+
+            // 4. Bulk zero traffic & advance schedule via UNNEST in one UPDATE statement.
+            let updated_users: Vec<User> = sqlx::query_as(
+                r#"
+                UPDATE v2_user AS u
+                SET u = 0,
+                    d = 0,
+                    last_reset_at = $1,
+                    reset_count = u.reset_count + 1,
+                    next_reset_at = batch.next_reset_at,
+                    updated_at = NOW()
+                FROM UNNEST($2::bigint[], $3::timestamptz[]) AS batch(uid, next_reset_at)
+                WHERE u.id = batch.uid
+                RETURNING u.*
+                "#,
+            )
+            .bind(now)
+            .bind(&reset_uids)
+            .bind(&next_resets)
+            .fetch_all(&mut *tx)
+            .await?;
+
+            // 5. Bulk insert traffic reset audit logs in one INSERT statement.
+            sqlx::query(
+                r#"
+                INSERT INTO v2_traffic_reset_logs (
+                    user_id, reset_type, reset_time,
+                    old_upload, old_download, old_total,
+                    new_upload, new_download, new_total,
+                    trigger_source, metadata, created_at, updated_at
+                )
+                SELECT
+                    batch.uid, batch.rt, $1,
+                    batch.ou, batch.od, batch.ot,
+                    0, 0, 0,
+                    $2, NULL, NOW(), NOW()
+                FROM UNNEST(
+                    $3::bigint[],
+                    $4::text[],
+                    $5::bigint[],
+                    $6::bigint[],
+                    $7::bigint[]
+                ) AS batch(uid, rt, ou, od, ot)
+                "#,
+            )
+            .bind(now)
+            .bind(&src)
+            .bind(&reset_uids)
+            .bind(&reset_types)
+            .bind(&old_uploads)
+            .bind(&old_downloads)
+            .bind(&old_totals)
+            .execute(&mut *tx)
+            .await?;
+
+            tx.commit().await?;
+            Ok(updated_users)
+        })
+    }
+
     fn apply_reset_tx(
         &self,
         user_id: i64,
@@ -514,6 +887,21 @@ impl TrafficResetStore for PgRedisTrafficResetStore {
         ];
         Box::pin(async move {
             self.redis.del_many(&keys).await;
+            Ok(())
+        })
+    }
+
+    fn clear_users_cache_batch(&self, items: &[(i64, String)]) -> BoxFuture<'_, AppResult<()>> {
+        let mut keys = Vec::with_capacity(items.len().saturating_mul(3));
+        for (uid, token) in items {
+            keys.push(format!("user_traffic_{uid}"));
+            keys.push(format!("user_reset_status_{uid}"));
+            keys.push(format!("user_subscription_{token}"));
+        }
+        Box::pin(async move {
+            if !keys.is_empty() {
+                self.redis.del_many(&keys).await;
+            }
             Ok(())
         })
     }
@@ -717,40 +1105,52 @@ impl TrafficResetService {
     pub async fn perform_reset(
         &self,
         user: &User,
-        plan: Option<&Plan>,
+        _plan: Option<&Plan>,
         trigger_source: &str,
         metadata: Option<Value>,
         now: DateTime<Utc>,
     ) -> AppResult<User> {
         let sys_method = self.system_reset_method().await?;
-        let next_reset_at = plan.and_then(|p| {
-            calculate_next_reset_at(p.reset_traffic_method, sys_method, user.expired_at, now)
-        });
-        let reset_type = plan
-            .map(|p| reset_type_from_method(p.reset_traffic_method, sys_method))
-            .unwrap_or(RESET_TYPE_MANUAL);
-
-        let old_total = user.u.saturating_add(user.d);
-        let log = NewTrafficResetLog {
-            user_id: user.id,
-            reset_type: reset_type.to_string(),
-            reset_time: now,
-            old_upload: user.u,
-            old_download: user.d,
-            old_total,
-            new_upload: 0,
-            new_download: 0,
-            new_total: 0,
-            trigger_source: trigger_source.to_string(),
-            metadata,
-        };
-
         let updated = self
             .store
-            .apply_reset_tx(user.id, now, next_reset_at, log)
-            .await?;
-        let _ = self.store.clear_user_cache(user.id, &user.token).await;
+            .perform_locked_reset_tx(ResetUserRequest {
+                user_id: user.id,
+                now,
+                system_reset_method: sys_method,
+                trigger_source: trigger_source.to_string(),
+                metadata,
+                require_due: false,
+            })
+            .await?
+            .ok_or_else(|| AppError::NotFound("用户不存在".to_string()))?;
+        let _ = self.store.clear_user_cache(updated.id, &updated.token).await;
         Ok(updated)
+    }
+
+    pub async fn perform_due_reset(
+        &self,
+        user_id: i64,
+        trigger_source: &str,
+        metadata: Option<Value>,
+        now: DateTime<Utc>,
+    ) -> AppResult<Option<User>> {
+        let sys_method = self.system_reset_method().await?;
+        let Some(updated) = self
+            .store
+            .perform_locked_reset_tx(ResetUserRequest {
+                user_id,
+                now,
+                system_reset_method: sys_method,
+                trigger_source: trigger_source.to_string(),
+                metadata,
+                require_due: true,
+            })
+            .await?
+        else {
+            return Ok(None);
+        };
+        let _ = self.store.clear_user_cache(updated.id, &updated.token).await;
+        Ok(Some(updated))
     }
 
     pub async fn manual_reset(
@@ -759,17 +1159,7 @@ impl TrafficResetService {
         admin_id: i64,
     ) -> AppResult<ManualTrafficResetResult> {
         let now = Utc::now();
-        let Some((user, plan)) = self.store.find_user_and_plan(req.user_id).await? else {
-            return Err(AppError::NotFound("用户不存在".to_string()));
-        };
-        if !user.is_active(now) || plan.is_none() {
-            return Err(AppError::business(
-                400,
-                400,
-                "该用户当前不可重置流量（账号未激活、已封禁或无有效套餐）",
-            ));
-        }
-
+        let sys_method = self.system_reset_method().await?;
         let metadata = req.reason.as_ref().map(|reason| {
             serde_json::json!({
                 "reason": reason,
@@ -778,8 +1168,18 @@ impl TrafficResetService {
         });
 
         let updated = self
-            .perform_reset(&user, plan.as_ref(), SOURCE_MANUAL, metadata, now)
-            .await?;
+            .store
+            .perform_locked_reset_tx(ResetUserRequest {
+                user_id: req.user_id,
+                now,
+                system_reset_method: sys_method,
+                trigger_source: SOURCE_MANUAL.to_string(),
+                metadata,
+                require_due: false,
+            })
+            .await?
+            .ok_or_else(|| AppError::NotFound("用户不存在".to_string()))?;
+        let _ = self.store.clear_user_cache(updated.id, &updated.token).await;
         Ok(ManualTrafficResetResult {
             user_id: updated.id,
             email: updated.email,
@@ -794,6 +1194,7 @@ impl TrafficResetService {
         now: DateTime<Utc>,
     ) -> AppResult<BatchResetReport> {
         let limit = batch_size.clamp(1, 1000);
+        let sys_method = self.system_reset_method().await?;
         let mut after_id = 0i64;
         let mut total_processed = 0usize;
         let mut total_reset = 0usize;
@@ -805,23 +1206,52 @@ impl TrafficResetService {
             if batch.is_empty() {
                 break;
             }
+            let mut due_ids = Vec::with_capacity(batch.len());
             for (user, plan) in batch {
                 after_id = user.id;
                 total_processed += 1;
-                if !Self::should_reset(&user, plan.as_ref(), now) {
-                    continue;
+                if Self::should_reset(&user, plan.as_ref(), now) {
+                    due_ids.push(user.id);
                 }
+            }
+
+            // Commit resets in small 100-user transactions to cut round-trips/WAL syncs while
+            // keeping lock scopes short; fall back to single-user isolation on chunk errors.
+            for chunk in due_ids.chunks(TRAFFIC_RESET_TX_CHUNK_SIZE) {
                 match self
-                    .perform_reset(&user, plan.as_ref(), SOURCE_CRON, None, now)
+                    .store
+                    .perform_locked_reset_batch_tx(chunk, now, sys_method, SOURCE_CRON)
                     .await
                 {
-                    Ok(_) => {
-                        total_reset += 1;
-                        reset_user_ids.push(user.id);
+                    Ok(updated_users) => {
+                        if !updated_users.is_empty() {
+                            let cache_items: Vec<(i64, String)> = updated_users
+                                .iter()
+                                .map(|u| (u.id, u.token.clone()))
+                                .collect();
+                            let _ = self.store.clear_users_cache_batch(&cache_items).await;
+                            total_reset += updated_users.len();
+                            reset_user_ids.extend(updated_users.into_iter().map(|u| u.id));
+                        }
                     }
-                    Err(err) => {
-                        error_count += 1;
-                        error!(user_id = user.id, error = %err, "Failed to reset user traffic in cron batch");
+                    Err(batch_err) => {
+                        error!(chunk_size = chunk.len(), error = %batch_err, "Batch traffic reset chunk failed; falling back to per-user isolation");
+                        for &uid in chunk {
+                            match self
+                                .perform_due_reset(uid, SOURCE_CRON, None, now)
+                                .await
+                            {
+                                Ok(Some(_)) => {
+                                    total_reset += 1;
+                                    reset_user_ids.push(uid);
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    error_count += 1;
+                                    error!(user_id = uid, error = %err, "Failed to reset user traffic in cron batch");
+                                }
+                            }
+                        }
                     }
                 }
             }

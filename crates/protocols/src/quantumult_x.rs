@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use crate::helpers::{
-    b64_std, first_str, json_bool, json_i64, json_str, parse_plugin_opts, sanitize_conf_token,
-    subscription_userinfo_value, wrap_ipv6,
+    b64_std, first_str, json_bool, json_i64, json_str, normalize_vless_flow_standard,
+    parse_plugin_opts, sanitize_conf_token, subscription_userinfo_value, wrap_ipv6,
 };
 use crate::{ClientProtocolFlag, NodeConfig, ProtocolError, RenderedSubscription, UserSubscriptionInfo};
 
@@ -100,7 +100,7 @@ fn build_vless(uuid: &str, node: &NodeConfig) -> String {
     ];
     apply_transport_settings(&mut parts, s, false);
     if let Some(flow) = json_str(s, "/flow") {
-        parts.push(format!("vless-flow={flow}"));
+        parts.push(format!("vless-flow={}", normalize_vless_flow_standard(flow)));
     }
     apply_common_settings(&mut parts, node);
     format!("{}\r\n", parts.join(","))

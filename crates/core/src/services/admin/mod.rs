@@ -959,11 +959,15 @@ impl AdminService {
         if !matches!(req.action.as_str(), "block" | "direct" | "dns" | "proxy") {
             return Err(AppError::validation("动作类型参数有误"));
         }
-        self.store.save_server_route(req).await
+        let ok = self.store.save_server_route(req).await?;
+        self.node_registry.bump_config_cache_epoch();
+        Ok(ok)
     }
 
     pub async fn drop_server_route(&self, id: i64) -> AppResult<bool> {
-        self.store.drop_server_route(id).await
+        let ok = self.store.drop_server_route(id).await?;
+        self.node_registry.bump_config_cache_epoch();
+        Ok(ok)
     }
 
     pub async fn get_nodes(&self) -> AppResult<Vec<AdminServerDto>> {
@@ -1068,6 +1072,11 @@ impl AdminService {
         } else {
             json!({})
         };
+        validate_server_json_shapes(
+            &protocol_settings,
+            req.custom_outbounds.as_ref(),
+            req.custom_routes.as_ref(),
+        )?;
 
         let spec = NormalizedServerSave {
             id: req.id,
@@ -1095,34 +1104,47 @@ impl AdminService {
             show: req.show.as_ref().is_some_and(value_to_bool),
             enabled: req.enabled.unwrap_or(true),
         };
-        self.store.save_server(&spec).await
+        let ok = self.store.save_server(&spec).await?;
+        self.node_registry.bump_config_cache_epoch();
+        Ok(ok)
     }
 
     pub async fn quick_update_server(&self, req: &ServerQuickUpdateRequest) -> AppResult<bool> {
         let show = req.show.as_ref().map(value_to_bool);
         let machine_id = req.machine_id.map(|opt| opt.filter(|&id| id > 0));
-        self.store
+        let ok = self
+            .store
             .quick_update_server(req.id, show, machine_id, req.enabled)
-            .await
+            .await?;
+        self.node_registry.bump_config_cache_epoch();
+        Ok(ok)
     }
 
     pub async fn drop_server(&self, id: i64) -> AppResult<bool> {
-        self.store.drop_server(id).await
+        let ok = self.store.drop_server(id).await?;
+        self.node_registry.bump_config_cache_epoch();
+        Ok(ok)
     }
 
     pub async fn copy_server(&self, id: i64) -> AppResult<bool> {
-        self.store.copy_server(id).await
+        let ok = self.store.copy_server(id).await?;
+        self.node_registry.bump_config_cache_epoch();
+        Ok(ok)
     }
 
     pub async fn sort_servers(&self, items: &[SortItem]) -> AppResult<bool> {
-        self.store.sort_servers(items).await
+        let ok = self.store.sort_servers(items).await?;
+        self.node_registry.bump_config_cache_epoch();
+        Ok(ok)
     }
 
     pub async fn batch_delete_servers(&self, ids: &[i64]) -> AppResult<bool> {
         if ids.is_empty() {
             return Err(AppError::business(400, 400, "请选择要删除的节点"));
         }
-        self.store.batch_delete_servers(ids).await
+        let ok = self.store.batch_delete_servers(ids).await?;
+        self.node_registry.bump_config_cache_epoch();
+        Ok(ok)
     }
 
     pub async fn batch_update_servers(&self, req: &ServerBatchUpdateRequest) -> AppResult<bool> {
@@ -1134,9 +1156,12 @@ impl AdminService {
         if show.is_none() && req.enabled.is_none() && machine_id.is_none() {
             return Err(AppError::business(400, 400, "没有可更新的字段"));
         }
-        self.store
+        let ok = self
+            .store
             .batch_update_servers(&req.ids, show, req.enabled, machine_id)
-            .await
+            .await?;
+        self.node_registry.bump_config_cache_epoch();
+        Ok(ok)
     }
 
     pub async fn reset_server_traffic(&self, id: i64) -> AppResult<bool> {
@@ -1574,6 +1599,14 @@ impl AdminService {
         if scope == BulkScope::Selected && req.user_ids.is_empty() {
             return Err(AppError::validation("user_ids不能为空"));
         }
+        if scope == BulkScope::Filtered {
+            if req.filter.is_empty() {
+                return Err(AppError::validation(
+                    "filtered scope 需要至少一个有效筛选条件",
+                ));
+            }
+            pg_store::validate_user_filters(&req.filter)?;
+        }
         Ok(scope)
     }
 
@@ -1705,6 +1738,7 @@ impl AdminService {
         if let Some(ref auth) = self.auth {
             auth.invalidate_user(spec.id).await;
         }
+        self.node_registry.bump_users_cache_epoch();
         Ok(updated)
     }
 
@@ -1878,33 +1912,50 @@ impl AdminService {
 
     pub async fn dump_users_csv(&self, req: &AdminUserBulkScopeRequest) -> AppResult<String> {
         let scope = Self::resolve_bulk_scope(req)?;
-        let users = self.store.list_users_by_scope(scope, req).await?;
-
         let mut csv = String::from("\u{FEFF}邮箱,余额,推广佣金,总流量,剩余流量,套餐到期时间,订阅计划,订阅地址\r\n");
-        for rel in users {
-            let u = &rel.user;
-            let sub_url = self.build_subscribe_url(&u.token).await;
-            let bal = crate::services::telegram::cents_to_yuan_string(u.balance);
-            let comm = crate::services::telegram::cents_to_yuan_string(u.commission_balance);
-            let total_tf = format_traffic_bytes(u.transfer_enable);
-            let rem_tf = format_traffic_bytes(u.remaining_traffic());
-            let exp = u
-                .expired_at
-                .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
-                .unwrap_or_else(|| "长期有效".to_string());
-            let plan_name = rel.plan_name.as_deref().unwrap_or("无订阅");
 
-            csv.push_str(&format!(
-                "{},{},{},{},{},{},{},{}\r\n",
-                csv_escape(&u.email),
-                bal,
-                comm,
-                csv_escape(&total_tf),
-                csv_escape(&rem_tf),
-                csv_escape(&exp),
-                csv_escape(plan_name),
-                csv_escape(&sub_url),
-            ));
+        const CHUNK_SIZE: i64 = 1000;
+        let mut last_id: i64 = 0;
+        loop {
+            let users = self
+                .store
+                .list_users_by_scope_page(scope, req, last_id, CHUNK_SIZE)
+                .await?;
+            let page_len = users.len() as i64;
+            if let Some(last) = users.last() {
+                if last.user.id <= last_id {
+                    break;
+                }
+                last_id = last.user.id;
+            }
+            for rel in users {
+                let u = &rel.user;
+                let sub_url = self.build_subscribe_url(&u.token).await;
+                let bal = crate::services::telegram::cents_to_yuan_string(u.balance);
+                let comm = crate::services::telegram::cents_to_yuan_string(u.commission_balance);
+                let total_tf = format_traffic_bytes(u.transfer_enable);
+                let rem_tf = format_traffic_bytes(u.remaining_traffic());
+                let exp = u
+                    .expired_at
+                    .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
+                    .unwrap_or_else(|| "长期有效".to_string());
+                let plan_name = rel.plan_name.as_deref().unwrap_or("无订阅");
+
+                csv.push_str(&format!(
+                    "{},{},{},{},{},{},{},{}\r\n",
+                    csv_escape(&u.email),
+                    bal,
+                    comm,
+                    csv_escape(&total_tf),
+                    csv_escape(&rem_tf),
+                    csv_escape(&exp),
+                    csv_escape(plan_name),
+                    csv_escape(&sub_url),
+                ));
+            }
+            if page_len < CHUNK_SIZE {
+                break;
+            }
         }
         Ok(csv)
     }
@@ -1920,77 +1971,100 @@ impl AdminService {
             sort: req.sort.clone(),
         };
         let scope = Self::resolve_bulk_scope(&scope_req)?;
-        let users = self.store.list_users_by_scope(scope, &scope_req).await?;
 
         let app_name = self.settings.get_string("app_name", "XBoard").await?;
         let app_url = self.settings.get_string("app_url", "").await?;
         let now_str = Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
 
-        let mail_requests: Vec<SendMailRequest> = users
-            .into_iter()
-            .map(|rel| {
-                let u = &rel.user;
-                let mut placeholders = HashMap::new();
-                placeholders.insert("app.name".to_string(), app_name.clone());
-                placeholders.insert("app.url".to_string(), app_url.clone());
-                placeholders.insert("now".to_string(), now_str.clone());
-                placeholders.insert("user.id".to_string(), u.id.to_string());
-                placeholders.insert("user.email".to_string(), u.email.clone());
-                placeholders.insert("user.uuid".to_string(), u.uuid.to_string());
-                placeholders.insert(
-                    "user.plan_name".to_string(),
-                    rel.plan_name.clone().unwrap_or_default(),
-                );
-                placeholders.insert(
-                    "user.expired_at".to_string(),
-                    u.expired_at
-                        .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
-                        .unwrap_or_default(),
-                );
-                placeholders.insert(
-                    "user.transfer_enable".to_string(),
-                    u.transfer_enable.to_string(),
-                );
-                placeholders.insert(
-                    "user.transfer_used".to_string(),
-                    u.total_used_traffic().to_string(),
-                );
-                placeholders.insert(
-                    "user.transfer_left".to_string(),
-                    u.remaining_traffic().to_string(),
-                );
-
-                let rendered_subject = render_placeholders(&req.subject, &placeholders);
-                let rendered_content = render_placeholders(&req.content, &placeholders);
-
-                let mut tpl_vars = HashMap::new();
-                tpl_vars.insert("name".to_string(), app_name.clone());
-                tpl_vars.insert("url".to_string(), app_url.clone());
-                tpl_vars.insert("content".to_string(), rendered_content);
-
-                SendMailRequest {
-                    email: u.email.clone(),
-                    subject: rendered_subject,
-                    template_name: "notify".to_string(),
-                    template_vars: tpl_vars,
-                }
-            })
-            .collect();
-
-        // Dispatch with bounded concurrency (8 workers) and ONLY count mails whose SMTP delivery
-        // genuinely succeeded (`Ok(None)`, not `Ok(Some(smtp_err))` or `Err(_)`).
         use futures_util::stream::{self, StreamExt};
-        let mail_svc = self.mail.clone();
-        let outcomes: Vec<bool> = stream::iter(mail_requests)
-            .map(move |mail_req| {
-                let svc = mail_svc.clone();
-                async move { matches!(svc.send_email(mail_req).await, Ok(None)) }
-            })
-            .buffer_unordered(8)
-            .collect()
-            .await;
+        const CHUNK_SIZE: i64 = 1000;
+        let mut last_id: i64 = 0;
+        let mut sent_count = 0usize;
 
-        let sent_count = outcomes.into_iter().filter(|&ok| ok).count();
+        loop {
+            let users = self
+                .store
+                .list_users_by_scope_page(scope, &scope_req, last_id, CHUNK_SIZE)
+                .await?;
+            let page_len = users.len() as i64;
+            if let Some(last) = users.last() {
+                if last.user.id <= last_id {
+                    break;
+                }
+                last_id = last.user.id;
+            }
+            if users.is_empty() {
+                break;
+            }
+
+            let mail_requests: Vec<SendMailRequest> = users
+                .into_iter()
+                .map(|rel| {
+                    let u = &rel.user;
+                    let mut placeholders = HashMap::new();
+                    placeholders.insert("app.name".to_string(), app_name.clone());
+                    placeholders.insert("app.url".to_string(), app_url.clone());
+                    placeholders.insert("now".to_string(), now_str.clone());
+                    placeholders.insert("user.id".to_string(), u.id.to_string());
+                    placeholders.insert("user.email".to_string(), u.email.clone());
+                    placeholders.insert("user.uuid".to_string(), u.uuid.to_string());
+                    placeholders.insert(
+                        "user.plan_name".to_string(),
+                        rel.plan_name.clone().unwrap_or_default(),
+                    );
+                    placeholders.insert(
+                        "user.expired_at".to_string(),
+                        u.expired_at
+                            .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
+                            .unwrap_or_default(),
+                    );
+                    placeholders.insert(
+                        "user.transfer_enable".to_string(),
+                        u.transfer_enable.to_string(),
+                    );
+                    placeholders.insert(
+                        "user.transfer_used".to_string(),
+                        u.total_used_traffic().to_string(),
+                    );
+                    placeholders.insert(
+                        "user.transfer_left".to_string(),
+                        u.remaining_traffic().to_string(),
+                    );
+
+                    let rendered_subject = render_placeholders(&req.subject, &placeholders);
+                    let rendered_content = render_placeholders(&req.content, &placeholders);
+
+                    let mut tpl_vars = HashMap::new();
+                    tpl_vars.insert("name".to_string(), app_name.clone());
+                    tpl_vars.insert("url".to_string(), app_url.clone());
+                    tpl_vars.insert("content".to_string(), rendered_content);
+
+                    SendMailRequest {
+                        email: u.email.clone(),
+                        subject: rendered_subject,
+                        template_name: "notify".to_string(),
+                        template_vars: tpl_vars,
+                    }
+                })
+                .collect();
+
+            // Dispatch with bounded concurrency (8 workers) per page and ONLY count mails whose SMTP
+            // delivery genuinely succeeded (`Ok(None)`, not `Ok(Some(smtp_err))` or `Err(_)`).
+            let mail_svc = self.mail.clone();
+            let outcomes: Vec<bool> = stream::iter(mail_requests)
+                .map(move |mail_req| {
+                    let svc = mail_svc.clone();
+                    async move { matches!(svc.send_email(mail_req).await, Ok(None)) }
+                })
+                .buffer_unordered(8)
+                .collect()
+                .await;
+
+            sent_count += outcomes.into_iter().filter(|&ok| ok).count();
+            if page_len < CHUNK_SIZE {
+                break;
+            }
+        }
         Ok(sent_count)
     }
 
@@ -2001,6 +2075,9 @@ impl AdminService {
             for &uid in &banned_ids {
                 auth.invalidate_user(uid).await;
             }
+        }
+        if !banned_ids.is_empty() {
+            self.node_registry.bump_users_cache_epoch();
         }
         Ok(banned_ids.len())
     }
@@ -2016,6 +2093,7 @@ impl AdminService {
         if let Some(ref auth) = self.auth {
             auth.invalidate_user(id).await;
         }
+        self.node_registry.bump_users_cache_epoch();
         Ok(true)
     }
 
@@ -2916,6 +2994,62 @@ impl AdminService {
     }
 }
 
+fn validate_server_json_shapes(
+    protocol_settings: &Value,
+    custom_outbounds: Option<&Value>,
+    custom_routes: Option<&Value>,
+) -> AppResult<()> {
+    if let Some(fm) = protocol_settings.get("finalmask")
+        && !fm.is_null()
+        && !fm.is_object()
+    {
+        return Err(AppError::validation(
+            "finalmask 必须是 JSON 对象（例如 {\"tcp\": [...]}），不能是数组或基础类型",
+        ));
+    }
+
+    if let Some(extra) = protocol_settings.pointer("/network_settings/extra")
+        && !extra.is_null()
+    {
+        let Some(extra_map) = extra.as_object() else {
+            return Err(AppError::validation(
+                "XHTTP extra 必须是 JSON 对象（例如 {...}），不能是数组或基础类型",
+            ));
+        };
+        if protocol_settings
+            .get("network")
+            .and_then(Value::as_str)
+            .is_some_and(|n| n.eq_ignore_ascii_case("xhttp"))
+            && let Some(headers) = extra_map.get("headers").and_then(Value::as_object)
+            && headers.keys().any(|k| k.eq_ignore_ascii_case("host"))
+        {
+            return Err(AppError::validation(
+                "XHTTP extra.headers 不能包含 Host 字段，请改用顶层伪装域名 (Host)",
+            ));
+        }
+    }
+
+    if let Some(co) = custom_outbounds
+        && !co.is_null()
+        && !co.is_array()
+    {
+        return Err(AppError::validation(
+            "custom_outbounds 必须是 JSON 数组（例如 [...]）",
+        ));
+    }
+
+    if let Some(cr) = custom_routes
+        && !cr.is_null()
+        && !cr.is_array()
+    {
+        return Err(AppError::validation(
+            "custom_routes 必须是 JSON 数组（例如 [...]）",
+        ));
+    }
+
+    Ok(())
+}
+
 fn value_as_template_str(val: &Value) -> String {
     match val {
         Value::Null => String::new(),
@@ -2957,5 +3091,107 @@ mod tests {
         assert!(sanitized.get("token").is_none());
         assert!(sanitized["nested"].get("api_key").is_none());
         assert_eq!(sanitized["nested"]["name"], json!("ok"));
+    }
+
+    #[test]
+    fn server_json_shape_validation_rejects_arrays_for_finalmask_and_xhttp_extra() {
+        // Valid shapes pass
+        assert!(
+            validate_server_json_shapes(
+                &json!({
+                    "network": "xhttp",
+                    "network_settings": {
+                        "path": "/xhttp",
+                        "extra": {
+                            "noGRPCHeader": true,
+                            "headers": { "User-Agent": "Mozilla/5.0" }
+                        }
+                    },
+                    "finalmask": {
+                        "tcp": [{ "type": "fragment" }]
+                    }
+                }),
+                Some(&json!([{ "tag": "direct", "protocol": "freedom" }])),
+                Some(&json!([{ "type": "field", "outboundTag": "direct" }])),
+            )
+            .is_ok()
+        );
+
+        // Array `finalmask` rejected
+        assert!(
+            validate_server_json_shapes(
+                &json!({ "finalmask": [{ "type": "fragment" }] }),
+                None,
+                None,
+            )
+            .is_err()
+        );
+
+        // Array XHTTP `extra` rejected
+        assert!(
+            validate_server_json_shapes(
+                &json!({
+                    "network": "xhttp",
+                    "network_settings": { "extra": [{ "noGRPCHeader": true }] }
+                }),
+                None,
+                None,
+            )
+            .is_err()
+        );
+
+        // XHTTP `extra.headers` containing `Host` rejected (matches Xray SplitHTTPConfig.Build)
+        assert!(
+            validate_server_json_shapes(
+                &json!({
+                    "network": "xhttp",
+                    "network_settings": {
+                        "extra": { "headers": { "Host": "bad.example.com" } }
+                    }
+                }),
+                None,
+                None,
+            )
+            .is_err()
+        );
+
+        // Non-array `custom_outbounds` / `custom_routes` rejected
+        assert!(
+            validate_server_json_shapes(&json!({}), Some(&json!({ "tag": "direct" })), None)
+                .is_err()
+        );
+        assert!(
+            validate_server_json_shapes(&json!({}), None, Some(&json!({ "type": "field" })))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn resolve_bulk_scope_rejects_empty_or_unknown_filtered_scope() {
+        let empty_filtered = AdminUserBulkScopeRequest {
+            scope: Some("filtered".into()),
+            user_ids: vec![],
+            filter: vec![],
+            sort: vec![],
+        };
+        assert!(
+            AdminService::resolve_bulk_scope(&empty_filtered).is_err(),
+            "explicit filtered scope with no filters must not degrade to all users"
+        );
+
+        let unknown_filtered = AdminUserBulkScopeRequest {
+            scope: Some("filtered".into()),
+            user_ids: vec![],
+            filter: vec![FilterItem {
+                id: "bogus_field".into(),
+                value: json!("eq:1"),
+                logic: None,
+            }],
+            sort: vec![],
+        };
+        assert!(
+            AdminService::resolve_bulk_scope(&unknown_filtered).is_err(),
+            "unknown filter field must be rejected in bulk scope"
+        );
     }
 }

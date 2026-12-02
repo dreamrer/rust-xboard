@@ -14,15 +14,16 @@ pub mod templates;
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
-use regex::RegexBuilder;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
 use crate::helpers::{
-    compare_versions, derive_node_password, format_date_ymd, json_bool, json_i64, json_str,
-    traffic_convert,
+    b64_std, compare_versions, derive_node_password, format_date_ymd, json_bool, json_i64,
+    json_str, raw_urlencode, subscription_userinfo_value, traffic_convert,
 };
 
 pub type ContentType = String;
@@ -272,6 +273,92 @@ pub fn render_subscription(
     render_subscription_structured(user, nodes, ua_or_flag).map(RenderedSubscription::into_tuple)
 }
 
+/// Computes exact `(ContentType, ResponseHeaders)` for a subscription request (e.g. `HEAD`)
+/// without loading/filtering proxy nodes, parsing templates, or serializing the response body.
+pub fn render_subscription_headers(
+    user: &UserSubscriptionInfo,
+    ua_or_flag: impl Into<UserAgentOrFlag>,
+) -> (ContentType, ResponseHeaders) {
+    let client = resolve_client_info(ua_or_flag.into());
+    let mut headers = BTreeMap::new();
+    let userinfo = subscription_userinfo_value(
+        user.upload_bytes,
+        user.download_bytes,
+        user.total_bytes,
+        user.expired_at,
+    );
+
+    let content_type = match client.protocol {
+        ClientProtocolFlag::Clash => {
+            headers.insert("subscription-userinfo".to_string(), userinfo);
+            headers.insert("profile-update-interval".to_string(), "24".to_string());
+            headers.insert(
+                "content-disposition".to_string(),
+                format!("attachment;filename*=UTF-8''{}", raw_urlencode(&user.app_name)),
+            );
+            if let Some(ref app_url) = user.app_url
+                && !app_url.trim().is_empty()
+            {
+                headers.insert("profile-web-page-url".to_string(), app_url.clone());
+            }
+            "text/yaml"
+        }
+        ClientProtocolFlag::ClashMeta | ClientProtocolFlag::Stash => {
+            headers.insert("subscription-userinfo".to_string(), userinfo);
+            headers.insert("profile-update-interval".to_string(), "24".to_string());
+            headers.insert(
+                "content-disposition".to_string(),
+                format!("attachment;filename*=UTF-8''{}", raw_urlencode(&user.app_name)),
+            );
+            "text/yaml"
+        }
+        ClientProtocolFlag::SingBox => {
+            headers.insert(
+                "profile-title".to_string(),
+                format!("base64:{}", b64_std(user.app_name.as_bytes())),
+            );
+            headers.insert("subscription-userinfo".to_string(), userinfo);
+            headers.insert("profile-update-interval".to_string(), "24".to_string());
+            "application/json"
+        }
+        ClientProtocolFlag::Surge => {
+            headers.insert("subscription-userinfo".to_string(), userinfo);
+            headers.insert(
+                "content-disposition".to_string(),
+                format!(
+                    "attachment;filename*=UTF-8''{}.conf",
+                    raw_urlencode(&user.app_name)
+                ),
+            );
+            "application/octet-stream"
+        }
+        ClientProtocolFlag::Surfboard => {
+            headers.insert("subscription-userinfo".to_string(), userinfo);
+            headers.insert(
+                "content-disposition".to_string(),
+                format!(
+                    "attachment;filename*=UTF-8''{}.conf",
+                    raw_urlencode(&user.app_name)
+                ),
+            );
+            "text/plain"
+        }
+        ClientProtocolFlag::Shadowsocks => {
+            headers.insert("subscription-userinfo".to_string(), userinfo);
+            "application/json"
+        }
+        ClientProtocolFlag::QuantumultX
+        | ClientProtocolFlag::Shadowrocket
+        | ClientProtocolFlag::Loon
+        | ClientProtocolFlag::General => {
+            headers.insert("subscription-userinfo".to_string(), userinfo);
+            "text/plain"
+        }
+    };
+
+    (content_type.to_string(), headers)
+}
+
 /// Pure, I/O-free subscription rendering engine returning [`RenderedSubscription`].
 pub fn render_subscription_structured(
     user: &UserSubscriptionInfo,
@@ -359,40 +446,57 @@ pub fn resolve_client_info(input: UserAgentOrFlag) -> ClientInfo {
                 }
             }
 
-            let mut all_flags: Vec<&str> = PROTOCOL_FLAG_TABLE
-                .iter()
-                .flat_map(|(_, list)| list.iter().copied())
-                .collect();
-            all_flags.sort_by_key(|b| std::cmp::Reverse(b.len()));
-
             let mut client_name: Option<String> = None;
             let mut client_version: Option<String> = None;
 
-            if let Ok(re) =
-                RegexBuilder::new(r"([a-z0-9\-_]+)[/\s]+v?([0-9]+(?:\.[0-9]+){0,2})").build()
-                && let Some(caps) = re.captures(&lower)
-            {
+            static GENERIC_CLIENT_VER_RE: LazyLock<Regex> = LazyLock::new(|| {
+                RegexBuilder::new(r"([a-z0-9\-_]+)[/\s]+v?([0-9]+(?:\.[0-9]+){0,2})")
+                    .build()
+                    .expect("static client version regex must compile")
+            });
+            static FALLBACK_SLASH_VER_RE: LazyLock<Regex> = LazyLock::new(|| {
+                RegexBuilder::new(r"/v?(\d+(?:\.\d+){0,2})")
+                    .build()
+                    .expect("static fallback version regex must compile")
+            });
+            static SORTED_FLAG_MATCHERS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
+                let mut flags: Vec<&'static str> = PROTOCOL_FLAG_TABLE
+                    .iter()
+                    .flat_map(|(_, list)| list.iter().copied())
+                    .collect();
+                flags.sort_by_key(|b| std::cmp::Reverse(b.len()));
+                flags
+                    .into_iter()
+                    .map(|flag| {
+                        let escaped = regex::escape(flag);
+                        let pat = format!(r"{escaped}[/\s]+v?([0-9]+(?:\.[0-9]+){{0,2}})");
+                        let re = RegexBuilder::new(&pat)
+                            .case_insensitive(true)
+                            .build()
+                            .expect("static flag version regex must compile");
+                        (flag, re)
+                    })
+                    .collect()
+            });
+
+            if let Some(caps) = GENERIC_CLIENT_VER_RE.captures(&lower) {
                 let potential = caps.get(1).map(|m| m.as_str()).unwrap_or("");
                 let ver = caps.get(2).map(|m| m.as_str().to_string());
-                if all_flags.contains(&potential) {
+                if SORTED_FLAG_MATCHERS.iter().any(|(f, _)| *f == potential) {
                     client_name = Some(potential.to_string());
                     client_version = ver;
                 }
             }
 
             if client_name.is_none() {
-                for &flag_name in &all_flags {
+                for (flag_name, flag_re) in SORTED_FLAG_MATCHERS.iter() {
                     if lower.contains(flag_name) {
-                        client_name = Some(flag_name.to_string());
-                        if client_version.is_none() {
-                            let escaped = regex::escape(flag_name);
-                            let pat = format!(r"{escaped}[/\s]+v?([0-9]+(?:\.[0-9]+){{0,2}})");
-                            if let Ok(re) = RegexBuilder::new(&pat).case_insensitive(true).build()
-                                && let Some(caps) = re.captures(&lower)
-                                && let Some(m) = caps.get(1)
-                            {
-                                client_version = Some(m.as_str().to_string());
-                            }
+                        client_name = Some((*flag_name).to_string());
+                        if client_version.is_none()
+                            && let Some(caps) = flag_re.captures(&lower)
+                            && let Some(m) = caps.get(1)
+                        {
+                            client_version = Some(m.as_str().to_string());
                         }
                         break;
                     }
@@ -400,8 +504,7 @@ pub fn resolve_client_info(input: UserAgentOrFlag) -> ClientInfo {
             }
 
             if client_version.is_none()
-                && let Ok(re) = RegexBuilder::new(r"/v?(\d+(?:\.\d+){0,2})").build()
-                && let Some(caps) = re.captures(&lower)
+                && let Some(caps) = FALLBACK_SLASH_VER_RE.captures(&lower)
                 && let Some(m) = caps.get(1)
             {
                 client_version = Some(m.as_str().to_string());
@@ -746,7 +849,7 @@ fn is_node_compatible_with_client(node: &NodeConfig, client: &ClientInfo) -> boo
         ClientProtocolFlag::Shadowrocket => {
             if t == "trojan"
                 && let Some(n) = net
-                && !matches!(n, "tcp" | "ws" | "grpc" | "h2" | "httpupgrade")
+                && !matches!(n, "tcp" | "ws" | "grpc" | "h2" | "httpupgrade" | "xhttp")
             {
                 return false;
             }
@@ -778,7 +881,8 @@ fn is_node_compatible_with_client(node: &NodeConfig, client: &ClientInfo) -> boo
                 }
             }
             let ech_enabled = match t {
-                "vmess" | "vless" | "trojan" => json_bool(s, "/tls_settings/ech/enabled"),
+                "vmess" | "vless" => tls_mode == 1 && json_bool(s, "/tls_settings/ech/enabled"),
+                "trojan" => tls_mode != 2 && json_bool(s, "/tls_settings/ech/enabled"),
                 "anytls" => json_bool(s, "/tls/ech/enabled"),
                 _ => false,
             };
@@ -788,7 +892,11 @@ fn is_node_compatible_with_client(node: &NodeConfig, client: &ClientInfo) -> boo
         }
         ClientProtocolFlag::Stash if cname == "stash" => {
             if t == "vless"
-                && (tls_mode == 2 || json_str(s, "/flow") == Some("xtls-rprx-vision"))
+                && (tls_mode == 2
+                    || matches!(
+                        json_str(s, "/flow"),
+                        Some("xtls-rprx-vision" | "xtls-rprx-vision-udp443")
+                    ))
                 && lt("3.1.0")
             {
                 return false;
@@ -849,4 +957,104 @@ fn is_node_compatible_with_client(node: &NodeConfig, client: &ClientInfo) -> boo
     }
 
     true
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::helpers::{parse_delimited_regex, parse_yaml_template_cached, render_clash_family_yaml};
+
+    #[test]
+    fn render_subscription_headers_matches_full_render_across_all_11_protocols() {
+        let user = UserSubscriptionInfo {
+            uuid: "11111111-2222-3333-4444-555555555555".to_string(),
+            token: "0123456789abcdef0123456789abcdef".to_string(),
+            upload_bytes: 1_000,
+            download_bytes: 2_000,
+            total_bytes: 100_000,
+            expired_at: Some(1_800_000_000),
+            reset_day: Some(12),
+            app_name: "XBoard Pro".to_string(),
+            app_url: Some("https://panel.example.com".to_string()),
+            subscribe_url: Some("https://panel.example.com/s/0123456789abcdef0123456789abcdef".to_string()),
+            subscribe_domain: Some("panel.example.com".to_string()),
+            ..Default::default()
+        };
+        let sample_node = NodeConfig {
+            id: 1,
+            name: "HK 01".to_string(),
+            node_type: "vless".to_string(),
+            host: "hk.example.com".to_string(),
+            port: 443,
+            ports: None,
+            password: None,
+            created_at: 1_700_000_000,
+            tags: vec!["HK".to_string()],
+            protocol_settings: json!({"tls": 1, "network": "tcp"}),
+        };
+
+        let all_flags = [
+            ClientProtocolFlag::Clash,
+            ClientProtocolFlag::ClashMeta,
+            ClientProtocolFlag::SingBox,
+            ClientProtocolFlag::Surge,
+            ClientProtocolFlag::QuantumultX,
+            ClientProtocolFlag::Shadowrocket,
+            ClientProtocolFlag::Loon,
+            ClientProtocolFlag::Stash,
+            ClientProtocolFlag::Surfboard,
+            ClientProtocolFlag::Shadowsocks,
+            ClientProtocolFlag::General,
+        ];
+
+        for flag in all_flags {
+            let (full_ct, full_headers, _body) =
+                render_subscription(&user, vec![sample_node.clone()], flag).unwrap();
+            let (fast_ct, fast_headers) = render_subscription_headers(&user, flag);
+            assert_eq!(fast_ct, full_ct, "content-type mismatch for {flag:?}");
+            assert_eq!(fast_headers, full_headers, "headers mismatch for {flag:?}");
+        }
+    }
+
+    #[test]
+    fn cached_yaml_template_and_order_preserving_regex_dedup_work() {
+        let tpl = r#"
+proxies: []
+proxy-groups:
+  - name: "Select"
+    type: select
+    proxies:
+      - "/HK|SG/i"
+      - "/HK/i"
+"#;
+        let parsed1 = parse_yaml_template_cached(tpl).unwrap();
+        let parsed2 = parse_yaml_template_cached(tpl).unwrap();
+        assert_eq!(parsed1, parsed2);
+        assert!(parse_delimited_regex("/HK|SG/i").is_some());
+
+        let rendered = render_clash_family_yaml(
+            tpl,
+            "XBoard",
+            None,
+            vec![],
+            &[
+                "HK-01".to_string(),
+                "US-01".to_string(),
+                "SG-01".to_string(),
+                "HK-02".to_string(),
+            ],
+        )
+        .unwrap();
+        let val: Value = serde_saphyr::from_str(&rendered).unwrap();
+        let group_proxies: Vec<&str> = val["proxy-groups"][0]["proxies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        // Order preserved and HK nodes NOT duplicated by second regex
+        assert_eq!(group_proxies, vec!["HK-01", "SG-01", "HK-02"]);
+    }
 }

@@ -391,6 +391,7 @@ pub trait OrderStore: Send + Sync {
         trade_no: String,
         callback_no: String,
         paid_amount_cents: Option<i64>,
+        verified_payment_id: Option<i64>,
         policy: OrderPolicyConfig,
         now: DateTime<Utc>,
     ) -> BoxFuture<'_, AppResult<PaidOutcome>>;
@@ -459,6 +460,24 @@ impl PgOrderStore {
     ) -> AppResult<Option<Order>> {
         let mut tx = self.db.begin().await?;
 
+        // Read plan_id first so we always acquire row locks in strict global order:
+        // `v2_plan -> v2_order -> v2_user` (matching `create_order_tx`, deadlock-free).
+        let Some(target_plan_id): Option<i64> =
+            sqlx::query_scalar("SELECT plan_id FROM v2_order WHERE id = $1")
+                .bind(order_id)
+                .fetch_optional(&mut *tx)
+                .await?
+        else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+
+        let plan: Plan = sqlx::query_as("SELECT * FROM v2_plan WHERE id = $1 FOR UPDATE")
+            .bind(target_plan_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| AppError::business(400, 400, "订阅不存在"))?;
+
         let Some(mut order): Option<Order> = sqlx::query_as(
             "SELECT * FROM v2_order WHERE id = $1 FOR UPDATE",
         )
@@ -475,17 +494,38 @@ impl PgOrderStore {
             return Ok(None);
         }
 
-        let plan: Plan = sqlx::query_as("SELECT * FROM v2_plan WHERE id = $1")
-            .bind(order.plan_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| AppError::business(400, 400, "订阅不存在"))?;
-
         let mut user: User = sqlx::query_as("SELECT * FROM v2_user WHERE id = $1 FOR UPDATE")
             .bind(order.user_id)
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| AppError::business(400, 400, "The user does not exist"))?;
+
+        // Re-verify plan capacity limit before activating a non-renewal / non-reset order
+        // for a user who is not already holding this plan.
+        if let Some(cap) = plan.capacity_limit
+            && order.order_type != Order::TYPE_RENEWAL
+            && order.order_type != Order::TYPE_RESET_TRAFFIC
+            && user.plan_id != Some(plan.id)
+        {
+            let active_excluding_self: i64 = sqlx::query_scalar(
+                r#"
+                SELECT COUNT(*)::bigint
+                FROM v2_user
+                WHERE plan_id = $1
+                  AND id <> $2
+                  AND (expired_at IS NULL OR expired_at >= $3)
+                "#,
+            )
+            .bind(plan.id)
+            .bind(user.id)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await?;
+            if active_excluding_self >= i64::from(cap) {
+                tx.rollback().await?;
+                return Err(AppError::business(400, 400, "Current product is sold out"));
+            }
+        }
 
         if let Some(credit) = order.surplus_credit
             && credit > 0
@@ -712,10 +752,25 @@ impl OrderStore for PgOrderStore {
             let active_user_count: i64 = if plan.capacity_limit.is_some() {
                 sqlx::query_scalar(
                     r#"
-                    SELECT COUNT(*)::bigint
-                    FROM v2_user
-                    WHERE plan_id = $1
-                      AND (expired_at IS NULL OR expired_at >= $2)
+                    SELECT (
+                        (
+                            SELECT COUNT(*)::bigint
+                            FROM v2_user u
+                            WHERE u.plan_id = $1
+                              AND (u.expired_at IS NULL OR u.expired_at >= $2)
+                        ) + (
+                            SELECT COUNT(DISTINCT o.user_id)::bigint
+                            FROM v2_order o
+                            WHERE o.plan_id = $1
+                              AND o.status IN (0, 1)
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM v2_user u2
+                                  WHERE u2.id = o.user_id
+                                    AND u2.plan_id = $1
+                                    AND (u2.expired_at IS NULL OR u2.expired_at >= $2)
+                              )
+                        )
+                    )::bigint
                     "#,
                 )
                 .bind(plan.id)
@@ -1098,6 +1153,7 @@ impl OrderStore for PgOrderStore {
         trade_no: String,
         callback_no: String,
         paid_amount_cents: Option<i64>,
+        verified_payment_id: Option<i64>,
         policy: OrderPolicyConfig,
         now: DateTime<Utc>,
     ) -> BoxFuture<'_, AppResult<PaidOutcome>> {
@@ -1110,6 +1166,26 @@ impl OrderStore for PgOrderStore {
                     .fetch_optional(&mut *tx)
                     .await?
                     .ok_or_else(|| AppError::business(400, 400202, "order is not found"))?;
+
+            // C2: When settling from a verified payment gateway callback, enforce that the
+            // verified `payment.id` strictly matches the payment channel bound at checkout.
+            if let Some(verified_pid) = verified_payment_id {
+                match order.payment_id {
+                    Some(bound_pid) if bound_pid == verified_pid => {}
+                    Some(_) => {
+                        tx.rollback().await?;
+                        return Err(AppError::business(400, 400, "Payment channel mismatch"));
+                    }
+                    None => {
+                        tx.rollback().await?;
+                        return Err(AppError::business(
+                            400,
+                            400,
+                            "Order has no bound payment channel",
+                        ));
+                    }
+                }
+            }
 
             if order.status != Order::STATUS_PENDING {
                 let status = order.status;
@@ -1138,8 +1214,8 @@ impl OrderStore for PgOrderStore {
                 }
             }
 
-            // M2: Reject cross-order replay of the same `(payment_id, callback_no)`
-            let trimmed_cb = callback_no.trim();
+            // M2: Normalize `callback_no` once and reuse for both replay check and persistence.
+            let trimmed_cb = callback_no.trim().to_string();
             if !trimmed_cb.is_empty() {
                 let duplicate_cb: bool = sqlx::query_scalar(
                     r#"
@@ -1153,7 +1229,7 @@ impl OrderStore for PgOrderStore {
                 )
                 .bind(order.id)
                 .bind(order.payment_id)
-                .bind(trimmed_cb)
+                .bind(&trimmed_cb)
                 .fetch_one(&mut *tx)
                 .await?;
                 if duplicate_cb {
@@ -1175,7 +1251,7 @@ impl OrderStore for PgOrderStore {
             )
             .bind(Order::STATUS_PROCESSING)
             .bind(now)
-            .bind(&callback_no)
+            .bind(&trimmed_cb)
             .bind(order.id)
             .bind(Order::STATUS_PENDING)
             .execute(&mut *tx)
@@ -1255,6 +1331,17 @@ impl OrderStore for PgOrderStore {
                 return Ok(false);
             }
 
+            // Restore limited coupon usage count inside the same cancellation transaction
+            // before locking `v2_user` (preserves global lock order `v2_coupon -> v2_user`).
+            if let Some(cid) = order.coupon_id {
+                sqlx::query(
+                    "UPDATE v2_coupon SET limit_use = limit_use + 1, updated_at = NOW() WHERE id = $1 AND limit_use IS NOT NULL",
+                )
+                .bind(cid)
+                .execute(&mut *tx)
+                .await?;
+            }
+
             if let Some(refund) = order.balance_amount
                 && refund > 0
             {
@@ -1308,21 +1395,40 @@ impl OrderStore for PgOrderStore {
             }
 
             let mut cancelled = Vec::new();
-            // Bulk-cancel all zero-balance expired pending orders in a single SQL statement
+            // Bulk-cancel all zero-balance expired pending orders and atomically restore
+            // any limited coupon counts in a single CTE statement.
             if !zero_balance_ids.is_empty() {
+                let mut tx = self.db.begin().await?;
                 let bulk_cancelled: Vec<String> = sqlx::query_scalar(
                     r#"
-                    UPDATE v2_order
-                    SET status = 2, updated_at = NOW()
-                    WHERE id = ANY($1)
-                      AND status = 0
-                      AND COALESCE(balance_amount, 0) = 0
-                    RETURNING trade_no
+                    WITH cancelled AS (
+                        UPDATE v2_order
+                        SET status = 2, updated_at = NOW()
+                        WHERE id = ANY($1)
+                          AND status = 0
+                          AND COALESCE(balance_amount, 0) = 0
+                        RETURNING trade_no, coupon_id
+                    ),
+                    restored AS (
+                        UPDATE v2_coupon c
+                        SET limit_use = c.limit_use + agg.cnt,
+                            updated_at = NOW()
+                        FROM (
+                            SELECT coupon_id, COUNT(*)::integer AS cnt
+                            FROM cancelled
+                            WHERE coupon_id IS NOT NULL
+                            GROUP BY coupon_id
+                        ) agg
+                        WHERE c.id = agg.coupon_id
+                          AND c.limit_use IS NOT NULL
+                    )
+                    SELECT trade_no FROM cancelled
                     "#,
                 )
                 .bind(&zero_balance_ids)
-                .fetch_all(&self.db)
+                .fetch_all(&mut *tx)
                 .await?;
+                tx.commit().await?;
                 cancelled.extend(bulk_cancelled);
             }
 
@@ -1721,18 +1827,21 @@ impl OrderService {
                 trade_no.to_string(),
                 callback_no.to_string(),
                 None,
+                None,
                 policy,
                 Utc::now(),
             )
             .await
     }
 
-    /// Strictly idempotent gateway callback settlement enforcing paid amount verification (`C2`) + callback uniqueness (`M2`).
+    /// Strictly idempotent gateway callback settlement enforcing paid amount verification (`C2`),
+    /// payment channel binding (`payment_id`), and callback uniqueness (`M2`).
     pub async fn mark_paid_and_open_verified(
         &self,
         trade_no: &str,
         callback_no: &str,
         paid_amount_cents: i64,
+        verified_payment_id: i64,
     ) -> AppResult<PaidOutcome> {
         if paid_amount_cents <= 0 {
             return Err(AppError::business(400, 400, "Invalid payment amount"));
@@ -1743,6 +1852,7 @@ impl OrderService {
                 trade_no.to_string(),
                 callback_no.to_string(),
                 Some(paid_amount_cents),
+                Some(verified_payment_id),
                 policy,
                 Utc::now(),
             )

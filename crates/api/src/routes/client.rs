@@ -1,11 +1,14 @@
+use std::sync::{Arc, LazyLock};
+
 use axum::Json;
 use axum::Router;
 use axum::extract::{Query, State};
 use axum::http::header::{CONTENT_TYPE, HOST, USER_AGENT};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 use xboard_core::error::AppError;
@@ -13,12 +16,36 @@ use xboard_core::services::client::{
     ClientAppVersionResponse, ClientSubscribeQuery, ClientTokenQuery, ResolvedClientNode,
 };
 use xboard_protocols::{
-    NodeConfig, TemplateOverrides, UserSubscriptionInfo, clash::render_app_clash_config,
-    render_subscription,
+    ClientProtocolFlag, NodeConfig, TemplateOverrides, UserSubscriptionInfo,
+    clash::render_app_clash_config, render_subscription, render_subscription_headers,
+    resolve_client_info,
 };
 
 use crate::response::{ApiEnvelope, ApiError};
 use crate::state::AppState;
+
+/// Bounded concurrency cap for CPU-heavy YAML/JSON subscription rendering on `spawn_blocking`.
+static SUBSCRIBE_RENDER_SEMAPHORE: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
+    let cap = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .saturating_mul(2)
+        .clamp(4, 32);
+    Arc::new(Semaphore::new(cap))
+});
+
+fn is_heavy_subscription_render(node_count: usize, ua_or_flag: &str) -> bool {
+    if node_count >= 64 {
+        return true;
+    }
+    matches!(
+        resolve_client_info(ua_or_flag.into()).protocol,
+        ClientProtocolFlag::Clash
+            | ClientProtocolFlag::ClashMeta
+            | ClientProtocolFlag::Stash
+            | ClientProtocolFlag::SingBox
+    )
+}
 
 fn to_protocol_node(n: ResolvedClientNode) -> NodeConfig {
     NodeConfig {
@@ -48,8 +75,8 @@ fn resolve_request_origin(headers: &HeaderMap) -> (Option<&str>, Option<String>)
     (host, origin)
 }
 
-/// Core subscription execution shared by `GET /api/v1/client/subscribe`,
-/// `GET /api/v2/client/subscribe`, and `GET /{subscribe_path}/{token}`.
+/// Core subscription execution shared by `GET`/`HEAD` `/api/v1/client/subscribe`,
+/// `/api/v2/client/subscribe`, and `/{subscribe_path}/{token}`.
 pub async fn execute_subscribe(
     state: &AppState,
     route_token: Option<&str>,
@@ -59,6 +86,59 @@ pub async fn execute_subscribe(
 ) -> Result<Response, ApiError> {
     let effective_token = route_token.or(query.token.as_deref());
     let (host_hdr, origin) = resolve_request_origin(headers);
+
+    let ua_or_flag = query
+        .flag
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| headers.get(USER_AGENT).and_then(|v| v.to_str().ok()))
+        .unwrap_or("");
+
+    // Fast path for `HEAD` requests: skip loading plan, custom templates, node list, and body rendering.
+    if is_head {
+        let Some(ctx) = state
+            .client_service()?
+            .prepare_subscription_head(effective_token, host_hdr, origin.as_deref())
+            .await?
+        else {
+            let mut res = (StatusCode::FORBIDDEN, String::new()).into_response();
+            res.headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+            return Ok(res);
+        };
+        let user_info = UserSubscriptionInfo {
+            uuid: ctx.uuid,
+            token: ctx.token,
+            upload_bytes: ctx.upload_bytes,
+            download_bytes: ctx.download_bytes,
+            total_bytes: ctx.total_bytes,
+            expired_at: ctx.expired_at,
+            reset_day: None,
+            app_name: ctx.app_name,
+            app_url: ctx.app_url,
+            subscribe_url: Some(ctx.subscribe_url),
+            subscribe_domain: ctx.subscribe_domain,
+            show_info_to_server: false,
+            show_protocol_to_server: false,
+            types_filter: None,
+            keywords_filter: None,
+            custom_templates: TemplateOverrides::default(),
+        };
+        let (content_type, resp_headers) = render_subscription_headers(&user_info, ua_or_flag);
+        let mut res = (StatusCode::OK, String::new()).into_response();
+        if let Ok(ct_val) = HeaderValue::from_str(&content_type) {
+            res.headers_mut().insert(CONTENT_TYPE, ct_val);
+        }
+        for (k, v) in resp_headers {
+            if let (Ok(h_name), Ok(h_val)) = (
+                HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(&v),
+            ) {
+                res.headers_mut().insert(h_name, h_val);
+            }
+        }
+        return Ok(res);
+    }
 
     let Some(ctx) = state
         .client_service()?
@@ -108,18 +188,35 @@ pub async fn execute_subscribe(
     };
 
     let nodes: Vec<NodeConfig> = ctx.nodes.into_iter().map(to_protocol_node).collect();
-    let ua_or_flag = query
-        .flag
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| headers.get(USER_AGENT).and_then(|v| v.to_str().ok()))
-        .unwrap_or("");
+    let (content_type, resp_headers, body) =
+        if is_heavy_subscription_render(nodes.len(), ua_or_flag) {
+            let permit = Arc::clone(&SUBSCRIBE_RENDER_SEMAPHORE)
+                .acquire_owned()
+                .await
+                .map_err(|_| {
+                    ApiError(AppError::Internal(anyhow::anyhow!(
+                        "Subscription render semaphore closed"
+                    )))
+                })?;
+            let ua_owned = ua_or_flag.to_string();
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                render_subscription(&user_info, nodes, ua_owned)
+            })
+            .await
+            .map_err(|err| {
+                ApiError(AppError::Internal(anyhow::anyhow!(
+                    "Subscription render task panicked: {err}"
+                )))
+            })?
+            .map_err(|err| AppError::Internal(anyhow::anyhow!("Protocol render error: {err}")))?
+        } else {
+            render_subscription(&user_info, nodes, ua_or_flag).map_err(|err| {
+                AppError::Internal(anyhow::anyhow!("Protocol render error: {err}"))
+            })?
+        };
 
-    let (content_type, resp_headers, body) = render_subscription(&user_info, nodes, ua_or_flag)
-        .map_err(|err| AppError::Internal(anyhow::anyhow!("Protocol render error: {err}")))?;
-
-    let payload = if is_head { String::new() } else { body };
-    let mut res = (StatusCode::OK, payload).into_response();
+    let mut res = (StatusCode::OK, body).into_response();
     if let Ok(ct_val) = HeaderValue::from_str(&content_type) {
         res.headers_mut().insert(CONTENT_TYPE, ct_val);
     }
@@ -169,18 +266,20 @@ pub async fn handle_short_subscribe_request(
 )]
 pub async fn client_subscribe_v1(
     State(state): State<AppState>,
+    method: Method,
     Query(query): Query<ClientSubscribeQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    execute_subscribe(&state, None, &query, &headers, false).await
+    execute_subscribe(&state, None, &query, &headers, method == Method::HEAD).await
 }
 
 pub async fn client_subscribe_v2(
     State(state): State<AppState>,
+    method: Method,
     Query(query): Query<ClientSubscribeQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    execute_subscribe(&state, None, &query, &headers, false).await
+    execute_subscribe(&state, None, &query, &headers, method == Method::HEAD).await
 }
 
 #[utoipa::path(

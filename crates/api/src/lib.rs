@@ -21,7 +21,7 @@ use axum::middleware;
 use axum::routing::get;
 use serde::Serialize;
 use serde_json::{Map, Value};
-use tower::limit::ConcurrencyLimitLayer;
+use tower::limit::GlobalConcurrencyLimitLayer;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::{AllowOrigin, CorsLayer};
@@ -369,17 +369,32 @@ pub fn build_router_with_openapi(state: AppState) -> (Router, utoipa::openapi::O
         .routes(routes!(health_handler))
         .merge(guest_openapi_router())
         .merge(passport_v1_openapi_router())
-        .merge(client_v1_openapi_router())
         .merge(user_v1_openapi_router())
         .split_for_parts();
+
+    let (client_v1_router, client_v1_api) = client_v1_openapi_router().split_for_parts();
+    api.merge(client_v1_api);
 
     let (admin_raw_router, admin_api) = admin_openapi_router().split_for_parts();
     api.merge(admin_api);
 
-    let admin_router = admin_raw_router.layer(middleware::from_fn_with_state(
-        state.clone(),
-        admin_secure_path_and_audit_middleware,
-    ));
+    let node_report_limit =
+        GlobalConcurrencyLimitLayer::new(state.node_report_max_concurrency.max(2));
+    let heavy_query_limit =
+        GlobalConcurrencyLimitLayer::new(state.heavy_query_max_concurrency.max(2));
+
+    let admin_router = admin_raw_router
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            admin_secure_path_and_audit_middleware,
+        ))
+        .layer(heavy_query_limit.clone());
+
+    let client_subscribe_router = client_v1_router
+        .merge(client_v2_router())
+        .layer(heavy_query_limit);
+
+    let bounded_server_router = server_router().layer(node_report_limit);
 
     let ws_router = Router::new()
         .route("/ws", get(node_ws_upgrade))
@@ -391,9 +406,9 @@ pub fn build_router_with_openapi(state: AppState) -> (Router, utoipa::openapi::O
 
     let combined = openapi_router
         .merge(passport_v2_router())
-        .merge(client_v2_router())
+        .merge(client_subscribe_router)
         .merge(user_v2_router())
-        .merge(server_router())
+        .merge(bounded_server_router)
         .merge(ws_router)
         .merge(admin_router)
         .fallback(spa_fallback_handler)
@@ -409,7 +424,7 @@ pub fn build_router_with_openapi(state: AppState) -> (Router, utoipa::openapi::O
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(30),
         ))
-        .layer(ConcurrencyLimitLayer::new(max_concurrency))
+        .layer(GlobalConcurrencyLimitLayer::new(max_concurrency))
         .layer(cors_layer)
         .layer(SetResponseHeaderLayer::if_not_present(
             X_CONTENT_TYPE_OPTIONS,

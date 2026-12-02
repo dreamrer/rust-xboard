@@ -314,6 +314,7 @@ pub trait OpsCliStore: Send + Sync {
     fn import_legacy_bundle(
         &self,
         bundle: LegacyMigrationBundle,
+        settings_to_save: Vec<(String, Option<String>)>,
     ) -> BoxFuture<'_, AppResult<MigrateSummary>>;
 }
 
@@ -486,14 +487,27 @@ impl OpsCliStore for PgRedisOpsCliStore {
 
     fn clear_inactive_users(&self) -> BoxFuture<'_, AppResult<u64>> {
         Box::pin(async move {
+            // Protect staff/admins, accounts with non-zero balances, and accounts that have any
+            // business/financial history (orders, commissions, tickets, gift card usages, or invitees).
             let res = sqlx::query(
                 r#"
-                DELETE FROM v2_user
-                WHERE plan_id IS NULL
-                  AND transfer_enable = 0
-                  AND (expired_at IS NULL OR expired_at = TO_TIMESTAMP(0))
-                  AND last_login_at IS NULL
-                  AND is_admin = FALSE
+                DELETE FROM v2_user u
+                WHERE u.plan_id IS NULL
+                  AND u.transfer_enable = 0
+                  AND (u.expired_at IS NULL OR u.expired_at = TO_TIMESTAMP(0))
+                  AND u.last_login_at IS NULL
+                  AND u.is_admin = FALSE
+                  AND u.is_staff = FALSE
+                  AND u.balance = 0
+                  AND u.commission_balance = 0
+                  AND NOT EXISTS (SELECT 1 FROM v2_order o WHERE o.user_id = u.id)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM v2_commission_log c
+                      WHERE c.user_id = u.id OR c.invite_user_id = u.id
+                  )
+                  AND NOT EXISTS (SELECT 1 FROM v2_ticket t WHERE t.user_id = u.id)
+                  AND NOT EXISTS (SELECT 1 FROM v2_gift_card_usage g WHERE g.user_id = u.id)
+                  AND NOT EXISTS (SELECT 1 FROM v2_user invited WHERE invited.invite_user_id = u.id)
                 "#,
             )
             .execute(&self.db)
@@ -554,10 +568,34 @@ impl OpsCliStore for PgRedisOpsCliStore {
     fn import_legacy_bundle(
         &self,
         bundle: LegacyMigrationBundle,
+        settings_to_save: Vec<(String, Option<String>)>,
     ) -> BoxFuture<'_, AppResult<MigrateSummary>> {
         Box::pin(async move {
             let mut tx = self.db.begin().await?;
             let mut summary = MigrateSummary::default();
+
+            if !settings_to_save.is_empty() {
+                let mut names = Vec::with_capacity(settings_to_save.len());
+                let mut values = Vec::with_capacity(settings_to_save.len());
+                for (k, v) in &settings_to_save {
+                    names.push(k.clone());
+                    values.push(v.clone());
+                }
+                sqlx::query(
+                    r#"
+                    INSERT INTO v2_settings (name, value, created_at, updated_at)
+                    SELECT u.name, u.value, NOW(), NOW()
+                    FROM UNNEST($1::text[], $2::text[]) AS u(name, value)
+                    ON CONFLICT (name)
+                    DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+                    "#,
+                )
+                .bind(&names)
+                .bind(&values)
+                .execute(&mut *tx)
+                .await?;
+                summary.settings_imported = settings_to_save.len();
+            }
 
             for grp in &bundle.server_groups {
                 let c_at = ts_or_now(grp.created_at);
@@ -996,25 +1034,28 @@ impl OpsCliService {
         })?;
 
         let existing = self.settings.all().await?;
-        let mut to_save = HashMap::new();
+        let mut settings_entries: Vec<(String, Option<String>)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for (k, v) in &bundle.settings {
             let lower = k.trim().to_ascii_lowercase();
-            if lower.is_empty() {
+            if lower.is_empty() || !seen.insert(lower.clone()) {
                 continue;
             }
             if !overwrite_settings && existing.contains_key(&lower) {
                 continue;
             }
-            to_save.insert(lower, v.clone());
+            settings_entries.push((lower, SettingService::encode_setting_value(v)));
         }
 
-        let settings_imported = to_save.len();
-        if !to_save.is_empty() {
-            self.settings.save_batch(&to_save).await?;
+        // Persist settings and all legacy entities inside ONE atomic PostgreSQL transaction.
+        // Only flush the settings cache after the full migration commits cleanly.
+        let summary = self
+            .store
+            .import_legacy_bundle(bundle, settings_entries)
+            .await?;
+        if summary.settings_imported > 0 {
+            self.settings.flush().await?;
         }
-
-        let mut summary = self.store.import_legacy_bundle(bundle).await?;
-        summary.settings_imported = settings_imported;
         Ok(summary)
     }
 }
@@ -1029,5 +1070,35 @@ mod tests {
         assert_eq!(parse_rate_to_bps("1.5"), 15_000);
         assert_eq!(parse_rate_to_bps("0.25"), 2_500);
         assert_eq!(parse_rate_to_bps("2.125"), 21_250);
+    }
+
+    #[test]
+    fn migration_files_and_compose_enforce_security_and_length_invariants() {
+        let m2 = include_str!("../../../migrations/20261201000002_security_and_constraints.sql");
+        assert!(
+            m2.contains("LEFT(o.callback_no, GREATEST(0, 255 - LENGTH('-dup-' || o.id::text)))"),
+            "callback_no deduplication migration must truncate prefix to <= 255 chars"
+        );
+
+        let m4 = include_str!("../../../migrations/20261201000004_hardening_and_indexes.sql");
+        assert!(m4.contains("fk_v2_order_user_id_restrict"));
+        assert!(m4.contains("fk_v2_commission_log_user_id_restrict"));
+        assert!(m4.contains("fk_v2_commission_log_invite_user_id_restrict"));
+        assert!(m4.contains("uq_v2_user_telegram_id"));
+        assert!(m4.contains("idx_v2_user_plan_expired"));
+        assert!(m4.contains("idx_v2_order_plan_pending_user"));
+        assert!(m4.contains("idx_v2_order_paid_effective_at"));
+        assert!(m4.contains("v2_traffic_report_dedup"));
+        assert!(m4.contains("lease_token"));
+
+        let compose = include_str!("../../../docker-compose.yml");
+        assert!(
+            !compose.contains("./migrations:/docker-entrypoint-initdb.d"),
+            "docker-compose must not double-mount raw SQLx migrations into initdb"
+        );
+        assert!(
+            compose.contains("xboard_app") && compose.contains("MIGRATION_DATABASE_URL"),
+            "docker-compose must run xboard-rust as least-privilege role xboard_app"
+        );
     }
 }

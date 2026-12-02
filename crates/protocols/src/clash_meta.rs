@@ -3,10 +3,10 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value, json};
 
 use crate::helpers::{
-    extract_alpn, extract_reality_mldsa65_verify, extract_vless_encryption, extract_xhttp_extra,
-    extract_xhttp_host, get_tls_fingerprint, json_bool, json_i64, json_str, normalize_ech,
-    parse_plugin_opts, raw_urlencode, render_clash_family_yaml, string_vec,
-    subscription_userinfo_value, to_mihomo_ech_config,
+    build_clash_xhttp_opts, extract_alpn, extract_reality_support_x25519mlkem768,
+    extract_vless_encryption, get_tls_fingerprint, json_bool, json_i64, json_str, normalize_ech,
+    normalize_vless_flow_standard, parse_plugin_opts, raw_urlencode, render_clash_family_yaml,
+    string_vec, subscription_userinfo_value, to_mihomo_ech_config,
 };
 use crate::templates::DEFAULT_CLASH_YAML;
 use crate::{ClientProtocolFlag, NodeConfig, ProtocolError, RenderedSubscription, UserSubscriptionInfo};
@@ -227,7 +227,7 @@ pub fn build_vless(uuid: &str, node: &NodeConfig) -> Value {
     obj.insert("cipher".to_string(), json!("auto"));
     obj.insert("udp".to_string(), json!(true));
     if let Some(flow) = json_str(s, "/flow") {
-        obj.insert("flow".to_string(), json!(flow));
+        obj.insert("flow".to_string(), json!(normalize_vless_flow_standard(flow)));
     }
     let enc = extract_vless_encryption(s);
     obj.insert("encryption".to_string(), json!(enc));
@@ -267,9 +267,7 @@ pub fn build_vless(uuid: &str, node: &NodeConfig) -> Value {
                 "short-id".to_string(),
                 json!(json_str(s, "/reality_settings/short_id").unwrap_or("")),
             );
-            if extract_reality_mldsa65_verify(s).is_some()
-                || json_bool(s, "/reality_settings/support_x25519mlkem768")
-            {
+            if extract_reality_support_x25519mlkem768(s) {
                 reality_opts.insert("support-x25519mlkem768".to_string(), json!(true));
             }
             obj.insert("reality-opts".to_string(), Value::Object(reality_opts));
@@ -312,9 +310,7 @@ pub fn build_trojan(password: &str, node: &NodeConfig) -> Value {
                 "short-id".to_string(),
                 json!(json_str(s, "/reality_settings/short_id").unwrap_or("")),
             );
-            if extract_reality_mldsa65_verify(s).is_some()
-                || json_bool(s, "/reality_settings/support_x25519mlkem768")
-            {
+            if extract_reality_support_x25519mlkem768(s) {
                 reality_opts.insert("support-x25519mlkem768".to_string(), json!(true));
             }
             obj.insert("reality-opts".to_string(), Value::Object(reality_opts));
@@ -562,41 +558,7 @@ fn apply_mihomo_network(obj: &mut Map<String, Value>, s: &Value, allow_xhttp: bo
         }
         Some("xhttp") if allow_xhttp => {
             obj.insert("network".to_string(), json!("xhttp"));
-            let mut xhttp_opts = Map::new();
-            if let Some(path) = json_str(s, "/network_settings/path") {
-                xhttp_opts.insert("path".to_string(), json!(path));
-            }
-            if let Some(host) = extract_xhttp_host(s) {
-                xhttp_opts.insert("host".to_string(), json!(host));
-            }
-            if let Some(mode) = json_str(s, "/network_settings/mode") {
-                xhttp_opts.insert("mode".to_string(), json!(mode));
-            }
-            if let Some(Value::Object(extra_map)) = extract_xhttp_extra(s) {
-                for (src_key, dst_key) in [
-                    ("noGRPCHeader", "no-grpc-header"),
-                    ("no-grpc-header", "no-grpc-header"),
-                    ("xPaddingBytes", "x-padding-bytes"),
-                    ("x-padding-bytes", "x-padding-bytes"),
-                    ("scMaxEachPostBytes", "sc-max-each-post-bytes"),
-                    ("sc-max-each-post-bytes", "sc-max-each-post-bytes"),
-                    ("scMinPostsIntervalMs", "sc-min-posts-interval-ms"),
-                    ("sc-min-posts-interval-ms", "sc-min-posts-interval-ms"),
-                    ("scMaxBufferedPosts", "sc-max-buffered-posts"),
-                    ("sc-max-buffered-posts", "sc-max-buffered-posts"),
-                    ("headers", "headers"),
-                    ("downloadSettings", "download-settings"),
-                    ("download-settings", "download-settings"),
-                    ("xmux", "reuse-settings"),
-                    ("reuse-settings", "reuse-settings"),
-                ] {
-                    if let Some(val) = extra_map.get(src_key)
-                        && !val.is_null()
-                    {
-                        xhttp_opts.insert(dst_key.to_string(), val.clone());
-                    }
-                }
-            }
+            let xhttp_opts = build_clash_xhttp_opts(s, false);
             if !xhttp_opts.is_empty() {
                 obj.insert("xhttp-opts".to_string(), Value::Object(xhttp_opts));
             }

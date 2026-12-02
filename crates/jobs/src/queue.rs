@@ -164,6 +164,7 @@ impl JobExecutorDeps {
                 action,
                 users,
             } => {
+                self.node_registry.bump_users_cache_epoch();
                 let payload = json!({
                     "action": action,
                     "users": users,
@@ -171,7 +172,8 @@ impl JobExecutorDeps {
                 for &node_id in node_ids {
                     let _ = self
                         .node_registry
-                        .send_to_node(node_id, "sync.user.delta", payload.clone());
+                        .send_or_enqueue_node_event(node_id, "sync.user.delta", payload.clone())
+                        .await;
                 }
                 Ok(())
             }
@@ -219,6 +221,35 @@ pub struct JobWorkerPool {
     handles: Vec<JoinHandle<()>>,
 }
 
+pub const PG_POLL_INITIAL_MS: u64 = 500;
+pub const PG_POLL_MAX_MS: u64 = 5_000;
+
+/// Computes the next idle poll interval (exponential backoff `500ms -> 1s -> 2s -> 4s -> 5s`).
+pub fn next_idle_poll_backoff_ms(current_ms: u64) -> u64 {
+    current_ms.max(PG_POLL_INITIAL_MS).saturating_mul(2).min(PG_POLL_MAX_MS)
+}
+
+/// Computes non-blocking retry delay in seconds for PostgreSQL `available_at` backoff
+/// (attempt 1 -> 2s, attempt 2 -> 8s, attempt 3 -> 32s, capped at 300s).
+pub fn compute_pg_retry_backoff_secs(attempt: i32) -> f64 {
+    let shift = u32::try_from(attempt.saturating_sub(1).clamp(0, 6)).unwrap_or(0);
+    let secs = 2_u64.saturating_mul(1_u64 << (shift.saturating_mul(2))).min(300);
+    secs as f64
+}
+
+fn jittered_poll_duration(base_ms: u64, worker_idx: usize, streak: u64) -> Duration {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::from(d.subsec_nanos()))
+        .unwrap_or(0);
+    let mix = nanos
+        .wrapping_add((worker_idx as u64).wrapping_mul(0x9E37_79B9))
+        .wrapping_add(streak.wrapping_mul(0x85EB_CA6B));
+    let max_jitter = (base_ms / 4).max(1);
+    let jitter = mix % max_jitter;
+    Duration::from_millis(base_ms.saturating_add(jitter))
+}
+
 async fn execute_with_retries(
     deps: &JobExecutorDeps,
     metrics: &JobMetricsRegistry,
@@ -264,6 +295,66 @@ async fn execute_with_retries(
     } else {
         metrics.record_completed(queue, elapsed_ms);
         None
+    }
+}
+
+async fn recover_stale_pg_jobs(db: &PgPool, max_attempts: usize) -> u64 {
+    let max_att = i32::try_from(max_attempts.max(1)).unwrap_or(i32::MAX);
+
+    // 1. Mark stale jobs that already exhausted max attempts as permanently failed.
+    if let Ok(failed_res) = sqlx::query(
+        r#"
+        UPDATE v2_async_job
+        SET status = 3,
+            locked_at = NULL,
+            lease_token = NULL,
+            last_error = COALESCE(last_error, 'Job lease expired after maximum attempts'),
+            updated_at = NOW()
+        WHERE status = 1
+          AND locked_at < NOW() - INTERVAL '5 minutes'
+          AND attempts >= $1
+        "#,
+    )
+    .bind(max_att)
+    .execute(db)
+    .await
+        && failed_res.rows_affected() > 0
+    {
+        warn!(
+            dead_lettered = failed_res.rows_affected(),
+            "Marked expired PostgreSQL async jobs exceeding max attempts as failed"
+        );
+    }
+
+    // 2. Requeue remaining expired leases back to pending (`status = 0`).
+    match sqlx::query(
+        r#"
+        UPDATE v2_async_job
+        SET status = 0,
+            locked_at = NULL,
+            lease_token = NULL,
+            updated_at = NOW()
+        WHERE status = 1
+          AND locked_at < NOW() - INTERVAL '5 minutes'
+          AND attempts < $1
+        "#,
+    )
+    .bind(max_att)
+    .execute(db)
+    .await
+    {
+        Ok(res) if res.rows_affected() > 0 => {
+            warn!(
+                recovered = res.rows_affected(),
+                "Recovered stranded PostgreSQL async jobs back to pending queue"
+            );
+            res.rows_affected()
+        }
+        Ok(_) => 0,
+        Err(err) => {
+            warn!(error = %err, "Failed to sweep stale PostgreSQL async job leases");
+            0
+        }
     }
 }
 
@@ -358,36 +449,56 @@ impl JobDispatcher {
 
         Self::register_default_queues(&metrics, workers);
 
-        // Recover any jobs stranded in `processing` (status=1) from a prior crash
-        match sqlx::query(
-            "UPDATE v2_async_job \
-             SET status = 0, locked_at = NULL, updated_at = NOW() \
-             WHERE status = 1 AND locked_at < NOW() - INTERVAL '5 minutes'",
-        )
-        .execute(&db)
-        .await
-        {
-            Ok(res) if res.rows_affected() > 0 => {
-                warn!(
-                    recovered = res.rows_affected(),
-                    "Recovered stranded PostgreSQL async jobs back to pending queue"
-                );
-            }
-            _ => {}
-        }
+        // Recover any jobs stranded in `processing` (status=1) from a prior crash immediately,
+        // and continue sweeping expired leases every 30s at runtime so mid-flight crashes never strand jobs.
+        let _ = recover_stale_pg_jobs(&db, attempts).await;
 
         let notify = Arc::new(Notify::new());
+        // Cap external notification jobs (`send_email`, `send_telegram`) to at most half the workers
+        // so slow SMTP/Telegram endpoints can never starve critical `order_handle` / `node_sync` jobs.
+        let notification_sem = Arc::new(tokio::sync::Semaphore::new((workers / 2).max(1)));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let mut handles = Vec::with_capacity(workers);
+        let mut handles = Vec::with_capacity(workers + 1);
 
+        {
+            let db_reaper = db.clone();
+            let notify_reaper = Arc::clone(&notify);
+            let mut stop_rx = shutdown_rx.clone();
+            let reaper_handle = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => {
+                            if *stop_rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(30)) => {
+                            if *stop_rx.borrow() {
+                                break;
+                            }
+                            if recover_stale_pg_jobs(&db_reaper, attempts).await > 0 {
+                                notify_reaper.notify_waiters();
+                            }
+                        }
+                    }
+                }
+            });
+            handles.push(reaper_handle);
+        }
+
+        let max_attempts_i32 = i32::try_from(attempts).unwrap_or(i32::MAX);
         for worker_idx in 0..workers {
             let db_clone = db.clone();
             let deps_clone = deps.clone();
             let metrics_clone = Arc::clone(&metrics);
             let notify_clone = Arc::clone(&notify);
+            let notif_sem_clone = Arc::clone(&notification_sem);
             let mut stop_rx = shutdown_rx.clone();
 
             let handle = tokio::spawn(async move {
+                let mut idle_poll_ms = PG_POLL_INITIAL_MS;
+                let mut idle_streak: u64 = 0;
+
                 loop {
                     if *stop_rx.borrow() {
                         info!(
@@ -397,74 +508,229 @@ impl JobDispatcher {
                         break;
                     }
 
-                    let claimed: Result<Option<(i64, sqlx::types::Json<Value>)>, _> =
+                    let notif_permit = Arc::clone(&notif_sem_clone).try_acquire_owned().ok();
+                    let allow_notifications = notif_permit.is_some();
+
+                    let lease_token = uuid::Uuid::new_v4();
+                    type ClaimedPgJobRow = (i64, String, sqlx::types::Json<Value>, i32);
+                    let claimed: Result<Option<ClaimedPgJobRow>, _> =
                         sqlx::query_as(
                             r#"
                             UPDATE v2_async_job
                             SET status = 1,
                                 locked_at = NOW(),
+                                lease_token = $1,
                                 attempts = attempts + 1,
                                 updated_at = NOW()
                             WHERE id = (
                                 SELECT id
                                 FROM v2_async_job
-                                WHERE status = 0 AND available_at <= NOW()
-                                ORDER BY id ASC
+                                WHERE status = 0
+                                  AND available_at <= NOW()
+                                  AND ($2::boolean OR queue_name NOT IN ('send_email', 'send_telegram'))
+                                ORDER BY
+                                    CASE WHEN queue_name IN ('send_email', 'send_telegram') THEN 1 ELSE 0 END ASC,
+                                    id ASC
                                 LIMIT 1
                                 FOR UPDATE SKIP LOCKED
                             )
-                            RETURNING id, payload
+                            RETURNING id, queue_name, payload, attempts
                             "#,
                         )
+                        .bind(lease_token)
+                        .bind(allow_notifications)
                         .fetch_optional(&db_clone)
                         .await;
 
                     match claimed {
-                        Ok(Some((job_id, sqlx::types::Json(raw_val)))) => {
-                            let err_opt = match serde_json::from_value::<AsyncJob>(raw_val) {
+                        Ok(Some((job_id, queue_name, sqlx::types::Json(raw_val), current_attempt))) => {
+                            idle_poll_ms = PG_POLL_INITIAL_MS;
+                            idle_streak = 0;
+
+                            // Release the notification permit immediately if we claimed a non-notification job.
+                            let is_notification_job =
+                                matches!(queue_name.as_str(), "send_email" | "send_telegram");
+                            let _held_notif_permit = if is_notification_job {
+                                notif_permit
+                            } else {
+                                drop(notif_permit);
+                                None
+                            };
+
+                            enum PgJobOutcome {
+                                Completed,
+                                Retry { error: String, backoff_secs: f64 },
+                                Failed { error: String },
+                            }
+
+                            let outcome = match serde_json::from_value::<AsyncJob>(raw_val) {
                                 Ok(job) => {
-                                    execute_with_retries(
-                                        &deps_clone,
-                                        &metrics_clone,
-                                        worker_idx,
-                                        attempts,
-                                        &job,
-                                    )
-                                    .await
+                                    let q_name = job.queue_name();
+                                    let j_name = job.job_name();
+                                    let started = Instant::now();
+                                    match deps_clone.execute(&job).await {
+                                        Ok(()) => {
+                                            let elapsed_ms = started.elapsed().as_millis() as u64;
+                                            metrics_clone.record_completed(q_name, elapsed_ms);
+                                            PgJobOutcome::Completed
+                                        }
+                                        Err(err) => {
+                                            let msg = err.to_string();
+                                            warn!(
+                                                worker = worker_idx,
+                                                job_id,
+                                                job = j_name,
+                                                attempt = current_attempt,
+                                                max_attempts = max_attempts_i32,
+                                                error = %msg,
+                                                "PostgreSQL async job attempt failed"
+                                            );
+                                            if current_attempt < max_attempts_i32 {
+                                                let backoff_secs =
+                                                    compute_pg_retry_backoff_secs(current_attempt);
+                                                PgJobOutcome::Retry {
+                                                    error: msg,
+                                                    backoff_secs,
+                                                }
+                                            } else {
+                                                metrics_clone.record_failed(q_name, j_name, &msg, true);
+                                                error!(
+                                                    job_id,
+                                                    job = j_name,
+                                                    error = %msg,
+                                                    "PostgreSQL async job exhausted retries"
+                                                );
+                                                PgJobOutcome::Failed { error: msg }
+                                            }
+                                        }
+                                    }
                                 }
                                 Err(err) => {
                                     let msg = format!("Corrupted AsyncJob payload: {err}");
                                     error!(worker = worker_idx, job_id, error = %msg);
-                                    Some(msg)
+                                    metrics_clone.record_failed(
+                                        &queue_name,
+                                        "CorruptedAsyncJob",
+                                        &msg,
+                                        true,
+                                    );
+                                    PgJobOutcome::Failed { error: msg }
                                 }
                             };
-                            let (final_status, last_err): (i16, Option<String>) = match err_opt {
-                                None => (2, None),
-                                Some(msg) => (3, Some(msg)),
+
+                            let update_res = match outcome {
+                                PgJobOutcome::Completed => {
+                                    sqlx::query(
+                                        r#"
+                                        UPDATE v2_async_job
+                                        SET status = 2,
+                                            last_error = NULL,
+                                            locked_at = NULL,
+                                            lease_token = NULL,
+                                            updated_at = NOW()
+                                        WHERE id = $1
+                                          AND status = 1
+                                          AND lease_token = $2
+                                        "#,
+                                    )
+                                    .bind(job_id)
+                                    .bind(lease_token)
+                                    .execute(&db_clone)
+                                    .await
+                                }
+                                PgJobOutcome::Retry {
+                                    error,
+                                    backoff_secs,
+                                } => {
+                                    // Non-blocking retry: release worker immediately and reschedule via `available_at`.
+                                    sqlx::query(
+                                        r#"
+                                        UPDATE v2_async_job
+                                        SET status = 0,
+                                            last_error = $1,
+                                            available_at = NOW() + make_interval(secs => $2),
+                                            locked_at = NULL,
+                                            lease_token = NULL,
+                                            updated_at = NOW()
+                                        WHERE id = $3
+                                          AND status = 1
+                                          AND lease_token = $4
+                                        "#,
+                                    )
+                                    .bind(error)
+                                    .bind(backoff_secs)
+                                    .bind(job_id)
+                                    .bind(lease_token)
+                                    .execute(&db_clone)
+                                    .await
+                                }
+                                PgJobOutcome::Failed { error } => {
+                                    sqlx::query(
+                                        r#"
+                                        UPDATE v2_async_job
+                                        SET status = 3,
+                                            last_error = $1,
+                                            locked_at = NULL,
+                                            lease_token = NULL,
+                                            updated_at = NOW()
+                                        WHERE id = $2
+                                          AND status = 1
+                                          AND lease_token = $3
+                                        "#,
+                                    )
+                                    .bind(error)
+                                    .bind(job_id)
+                                    .bind(lease_token)
+                                    .execute(&db_clone)
+                                    .await
+                                }
                             };
-                            let _ = sqlx::query(
-                                "UPDATE v2_async_job \
-                                 SET status = $1, last_error = $2, updated_at = NOW() \
-                                 WHERE id = $3",
-                            )
-                            .bind(final_status)
-                            .bind(last_err)
-                            .bind(job_id)
-                            .execute(&db_clone)
-                            .await;
+
+                            match update_res {
+                                Ok(res) if res.rows_affected() == 1 => {}
+                                Ok(_) => {
+                                    warn!(
+                                        worker = worker_idx,
+                                        job_id,
+                                        "PostgreSQL async job lease was reclaimed before completion ack"
+                                    );
+                                }
+                                Err(err) => {
+                                    error!(
+                                        worker = worker_idx,
+                                        job_id,
+                                        error = %err,
+                                        "Failed to persist PostgreSQL async job completion status"
+                                    );
+                                }
+                            }
                         }
                         Ok(None) => {
+                            drop(notif_permit);
+                            let sleep_dur =
+                                jittered_poll_duration(idle_poll_ms, worker_idx, idle_streak);
+                            idle_streak = idle_streak.saturating_add(1);
                             tokio::select! {
                                 _ = stop_rx.changed() => {}
-                                _ = notify_clone.notified() => {}
-                                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                                _ = notify_clone.notified() => {
+                                    idle_poll_ms = PG_POLL_INITIAL_MS;
+                                    idle_streak = 0;
+                                }
+                                _ = tokio::time::sleep(sleep_dur) => {
+                                    idle_poll_ms = next_idle_poll_backoff_ms(idle_poll_ms);
+                                }
                             }
                         }
                         Err(err) => {
+                            drop(notif_permit);
                             warn!(worker = worker_idx, error = %err, "PostgreSQL job queue poll error");
+                            let sleep_dur =
+                                jittered_poll_duration(idle_poll_ms.max(1_000), worker_idx, idle_streak);
+                            idle_poll_ms = next_idle_poll_backoff_ms(idle_poll_ms);
+                            idle_streak = idle_streak.saturating_add(1);
                             tokio::select! {
                                 _ = stop_rx.changed() => {}
-                                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                                _ = tokio::time::sleep(sleep_dur) => {}
                             }
                         }
                     }

@@ -47,6 +47,7 @@ struct NodeTestBackend {
     routes: Vec<NodeRouteItem>,
     users: Mutex<Vec<(NodeAvailableUser, i64, i64, i64)>>, // (user, u, d, transfer_enable)
     server_traffic: DashMap<i64, (i64, i64)>,
+    traffic_dedup: DashMap<(i64, String), ()>,
     fetch_users_calls: std::sync::atomic::AtomicUsize,
 }
 
@@ -216,8 +217,18 @@ impl ServerNodeStore for NodeTestBackend {
         raw_total_d: i64,
         deltas: &'a [UserTrafficDelta],
         _day_start_utc: DateTime<Utc>,
-    ) -> BoxFuture<'a, AppResult<()>> {
+        batch_id: Option<&'a str>,
+    ) -> BoxFuture<'a, AppResult<bool>> {
         Box::pin(async move {
+            let node_groups = xboard_core::services::server::extract_server_group_ids(node);
+            if node_groups.is_empty() || deltas.is_empty() {
+                return Ok(false);
+            }
+            if let Some(bid) = xboard_core::services::server::normalize_traffic_batch_id(batch_id)
+                && self.traffic_dedup.insert((node.id, bid), ()).is_some()
+            {
+                return Ok(false);
+            }
             let mut guard = self.users.lock().await;
             for delta in deltas {
                 if let Some((_, u, d, _)) = guard
@@ -231,7 +242,7 @@ impl ServerNodeStore for NodeTestBackend {
             let mut srv_entry = self.server_traffic.entry(node.id).or_insert((0, 0));
             srv_entry.0 += raw_total_u;
             srv_entry.1 += raw_total_d;
-            Ok(())
+            Ok(true)
         })
     }
 
@@ -297,6 +308,7 @@ fn setup_node_router() -> (Router, Arc<NodeTestBackend>) {
         show: true,
         enabled: Some(true),
         sort: Some(1),
+        config_version: 1,
         created_at: now,
         updated_at: now,
     };
@@ -334,6 +346,7 @@ fn setup_node_router() -> (Router, Arc<NodeTestBackend>) {
         show: true,
         enabled: Some(true),
         sort: Some(2),
+        config_version: 1,
         created_at: now,
         updated_at: now,
     };
@@ -371,6 +384,7 @@ fn setup_node_router() -> (Router, Arc<NodeTestBackend>) {
         }],
         users: Mutex::new(vec![(user_101, 0, 0, 100 * 1_073_741_824)]),
         server_traffic: DashMap::new(),
+        traffic_dedup: DashMap::new(),
         fetch_users_calls: std::sync::atomic::AtomicUsize::new(0),
     });
 
@@ -699,6 +713,7 @@ async fn ws_device_sync_broadcast_is_group_scoped_and_deduplicated() {
         show: true,
         enabled: Some(true),
         sort: Some(id as i32),
+        config_version: 1,
         created_at: now,
         updated_at: now,
     };
@@ -726,6 +741,7 @@ async fn ws_device_sync_broadcast_is_group_scoped_and_deduplicated() {
             10_000_000,
         )]),
         server_traffic: DashMap::new(),
+        traffic_dedup: DashMap::new(),
         fetch_users_calls: std::sync::atomic::AtomicUsize::new(0),
     });
 
@@ -768,5 +784,155 @@ async fn ws_device_sync_broadcast_is_group_scoped_and_deduplicated() {
             .fetch_users_calls
             .load(std::sync::atomic::Ordering::SeqCst),
         2
+    );
+}
+
+#[tokio::test]
+async fn uniproxy_traffic_push_dedup_and_empty_group_isolation() {
+    let (app, backend) = setup_node_router();
+
+    // 1. Retrying `/UniProxy/push` with the same `Idempotency-Key` MUST only charge once.
+    let body_json = json!({ "101": [100, 200] }).to_string();
+    let req1 = Request::builder()
+        .method("POST")
+        .uri("/api/v1/server/UniProxy/push?token=secret-node-token-2026&node_id=1&node_type=vless")
+        .header("content-type", "application/json")
+        .header("idempotency-key", "node1-batch-42")
+        .body(Body::from(body_json.clone()))
+        .unwrap();
+    let res1 = app.clone().oneshot(req1).await.unwrap();
+    assert_eq!(res1.status(), StatusCode::OK);
+
+    let req1_retry = Request::builder()
+        .method("POST")
+        .uri("/api/v1/server/UniProxy/push?token=secret-node-token-2026&node_id=1&node_type=vless")
+        .header("content-type", "application/json")
+        .header("idempotency-key", "node1-batch-42")
+        .body(Body::from(body_json.clone()))
+        .unwrap();
+    let res1_retry = app.clone().oneshot(req1_retry).await.unwrap();
+    assert_eq!(res1_retry.status(), StatusCode::OK);
+
+    // Node 1 has rate 1.5x => 100*1.5 = 150 upload, 200*1.5 = 300 download (applied ONCE, not twice!)
+    {
+        let guard = backend.users.lock().await;
+        assert_eq!(guard[0].1, 150, "duplicate push must not double-charge upload");
+        assert_eq!(guard[0].2, 300, "duplicate push must not double-charge download");
+    }
+
+    // 2. A fresh `Idempotency-Key` charges cleanly a second time.
+    let req2 = Request::builder()
+        .method("POST")
+        .uri("/api/v1/server/UniProxy/push?token=secret-node-token-2026&node_id=1&node_type=vless")
+        .header("content-type", "application/json")
+        .header("idempotency-key", "node1-batch-43")
+        .body(Body::from(body_json))
+        .unwrap();
+    assert_eq!(app.clone().oneshot(req2).await.unwrap().status(), StatusCode::OK);
+    {
+        let guard = backend.users.lock().await;
+        assert_eq!(guard[0].1, 300);
+        assert_eq!(guard[0].2, 600);
+    }
+
+    // 3. Empty-group node MUST NOT mutate traffic, write user devices, or broadcast to peers.
+    let now = Utc::now();
+    let mut empty_group_node = backend.servers[0].clone();
+    empty_group_node.id = 99;
+    empty_group_node.group_ids = Json(vec![]);
+    empty_group_node.created_at = now;
+
+    let settings = SettingService::with_store(backend.clone(), Duration::from_secs(60));
+    let devices = DeviceStateService::new(Arc::new(InMemoryDeviceStore::default()));
+    let registry = NodeRegistry::new();
+    let (tx_peer, mut rx_peer) = tokio::sync::mpsc::channel(16);
+    registry.register_node(1, 1, tx_peer);
+
+    let svc = ServerNodeService::new(settings, devices.clone(), registry, backend.clone());
+    let applied = svc
+        .process_traffic_with_batch_id(
+            &empty_group_node,
+            &HashMap::from([("101".to_string(), json!([1000, 1000]))]),
+            Some("empty-node-batch"),
+        )
+        .await
+        .unwrap();
+    assert!(!applied, "empty-group node must not commit traffic");
+
+    let mut alive_map = std::collections::BTreeMap::new();
+    alive_map.insert("101".to_string(), vec!["203.0.113.5".to_string()]);
+    svc.process_alive(&empty_group_node, &alive_map)
+        .await
+        .unwrap();
+    assert_eq!(
+        devices.get_device_count(101).await.unwrap(),
+        0,
+        "empty-group node must not write user device presence"
+    );
+    assert!(
+        rx_peer.try_recv().is_err(),
+        "empty-group node must not broadcast sync.devices to online peer nodes"
+    );
+}
+
+#[tokio::test]
+async fn cached_uniproxy_pull_etag_invalidation_and_coalesced_ws_broadcast_work() {
+    let (app, backend) = setup_node_router();
+
+    // 1. Repeated /UniProxy/config & /UniProxy/user pulls hit Moka cache (0 extra store queries on 304)
+    let cfg_1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/server/UniProxy/config?token=secret-node-token-2026&node_id=1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cfg_1.status(), StatusCode::OK);
+    let cfg_etag = cfg_1.headers().get("etag").unwrap().to_str().unwrap().to_string();
+
+    let cfg_304 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/server/UniProxy/config?token=secret-node-token-2026&node_id=1")
+                .header("if-none-match", &cfg_etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cfg_304.status(), StatusCode::NOT_MODIFIED);
+
+    // 2. Coalesced WS device broadcast collapses rapid bursts into a single peer push
+    let settings = SettingService::with_store(backend.clone(), Duration::from_secs(60));
+    let devices = DeviceStateService::new(Arc::new(InMemoryDeviceStore::default()));
+    devices
+        .set_devices(101, 1, &["203.0.113.10:443".to_string()])
+        .await
+        .unwrap();
+    let registry = NodeRegistry::new();
+    let (tx_peer, mut rx_peer) = tokio::sync::mpsc::channel(16);
+    registry.register_node(1, 1, tx_peer);
+    let svc = ServerNodeService::new(settings, devices, registry, backend.clone());
+
+    for _ in 0..10 {
+        svc.schedule_device_sync_broadcast(&[1]);
+    }
+    let first = tokio::time::timeout(Duration::from_secs(2), rx_peer.recv())
+        .await
+        .expect("coalesced broadcast should arrive")
+        .expect("frame");
+    let parsed: Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(parsed["event"], "sync.devices");
+    assert_eq!(parsed["data"]["users"]["101"][0], "203.0.113.10");
+
+    // No 9 duplicate bursts immediately queued behind the single coalesced flush
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    assert!(
+        rx_peer.try_recv().is_err(),
+        "10 rapid triggers inside 120ms window must coalesce into 1 sync.devices broadcast"
     );
 }

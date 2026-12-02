@@ -40,6 +40,29 @@ pub async fn create_pg_pool(config: &EnvConfig) -> AppResult<PgPool> {
     Ok(pool)
 }
 
+/// Initializes a short-lived minimal PostgreSQL connection pool dedicated to startup migrations.
+pub async fn create_migration_pg_pool(migration_url: &str) -> AppResult<PgPool> {
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .min_connections(1)
+        .acquire_timeout(Duration::from_secs(10))
+        .test_before_acquire(true)
+        .after_connect(|conn, _meta| {
+            Box::pin(async move {
+                sqlx::raw_sql(
+                    "SET application_name = 'xboard-rust-migrator'; \
+                     SET statement_timeout = '120s';",
+                )
+                .execute(&mut *conn)
+                .await?;
+                Ok(())
+            })
+        })
+        .connect(migration_url)
+        .await?;
+    Ok(pool)
+}
+
 /// Applies embedded SQLx migrations from `rust-xboard/migrations`.
 pub async fn run_migrations(pool: &PgPool) -> AppResult<()> {
     sqlx::migrate!("../../migrations")
@@ -133,6 +156,41 @@ pub async fn pg_kv_set_nx(
     .fetch_optional(pool)
     .await?;
     Ok(acquired.is_some())
+}
+
+/// Atomically increments an integer counter in `v2_ephemeral_kv` inside a fixed TTL window.
+/// If the key does not exist or has already expired, initializes the counter to `1` with `ttl_secs`;
+/// otherwise increments the existing value in place while preserving the original expiration window.
+pub async fn pg_kv_incr_with_ttl(
+    pool: &PgPool,
+    key: &str,
+    ttl_secs: u64,
+) -> AppResult<i64> {
+    let ttl = i64::try_from(ttl_secs.max(1)).unwrap_or(i64::MAX) as f64;
+    let count: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO v2_ephemeral_kv (key, value, expires_at)
+        VALUES ($1, '1', NOW() + make_interval(secs => $2))
+        ON CONFLICT (key) DO UPDATE
+            SET value = (
+                    CASE
+                        WHEN v2_ephemeral_kv.expires_at <= NOW() THEN 1
+                        WHEN v2_ephemeral_kv.value ~ '^-?[0-9]+$' THEN v2_ephemeral_kv.value::bigint + 1
+                        ELSE 1
+                    END
+                )::text,
+                expires_at = CASE
+                    WHEN v2_ephemeral_kv.expires_at <= NOW() THEN EXCLUDED.expires_at
+                    ELSE v2_ephemeral_kv.expires_at
+                END
+        RETURNING value::bigint
+        "#,
+    )
+    .bind(key)
+    .bind(ttl)
+    .fetch_one(pool)
+    .await?;
+    Ok(count)
 }
 
 /// Batch version of `pg_kv_set_nx`: returns a `Vec<bool>` aligned with `keys`.

@@ -95,26 +95,29 @@ pub fn validate_plan_purchase(
         return Ok((period, price));
     }
 
-    if user.plan_id != Some(plan.id) && !plan_has_capacity(plan, active_user_count) {
+    let is_same_plan = user.plan_id == Some(plan.id);
+    if !is_same_plan && !plan_has_capacity(plan, active_user_count) {
         return Err(AppError::business(400, 400, "Current product is sold out"));
     }
 
-    // `validatePlanAvailability`
-    if (!plan.show && !plan.renew) || (!plan.show && user.plan_id != Some(plan.id)) {
+    // `validatePlanAvailability`: enforce both `show` and `sell` for non-subscribers,
+    // while allowing existing active subscribers to renew if `plan.renew` is enabled.
+    let unavailable_for_new_purchase = !plan.show || !plan.sell;
+    if (!plan.show && !plan.renew) || (unavailable_for_new_purchase && !is_same_plan) {
         return Err(AppError::business(
             400,
             400,
             "This subscription has been sold out, please choose another subscription",
         ));
     }
-    if !plan.renew && user.plan_id == Some(plan.id) {
+    if !plan.renew && is_same_plan {
         return Err(AppError::business(
             400,
             400,
             "This subscription cannot be renewed, please change to another subscription",
         ));
     }
-    if !plan.show && plan.renew && !user_is_subscription_available(user, now) {
+    if unavailable_for_new_purchase && plan.renew && !user_is_subscription_available(user, now) {
         return Err(AppError::business(
             400,
             400,
@@ -171,10 +174,25 @@ impl PlanStore for PgPlanStore {
             };
             let active_users: i64 = sqlx::query_scalar(
                 r#"
-                SELECT COUNT(*)::bigint
-                FROM v2_user
-                WHERE plan_id = $1
-                  AND (expired_at IS NULL OR expired_at >= NOW())
+                SELECT (
+                    (
+                        SELECT COUNT(*)::bigint
+                        FROM v2_user
+                        WHERE plan_id = $1
+                          AND (expired_at IS NULL OR expired_at >= NOW())
+                    ) + (
+                        SELECT COUNT(DISTINCT o.user_id)::bigint
+                        FROM v2_order o
+                        WHERE o.plan_id = $1
+                          AND o.status IN (0, 1)
+                          AND NOT EXISTS (
+                              SELECT 1 FROM v2_user u
+                              WHERE u.id = o.user_id
+                                AND u.plan_id = $1
+                                AND (u.expired_at IS NULL OR u.expired_at >= NOW())
+                          )
+                    )
+                )::bigint
                 "#,
             )
             .bind(plan.id)
@@ -203,11 +221,29 @@ impl PlanStore for PgPlanStore {
 
             let counts: Vec<(i64, i64)> = sqlx::query_as(
                 r#"
-                SELECT plan_id, COUNT(*)::bigint
-                FROM v2_user
-                WHERE plan_id IS NOT NULL
-                  AND (expired_at IS NULL OR expired_at >= NOW())
-                GROUP BY plan_id
+                WITH active AS (
+                    SELECT plan_id, COUNT(*)::bigint AS cnt
+                    FROM v2_user
+                    WHERE plan_id IS NOT NULL
+                      AND (expired_at IS NULL OR expired_at >= NOW())
+                    GROUP BY plan_id
+                ),
+                reserved AS (
+                    SELECT o.plan_id, COUNT(DISTINCT o.user_id)::bigint AS cnt
+                    FROM v2_order o
+                    WHERE o.status IN (0, 1)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM v2_user u
+                          WHERE u.id = o.user_id
+                            AND u.plan_id = o.plan_id
+                            AND (u.expired_at IS NULL OR u.expired_at >= NOW())
+                      )
+                    GROUP BY o.plan_id
+                )
+                SELECT COALESCE(a.plan_id, r.plan_id) AS plan_id,
+                       (COALESCE(a.cnt, 0) + COALESCE(r.cnt, 0))::bigint AS total_cnt
+                FROM active a
+                FULL OUTER JOIN reserved r ON r.plan_id = a.plan_id
                 "#,
             )
             .fetch_all(&self.db)
@@ -282,5 +318,112 @@ impl PlanService {
             }
         }
         Ok(UserPlanFetchResponse::List(out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use chrono::Duration;
+    use sqlx::types::Json;
+    use uuid::Uuid;
+
+    use super::*;
+
+    fn sample_plan(show: bool, sell: bool, renew: bool) -> Plan {
+        let now = Utc::now();
+        Plan {
+            id: 7,
+            group_id: Some(1),
+            transfer_enable: 100,
+            name: "Pro".into(),
+            prices: Json(BTreeMap::from([("monthly".to_string(), 1999_i64)])),
+            sell,
+            speed_limit: None,
+            device_limit: None,
+            show,
+            sort: Some(1),
+            renew,
+            content: None,
+            tags: Json(vec![]),
+            reset_traffic_method: None,
+            capacity_limit: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn sample_user(plan_id: Option<i64>, expired_at: Option<DateTime<Utc>>) -> User {
+        let now = Utc::now();
+        User {
+            id: 10,
+            invite_user_id: None,
+            parent_id: None,
+            telegram_id: None,
+            email: "buyer@example.com".into(),
+            password: "hash".into(),
+            password_algo: None,
+            password_salt: None,
+            balance: 0,
+            discount: None,
+            commission_type: 0,
+            commission_rate: None,
+            commission_auto_check: false,
+            commission_balance: 0,
+            t: None,
+            u: 0,
+            d: 0,
+            transfer_enable: 100 * 1_073_741_824,
+            banned: false,
+            is_admin: false,
+            is_staff: false,
+            last_login_at: None,
+            last_login_ip: None,
+            uuid: Uuid::new_v4(),
+            group_id: Some(1),
+            plan_id,
+            speed_limit: None,
+            device_limit: None,
+            online_count: 0,
+            last_online_at: None,
+            remind_expire: true,
+            remind_traffic: true,
+            token: "0123456789abcdef0123456789abcdef".into(),
+            expired_at,
+            next_reset_at: None,
+            last_reset_at: None,
+            reset_count: 0,
+            remarks: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn validate_plan_purchase_enforces_sell_false_for_new_buyers_but_allows_active_renewal() {
+        let now = Utc::now();
+        let stopped_plan = sample_plan(true, false, true);
+
+        // New buyer MUST be rejected when `sell = false`, even if `show = true`!
+        let new_user = sample_user(None, None);
+        assert!(
+            validate_plan_purchase(&stopped_plan, &new_user, "month_price", 0, now).is_err(),
+            "new buyer must not purchase a plan with sell=false"
+        );
+
+        // Active existing subscriber CAN renew when `sell = false, renew = true`.
+        let active_existing = sample_user(Some(7), Some(now + Duration::days(10)));
+        assert!(
+            validate_plan_purchase(&stopped_plan, &active_existing, "month_price", 0, now).is_ok(),
+            "active existing subscriber should still renew when renew=true"
+        );
+
+        // Expired existing subscriber CANNOT re-enter a stopped-selling plan.
+        let expired_existing = sample_user(Some(7), Some(now - Duration::days(1)));
+        assert!(
+            validate_plan_purchase(&stopped_plan, &expired_existing, "month_price", 0, now).is_err(),
+            "expired subscriber must not renew a sell=false plan"
+        );
     }
 }

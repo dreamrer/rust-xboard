@@ -1037,7 +1037,7 @@ fn test_13_xray_v26_11_9_vless_xhttp_pqv_encryption_and_finalmask_alignment() {
             "flow": "xtls-rprx-vision-udp443",
             "encryption": {
                 "enabled": true,
-                "encryption": "mlkem768x25519plus.native.0rtt.clientPubKey",
+                "encryption": "mlkem768x25519plus.native.0rtt.100-111-1111.75-0-111.MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY",
                 "decryption": "mlkem768x25519plus.native.600s.serverPrivKey"
             },
             "network_settings": {
@@ -1047,7 +1047,41 @@ fn test_13_xray_v26_11_9_vless_xhttp_pqv_encryption_and_finalmask_alignment() {
                 "extra": {
                     "noGRPCHeader": true,
                     "xPaddingBytes": "100-1000",
-                    "scMaxEachPostBytes": 1000000
+                    "scMaxEachPostBytes": 1000000,
+                    "scMinPostsIntervalMs": "30-60",
+                    "headers": {
+                        "User-Agent": "Mozilla/5.0",
+                        "Host": "should-be-stripped.example.com"
+                    },
+                    "xmux": {
+                        "maxConnections": "1-4",
+                        "maxConcurrency": "16-32",
+                        "cMaxReuseTimes": 64,
+                        "hMaxRequestTimes": "600-900",
+                        "hMaxReusableSecs": "1800-3000",
+                        "hKeepAlivePeriod": 30
+                    },
+                    "downloadSettings": {
+                        "address": "dl.v26.test",
+                        "port": 8443,
+                        "network": "xhttp",
+                        "security": "reality",
+                        "realitySettings": {
+                            "serverName": "dl-sni.v26.test",
+                            "publicKey": "DL_REALITY_PUB_KEY",
+                            "shortId": "11223344",
+                            "fingerprint": "chrome",
+                            "support_x25519mlkem768": true
+                        },
+                        "xhttpSettings": {
+                            "path": "/xhttp-dl",
+                            "host": "dl-cdn.v26.test",
+                            "xmux": {
+                                "maxConnections": "2",
+                                "hKeepAlivePeriod": 45
+                            }
+                        }
+                    }
                 }
             },
             "reality_settings": {
@@ -1071,7 +1105,7 @@ fn test_13_xray_v26_11_9_vless_xhttp_pqv_encryption_and_finalmask_alignment() {
         }),
     };
 
-    // 1. General (Xray / v2rayN / V2Box share link): pqv, encryption, xhttp mode/extra, spx, fm
+    // 1. General (Xray / v2rayN / V2Box share link): keeps `-udp443`, pqv, encryption, xhttp mode/extra, spx, fm
     let general_sub =
         render_subscription_structured(&user, vec![v26_node.clone()], ClientProtocolFlag::General)
             .unwrap();
@@ -1085,7 +1119,7 @@ fn test_13_xray_v26_11_9_vless_xhttp_pqv_encryption_and_finalmask_alignment() {
     assert_eq!(qmap.get("security").map(String::as_str), Some("reality"));
     assert_eq!(
         qmap.get("encryption").map(String::as_str),
-        Some("mlkem768x25519plus.native.0rtt.clientPubKey")
+        Some("mlkem768x25519plus.native.0rtt.100-111-1111.75-0-111.MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY")
     );
     assert_eq!(
         qmap.get("flow").map(String::as_str),
@@ -1103,14 +1137,19 @@ fn test_13_xray_v26_11_9_vless_xhttp_pqv_encryption_and_finalmask_alignment() {
     let fm_val: Value = serde_json::from_str(qmap.get("fm").unwrap()).unwrap();
     assert_eq!(fm_val["tcp"][0]["type"], "fragment");
 
-    // 2. ClashMeta / Mihomo: encryption, xhttp-opts kebab-case mapping, reality-opts PQ flag
+    // 2. ClashMeta / Mihomo:
+    //    - flow normalized to `xtls-rprx-vision`
+    //    - `mldsa65Verify` does NOT silently flip `support-x25519mlkem768`
+    //    - `xmux` -> `reuse-settings` inner kebab-case keys
+    //    - `downloadSettings` -> `download-settings` inner Mihomo keys (`server`, `servername`, `reality-opts`, `reuse-settings`)
     let cm = render_subscription_structured(&user, vec![v26_node.clone()], ClientProtocolFlag::ClashMeta)
         .unwrap();
     let cm_yaml: Value = serde_saphyr::from_str(&cm.body).expect("valid Mihomo YAML");
     let proxy = &cm_yaml["proxies"][0];
+    assert_eq!(proxy["flow"], "xtls-rprx-vision");
     assert_eq!(
         proxy["encryption"],
-        "mlkem768x25519plus.native.0rtt.clientPubKey"
+        "mlkem768x25519plus.native.0rtt.100-111-1111.75-0-111.MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY"
     );
     assert_eq!(proxy["network"], "xhttp");
     assert_eq!(proxy["xhttp-opts"]["path"], "/xhttp-v26");
@@ -1118,8 +1157,56 @@ fn test_13_xray_v26_11_9_vless_xhttp_pqv_encryption_and_finalmask_alignment() {
     assert_eq!(proxy["xhttp-opts"]["mode"], "packet-up");
     assert_eq!(proxy["xhttp-opts"]["no-grpc-header"], true);
     assert_eq!(proxy["xhttp-opts"]["x-padding-bytes"], "100-1000");
-    assert_eq!(proxy["xhttp-opts"]["sc-max-each-post-bytes"], 1_000_000);
-    assert_eq!(proxy["reality-opts"]["support-x25519mlkem768"], true);
+    assert_eq!(proxy["xhttp-opts"]["sc-max-each-post-bytes"], "1000000");
+    assert_eq!(proxy["xhttp-opts"]["sc-min-posts-interval-ms"], "30-60");
+    assert_eq!(proxy["xhttp-opts"]["headers"]["User-Agent"], "Mozilla/5.0");
+    assert!(proxy["xhttp-opts"]["headers"].get("Host").is_none());
+    assert_eq!(proxy["xhttp-opts"]["reuse-settings"]["max-connections"], "1-4");
+    assert_eq!(proxy["xhttp-opts"]["reuse-settings"]["max-concurrency"], "16-32");
+    assert_eq!(proxy["xhttp-opts"]["reuse-settings"]["c-max-reuse-times"], "64");
+    assert_eq!(proxy["xhttp-opts"]["reuse-settings"]["h-max-request-times"], "600-900");
+    assert_eq!(proxy["xhttp-opts"]["reuse-settings"]["h-max-reusable-secs"], "1800-3000");
+    assert_eq!(proxy["xhttp-opts"]["reuse-settings"]["h-keep-alive-period"], 30);
+    assert_eq!(proxy["xhttp-opts"]["download-settings"]["server"], "dl.v26.test");
+    assert_eq!(proxy["xhttp-opts"]["download-settings"]["port"], 8443);
+    assert_eq!(proxy["xhttp-opts"]["download-settings"]["path"], "/xhttp-dl");
+    assert_eq!(proxy["xhttp-opts"]["download-settings"]["host"], "dl-cdn.v26.test");
+    assert_eq!(proxy["xhttp-opts"]["download-settings"]["tls"], true);
+    assert_eq!(proxy["xhttp-opts"]["download-settings"]["servername"], "dl-sni.v26.test");
+    assert_eq!(proxy["xhttp-opts"]["download-settings"]["client-fingerprint"], "chrome");
+    assert_eq!(
+        proxy["xhttp-opts"]["download-settings"]["reality-opts"]["public-key"],
+        "DL_REALITY_PUB_KEY"
+    );
+    assert_eq!(
+        proxy["xhttp-opts"]["download-settings"]["reality-opts"]["short-id"],
+        "11223344"
+    );
+    assert_eq!(
+        proxy["xhttp-opts"]["download-settings"]["reality-opts"]["support-x25519mlkem768"],
+        true
+    );
+    assert_eq!(
+        proxy["xhttp-opts"]["download-settings"]["reuse-settings"]["max-connections"],
+        "2"
+    );
+    assert_eq!(
+        proxy["xhttp-opts"]["download-settings"]["reuse-settings"]["h-keep-alive-period"],
+        45
+    );
+    // Crucial: `mldsa65Verify` alone MUST NOT turn on `support-x25519mlkem768`
+    assert!(proxy["reality-opts"].get("support-x25519mlkem768").is_none());
+
+    // Explicit `support_x25519mlkem768: true` enables `support-x25519mlkem768` in Mihomo & Stash
+    let mut pq_kex_node = v26_node.clone();
+    pq_kex_node.protocol_settings["reality_settings"]["support_x25519mlkem768"] = json!(true);
+    let cm_pq = render_subscription_structured(&user, vec![pq_kex_node.clone()], ClientProtocolFlag::ClashMeta)
+        .unwrap();
+    let cm_pq_yaml: Value = serde_saphyr::from_str(&cm_pq.body).unwrap();
+    assert_eq!(
+        cm_pq_yaml["proxies"][0]["reality-opts"]["support-x25519mlkem768"],
+        true
+    );
 
     // 3. Shadowrocket: encryption, pqv, obfs=xhttp, mode, extra, fm, xtls=2
     let sr = render_subscription_structured(
@@ -1138,7 +1225,7 @@ fn test_13_xray_v26_11_9_vless_xhttp_pqv_encryption_and_finalmask_alignment() {
     assert_eq!(sr_q.get("xtls").map(String::as_str), Some("2"));
     assert_eq!(
         sr_q.get("encryption").map(String::as_str),
-        Some("mlkem768x25519plus.native.0rtt.clientPubKey")
+        Some("mlkem768x25519plus.native.0rtt.100-111-1111.75-0-111.MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY")
     );
     assert_eq!(
         sr_q.get("pqv").map(String::as_str),
@@ -1149,19 +1236,121 @@ fn test_13_xray_v26_11_9_vless_xhttp_pqv_encryption_and_finalmask_alignment() {
     assert!(sr_q.contains_key("extra"));
     assert!(sr_q.contains_key("fm"));
 
-    // 4. Stash & Loon: XHTTP transport alignment
-    let stash = render_subscription_structured(&user, vec![v26_node.clone()], ClientProtocolFlag::Stash)
-        .unwrap();
-    let stash_yaml: Value = serde_saphyr::from_str(&stash.body).expect("valid Stash YAML");
-    assert_eq!(stash_yaml["proxies"][0]["network"], "xhttp");
-    assert_eq!(stash_yaml["proxies"][0]["xhttp-opts"]["mode"], "packet-up");
-    assert_eq!(
-        stash_yaml["proxies"][0]["encryption"],
-        "mlkem768x25519plus.native.0rtt.clientPubKey"
+    // Shadowrocket Trojan XHTTP MUST NOT be dropped by subscription filter
+    let trojan_xhttp = NodeConfig {
+        id: 100,
+        name: "HK-Trojan-XHTTP".to_string(),
+        node_type: "trojan".to_string(),
+        host: "tr-xhttp.xboard.test".to_string(),
+        port: 443,
+        ports: None,
+        password: None,
+        created_at: 1_700_000_000,
+        tags: vec![],
+        protocol_settings: json!({
+            "tls": 1,
+            "network": "xhttp",
+            "tls_settings": { "server_name": "tr-xhttp.xboard.test", "allow_insecure": false },
+            "network_settings": { "path": "/tr-xhttp", "host": "tr-cdn.xboard.test", "mode": "stream-up" }
+        }),
+    };
+    let sr_tr = render_subscription_structured(
+        &user,
+        vec![trojan_xhttp],
+        ClientProtocolFlag::Shadowrocket,
+    )
+    .unwrap();
+    let sr_tr_decoded = String::from_utf8(BASE64_STD.decode(sr_tr.body.trim()).unwrap()).unwrap();
+    assert!(
+        sr_tr_decoded.contains("trojan://") && sr_tr_decoded.contains("obfs=xhttp"),
+        "Shadowrocket must retain and render Trojan XHTTP node"
     );
 
+    // 4. Stash: normalized flow, complete xhttp-opts + reuse-settings + download-settings (`sni` key)
+    let stash = render_subscription_structured(&user, vec![pq_kex_node], ClientProtocolFlag::Stash)
+        .unwrap();
+    let stash_yaml: Value = serde_saphyr::from_str(&stash.body).expect("valid Stash YAML");
+    let sp = &stash_yaml["proxies"][0];
+    assert_eq!(sp["flow"], "xtls-rprx-vision");
+    assert_eq!(sp["network"], "xhttp");
+    assert_eq!(sp["xhttp-opts"]["mode"], "packet-up");
+    assert_eq!(sp["xhttp-opts"]["no-grpc-header"], true);
+    assert_eq!(sp["xhttp-opts"]["sc-max-each-post-bytes"], "1000000");
+    assert_eq!(sp["xhttp-opts"]["reuse-settings"]["max-connections"], "1-4");
+    assert_eq!(sp["xhttp-opts"]["download-settings"]["server"], "dl.v26.test");
+    assert_eq!(sp["xhttp-opts"]["download-settings"]["sni"], "dl-sni.v26.test");
+    assert_eq!(sp["reality-opts"]["support-x25519mlkem768"], true);
+    assert_eq!(
+        sp["encryption"],
+        "mlkem768x25519plus.native.0rtt.100-111-1111.75-0-111.MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY"
+    );
+
+    // 5. Loon: `xhttp-mode=` (NOT `mode=`), VLESS Encryption discrete fields, XMUX + downlink, preserves `-udp443`
     let loon =
         render_subscription_structured(&user, vec![v26_node], ClientProtocolFlag::Loon).unwrap();
     assert!(loon.body.contains("transport=xhttp"));
-    assert!(loon.body.contains("mode=packet-up"));
+    assert!(loon.body.contains("xhttp-mode=packet-up"));
+    assert!(!loon.body.contains(",mode=packet-up"));
+    assert!(loon.body.contains("flow=xtls-rprx-vision-udp443"));
+    assert!(loon.body.contains("encryption-mode=native"));
+    assert!(loon.body.contains("encryption-rtt=0rtt"));
+    assert!(
+        loon.body
+            .contains("encryption-public-keys=\"MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY\"")
+    );
+    assert!(loon.body.contains("encryption-padding=100-111-1111.75-0-111"));
+    assert!(loon.body.contains("xhttp-no-grpc-header=true"));
+    assert!(loon.body.contains("xhttp-padding-bytes=100-1000"));
+    assert!(loon.body.contains("xhttp-max-post-bytes=1000000"));
+    assert!(loon.body.contains("xhttp-xmux-max-connections=1-4"));
+    assert!(loon.body.contains("xhttp-download-server=dl.v26.test"));
+    assert!(loon.body.contains("xhttp-download-port=8443"));
+    assert!(loon.body.contains("xhttp-download-public-key=\"DL_REALITY_PUB_KEY\""));
+
+    // 6. Sing-box & Quantumult X normalize `xtls-rprx-vision-udp443` -> `xtls-rprx-vision` (TCP Reality)
+    let tcp_udp443_node = NodeConfig {
+        id: 101,
+        name: "US-VLESS-TCP-UDP443".to_string(),
+        node_type: "vless".to_string(),
+        host: "tcp443.xboard.test".to_string(),
+        port: 443,
+        ports: None,
+        password: None,
+        created_at: 1_700_000_000,
+        tags: vec![],
+        protocol_settings: json!({
+            "tls": 2,
+            "network": "tcp",
+            "flow": "xtls-rprx-vision-udp443",
+            "reality_settings": {
+                "server_name": "www.microsoft.com",
+                "public_key": "REALITY_PUB_TCP",
+                "short_id": "abcd"
+            }
+        }),
+    };
+    let sb = render_subscription_structured(
+        &user,
+        vec![tcp_udp443_node.clone()],
+        ClientProtocolFlag::SingBox,
+    )
+    .unwrap();
+    let sb_json: Value = serde_json::from_str(&sb.body).unwrap();
+    let sb_node = sb_json["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["tag"] == "US-VLESS-TCP-UDP443")
+        .expect("sing-box TCP VLESS node");
+    assert_eq!(sb_node["flow"], "xtls-rprx-vision");
+
+    let qx = render_subscription_structured(
+        &user,
+        vec![tcp_udp443_node],
+        ClientProtocolFlag::QuantumultX,
+    )
+    .unwrap();
+    let qx_decoded = String::from_utf8(BASE64_STD.decode(qx.body.trim()).unwrap()).unwrap();
+    assert!(qx_decoded.contains("vless-flow=xtls-rprx-vision,"));
+    assert!(!qx_decoded.contains("xtls-rprx-vision-udp443"));
 }

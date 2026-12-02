@@ -1,18 +1,45 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, LazyLock};
 
-use regex::RegexBuilder;
+use dashmap::DashMap;
+use regex::{Regex, RegexBuilder};
 use serde_json::{Map, Value, json};
 
 use crate::helpers::{
     b64_std, compare_versions, extract_alpn, first_str, get_tls_fingerprint, json_bool, json_i64,
-    json_str, matches_singbox_pattern, normalize_ech, subscription_userinfo_value,
+    json_str, matches_singbox_pattern, normalize_ech, normalize_vless_flow_standard,
+    subscription_userinfo_value, template_content_key,
 };
 use crate::templates::DEFAULT_SINGBOX_JSON;
 use crate::{
     ClientInfo, ClientProtocolFlag, NodeConfig, ProtocolError, RenderedSubscription,
     UserSubscriptionInfo,
 };
+
+const MAX_SINGBOX_TEMPLATE_CACHE: usize = 64;
+static SINGBOX_TEMPLATE_CACHE: LazyLock<DashMap<[u8; 16], Arc<Value>>> =
+    LazyLock::new(DashMap::new);
+static SINGBOX_VER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    RegexBuilder::new(r"sing-box[/\s]+v?(\d+(?:\.\d+){0,2})")
+        .case_insensitive(true)
+        .build()
+        .expect("static sing-box version regex must compile")
+});
+
+fn parse_singbox_template_cached(template: &str) -> Result<Value, ProtocolError> {
+    let key = template_content_key(template);
+    if let Some(cached) = SINGBOX_TEMPLATE_CACHE.get(&key) {
+        return Ok((**cached).clone());
+    }
+    let parsed: Value = serde_json::from_str(template)
+        .map_err(|err| ProtocolError::TemplateParse(format!("Sing-box JSON parse error: {err}")))?;
+    if SINGBOX_TEMPLATE_CACHE.len() >= MAX_SINGBOX_TEMPLATE_CACHE {
+        SINGBOX_TEMPLATE_CACHE.clear();
+    }
+    SINGBOX_TEMPLATE_CACHE.insert(key, Arc::new(parsed.clone()));
+    Ok(parsed)
+}
 
 const SINGBOX_VLESS_NETWORKS: &[&str] = &[
     "tcp",
@@ -35,8 +62,7 @@ pub fn render_sing_box(
         .as_deref()
         .unwrap_or(DEFAULT_SINGBOX_JSON);
 
-    let mut config: Value = serde_json::from_str(template)
-        .map_err(|err| ProtocolError::TemplateParse(format!("Sing-box JSON parse error: {err}")))?;
+    let mut config: Value = parse_singbox_template_cached(template)?;
 
     let core_version = resolve_singbox_core_version(client);
     let supports_1_11 = core_version
@@ -105,10 +131,7 @@ pub fn render_sing_box(
 
 fn resolve_singbox_core_version(client: &ClientInfo) -> Option<String> {
     if !client.raw_flag.is_empty()
-        && let Ok(re) = RegexBuilder::new(r"sing-box[/\s]+v?(\d+(?:\.\d+){0,2})")
-            .case_insensitive(true)
-            .build()
-        && let Some(caps) = re.captures(&client.raw_flag)
+        && let Some(caps) = SINGBOX_VER_RE.captures(&client.raw_flag)
         && let Some(m) = caps.get(1)
     {
         return Some(m.as_str().to_string());
@@ -430,7 +453,10 @@ fn build_vless(uuid: &str, node: &NodeConfig) -> Value {
     obj.insert("uuid".to_string(), json!(uuid));
     obj.insert("packet_encoding".to_string(), json!("xudp"));
     if let Some(flow) = json_str(s, "/flow") {
-        obj.insert("flow".to_string(), json!(flow));
+        obj.insert(
+            "flow".to_string(),
+            json!(normalize_vless_flow_standard(flow)),
+        );
     }
 
     let tls_mode = json_i64(s, "/tls").unwrap_or(0);

@@ -222,7 +222,7 @@ impl SettingService {
         Value::String(s.to_string())
     }
 
-    fn encode_setting_value(value: &Value) -> Option<String> {
+    pub fn encode_setting_value(value: &Value) -> Option<String> {
         match value {
             Value::Null => None,
             Value::String(s) => Some(s.clone()),

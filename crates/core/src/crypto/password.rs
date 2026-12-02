@@ -1,4 +1,4 @@
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use md5::Md5;
@@ -11,8 +11,43 @@ use crate::error::{AppError, AppResult};
 /// Maximum allowed plaintext password byte length to prevent CPU/memory DoS (`H9` / `L13`).
 pub const MAX_PASSWORD_BYTES: usize = 128;
 
+/// Resolves the password hashing concurrency cap from `PASSWORD_HASH_MAX_CONCURRENCY` or host CPU parallelism.
+pub fn resolve_password_hash_max_concurrency() -> usize {
+    let default_cap = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .clamp(2, 16);
+    std::env::var("PASSWORD_HASH_MAX_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(default_cap)
+        .clamp(1, 64)
+}
+
 /// Bounded concurrency permit pool so concurrent Argon2id/Bcrypt operations never starve Tokio workers (`H9`).
-static PASSWORD_CPU_SEMAPHORE: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(16));
+static PASSWORD_CPU_SEMAPHORE: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(resolve_password_hash_max_concurrency())));
+
+/// Executes a blocking password CPU task while holding an owned semaphore permit *inside* the
+/// `spawn_blocking` closure so cancelling the outer request future never releases the permit
+/// before the underlying Argon2id/Bcrypt hash finishes.
+async fn run_blocking_with_permit<F, T>(semaphore: Arc<Semaphore>, task: F) -> AppResult<T>
+where
+    F: FnOnce() -> AppResult<T> + Send + 'static,
+    T: Send + 'static,
+{
+    let permit = semaphore
+        .acquire_owned()
+        .await
+        .map_err(|_| AppError::Internal(anyhow::anyhow!("Password semaphore closed")))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        task()
+    })
+    .await
+    .map_err(|err| AppError::Internal(anyhow::anyhow!("Password blocking task panicked: {err}")))?
+}
 
 /// Precomputed Argon2id PHC hash used to equalize timing when a login email does not exist (`H1`).
 static DUMMY_ARGON2_HASH: LazyLock<String> = LazyLock::new(|| {
@@ -85,14 +120,11 @@ pub async fn hash_password_argon2_async(password: &str) -> AppResult<String> {
             "Password must not exceed 128 characters",
         ));
     }
-    let _permit = PASSWORD_CPU_SEMAPHORE
-        .acquire()
-        .await
-        .map_err(|_| AppError::Internal(anyhow::anyhow!("Password semaphore closed")))?;
     let owned = password.to_string();
-    tokio::task::spawn_blocking(move || hash_password_argon2(&owned))
-        .await
-        .map_err(|err| AppError::Internal(anyhow::anyhow!("Password hash task panicked: {err}")))?
+    run_blocking_with_permit(Arc::clone(&PASSWORD_CPU_SEMAPHORE), move || {
+        hash_password_argon2(&owned)
+    })
+    .await
 }
 
 /// Alias for `hash_password_argon2`.
@@ -185,19 +217,14 @@ pub async fn verify_password_async(
             needs_rehash: false,
         });
     }
-    let _permit = PASSWORD_CPU_SEMAPHORE
-        .acquire()
-        .await
-        .map_err(|_| AppError::Internal(anyhow::anyhow!("Password semaphore closed")))?;
     let pw = password.to_string();
     let hash = stored_hash.to_string();
     let algo = password_algo.map(str::to_string);
     let salt = password_salt.map(str::to_string);
-    tokio::task::spawn_blocking(move || {
+    run_blocking_with_permit(Arc::clone(&PASSWORD_CPU_SEMAPHORE), move || {
         verify_password(&pw, &hash, algo.as_deref(), salt.as_deref())
     })
     .await
-    .map_err(|err| AppError::Internal(anyhow::anyhow!("Password verify task panicked: {err}")))?
 }
 
 /// Performs a dummy Argon2id verification on `spawn_blocking` when a user email is not found,
@@ -302,5 +329,47 @@ mod tests {
             .await
             .unwrap();
         assert!(outcome.valid);
+    }
+
+    #[tokio::test]
+    async fn cancelled_future_holds_password_permit_until_blocking_work_completes() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let sem = Arc::new(Semaphore::new(1));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let sem_clone = Arc::clone(&sem);
+        let handle = tokio::spawn(async move {
+            run_blocking_with_permit(sem_clone, move || {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            })
+            .await
+        });
+
+        // Wait until the blocking thread has entered the closure.
+        tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(2)).unwrap())
+            .await
+            .unwrap();
+
+        // Abort the outer async task (simulating client disconnect / HTTP timeout).
+        handle.abort();
+        let _ = handle.await;
+
+        // Permit MUST still be held by the running blocking closure.
+        assert_eq!(sem.available_permits(), 0);
+        assert!(sem.try_acquire().is_err());
+
+        // Release the blocking closure and wait briefly for permit drop.
+        release_tx.send(()).unwrap();
+        let permit = tokio::time::timeout(Duration::from_secs(2), sem.acquire())
+            .await
+            .expect("permit should be released once blocking task finishes")
+            .unwrap();
+        drop(permit);
+        assert_eq!(sem.available_permits(), 1);
     }
 }

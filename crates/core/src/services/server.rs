@@ -2,14 +2,16 @@ use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use chrono::{DateTime, Datelike, TimeZone, Timelike, Utc};
 use md5::{Digest, Md5};
-use rand::RngExt;
+use moka::future::Cache;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha1::Sha1;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -92,11 +94,28 @@ pub struct MachineStatusReport {
 /// Merged payload of `POST /api/v2/server/report`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NodeMergedReport {
+    /// Optional client-supplied idempotency key for transactional traffic batch deduplication.
+    #[serde(default)]
+    pub batch_id: Option<String>,
     pub traffic: Option<BTreeMap<String, [i64; 2]>>,
     pub alive: Option<BTreeMap<String, Vec<String>>>,
     pub online: Option<BTreeMap<String, i64>>,
     pub status: Option<NodeStatusReport>,
     pub metrics: Option<Map<String, Value>>,
+}
+
+/// Safe per-direction ceiling (`4.5e18` bytes ≈ 4,500 PB) so `u + d <= 9e18 < i64::MAX`
+/// and accumulated traffic columns never overflow PostgreSQL `BIGINT` arithmetic.
+pub const MAX_ACCUMULATED_TRAFFIC_BYTES: i64 = 4_500_000_000_000_000_000;
+
+/// Normalizes an optional traffic report idempotency/batch key (trimmed, <= 128 chars).
+pub fn normalize_traffic_batch_id(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let truncated: String = trimmed.chars().take(128).collect();
+    Some(truncated)
 }
 
 // =============================================================================
@@ -162,6 +181,67 @@ fn non_empty_value(val: Option<&Value>) -> Value {
     }
 }
 
+fn non_empty_object(val: Option<&Value>) -> Value {
+    match val {
+        Some(Value::Object(o)) if !o.is_empty() => Value::Object(o.clone()),
+        _ => Value::Null,
+    }
+}
+
+/// Normalizes VLESS `flow` for server-side UniProxy inbound configs.
+/// Xray-core v26.x VLESS inbounds only accept `"xtls-rprx-vision"` or `""` and reject
+/// client-only suffixes such as `"-udp443"`.
+pub fn normalize_vless_server_flow(val: Option<&Value>) -> Value {
+    let Some(raw) = val.and_then(Value::as_str).map(str::trim) else {
+        return Value::Null;
+    };
+    if raw.is_empty() {
+        return Value::Null;
+    }
+    match raw {
+        "xtls-rprx-vision-udp443" => Value::String("xtls-rprx-vision".to_string()),
+        other => Value::String(other.to_string()),
+    }
+}
+
+fn build_uniproxy_reality_settings(val: Option<&Value>) -> Value {
+    let Some(Value::Object(map)) = val else {
+        return Value::Null;
+    };
+    let mut out = map.clone();
+    if !out
+        .get("mldsa65Seed")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+        && let Some(seed) = out
+            .get("mldsa65_seed")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    {
+        out.insert("mldsa65Seed".to_string(), Value::String(seed));
+    }
+    let has_dest = out
+        .get("dest")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_dest
+        && let Some(sn) = out
+            .get("server_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    {
+        let port = json_int(out.get("server_port"), 443);
+        if (1..=65535).contains(&port) {
+            out.insert("dest".to_string(), Value::String(format!("{sn}:{port}")));
+        }
+    }
+    Value::Object(out)
+}
+
 fn json_int(val: Option<&Value>, default: i64) -> i64 {
     match val {
         Some(Value::Number(n)) => n.as_i64().unwrap_or(default),
@@ -212,11 +292,15 @@ pub fn build_node_config_json(node: &Server, routes: &[NodeRouteItem]) -> Map<St
         "network".to_string(),
         ps.get("network").cloned().unwrap_or(Value::Null),
     );
-    cfg.insert(
-        "networkSettings".to_string(),
-        non_empty_value(ps.get("network_settings")),
-    );
-    let finalmask = non_empty_value(ps.get("finalmask"));
+    let mut network_settings = non_empty_value(ps.get("network_settings"));
+    if let Value::Object(ref mut ns_map) = network_settings
+        && let Some(extra_val) = ns_map.get("extra")
+        && !matches!(extra_val, Value::Object(m) if !m.is_empty())
+    {
+        ns_map.remove("extra");
+    }
+    cfg.insert("networkSettings".to_string(), network_settings);
+    let finalmask = non_empty_object(ps.get("finalmask"));
     if !finalmask.is_null() {
         cfg.insert("finalmask".to_string(), finalmask);
     }
@@ -249,11 +333,13 @@ pub fn build_node_config_json(node: &Server, routes: &[NodeRouteItem]) -> Map<St
         }
         "vmess" => {
             let tls = json_int(ps.get("tls"), 0);
+            let tls_settings = if tls == 1 {
+                ps.get("tls_settings").cloned().unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            };
             cfg.insert("tls".to_string(), json!(tls));
-            cfg.insert(
-                "tls_settings".to_string(),
-                ps.get("tls_settings").cloned().unwrap_or(Value::Null),
-            );
+            cfg.insert("tls_settings".to_string(), tls_settings);
             cfg.insert(
                 "multiplex".to_string(),
                 ps.get("multiplex").cloned().unwrap_or(Value::Null),
@@ -274,7 +360,7 @@ pub fn build_node_config_json(node: &Server, routes: &[NodeRouteItem]) -> Map<St
                     .unwrap_or(Value::Null)
             };
             let tls_settings = if tls == 2 {
-                ps.get("reality_settings").cloned().unwrap_or(Value::Null)
+                build_uniproxy_reality_settings(ps.get("reality_settings"))
             } else {
                 ps.get("tls_settings").cloned().unwrap_or(Value::Null)
             };
@@ -299,15 +385,15 @@ pub fn build_node_config_json(node: &Server, routes: &[NodeRouteItem]) -> Map<St
             } else {
                 Value::Null
             };
-            let tls_settings = if tls == 2 {
-                ps.get("reality_settings").cloned().unwrap_or(Value::Null)
-            } else {
-                ps.get("tls_settings").cloned().unwrap_or(Value::Null)
+            let tls_settings = match tls {
+                2 => build_uniproxy_reality_settings(ps.get("reality_settings")),
+                1 => ps.get("tls_settings").cloned().unwrap_or(Value::Null),
+                _ => Value::Null,
             };
             cfg.insert("tls".to_string(), json!(tls));
             cfg.insert(
                 "flow".to_string(),
-                ps.get("flow").cloned().unwrap_or(Value::Null),
+                normalize_vless_server_flow(ps.get("flow")),
             );
             cfg.insert("decryption".to_string(), decryption);
             cfg.insert("tls_settings".to_string(), tls_settings);
@@ -483,6 +569,8 @@ pub fn extract_server_group_ids(node: &Server) -> Vec<i64> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserTrafficDelta {
     pub user_id: i64,
+    pub raw_u: i64,
+    pub raw_d: i64,
     pub charged_u: i64,
     pub charged_d: i64,
 }
@@ -518,7 +606,49 @@ pub trait ServerNodeStore: Send + Sync {
         group_ids: &[i64],
     ) -> BoxFuture<'_, AppResult<Vec<NodeAvailableUser>>>;
 
-    /// Single-transaction batch traffic update (`v2_user` + `v2_stat_user` + `v2_server` + `v2_stat_server`).
+    /// Batch-loads available user IDs grouped by `group_id` in one query so WS device sync
+    /// broadcasts avoid serial per-group queries.
+    fn fetch_available_user_ids_by_groups(
+        &self,
+        group_ids: &[i64],
+    ) -> BoxFuture<'_, AppResult<HashMap<i64, Vec<i64>>>> {
+        let gids = group_ids.to_vec();
+        Box::pin(async move {
+            let mut out = HashMap::with_capacity(gids.len());
+            for gid in gids {
+                let users = self.fetch_available_users(&[gid]).await?;
+                out.insert(gid, users.into_iter().map(|u| u.id).collect());
+            }
+            Ok(out)
+        })
+    }
+
+    /// Filters candidate `user_ids` to those belonging to `group_ids`.
+    /// Empty `group_ids` or `user_ids` MUST always return an empty list (fail-closed).
+    fn filter_user_ids_in_groups(
+        &self,
+        group_ids: &[i64],
+        user_ids: &[i64],
+    ) -> BoxFuture<'_, AppResult<Vec<i64>>> {
+        let gids = group_ids.to_vec();
+        let uids: std::collections::HashSet<i64> = user_ids.iter().copied().collect();
+        Box::pin(async move {
+            if gids.is_empty() || uids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let avail = self.fetch_available_users(&gids).await?;
+            Ok(avail
+                .into_iter()
+                .map(|u| u.id)
+                .filter(|id| uids.contains(id))
+                .collect())
+        })
+    }
+
+    /// Single-transaction batch traffic update (`v2_user` + `v2_stat_user` + `v2_server` + `v2_stat_server`)
+    /// with strict node permission-group isolation and optional transactional `batch_id` deduplication.
+    /// Returns `Ok(true)` when newly applied, `Ok(false)` when skipped (duplicate batch or empty group).
+    #[allow(clippy::too_many_arguments)]
     fn commit_traffic_batch<'a>(
         &'a self,
         node: &'a Server,
@@ -527,7 +657,8 @@ pub trait ServerNodeStore: Send + Sync {
         raw_total_d: i64,
         deltas: &'a [UserTrafficDelta],
         day_start_utc: DateTime<Utc>,
-    ) -> BoxFuture<'a, AppResult<()>>;
+        batch_id: Option<&'a str>,
+    ) -> BoxFuture<'a, AppResult<bool>>;
 
     fn set_cache_json<'a>(
         &'a self,
@@ -791,10 +922,17 @@ impl ServerNodeStore for PgRedisServerNodeStore {
             if !crate::crypto::constant_time_eq_str(token, &m.token) || !m.is_active {
                 return Ok(None);
             }
-            let _ = sqlx::query("UPDATE v2_server_machine SET last_seen_at = NOW() WHERE id = $1")
-                .bind(machine_id)
-                .execute(&self.db)
-                .await;
+            let _ = sqlx::query(
+                r#"
+                UPDATE v2_server_machine
+                SET last_seen_at = NOW()
+                WHERE id = $1
+                  AND (last_seen_at IS NULL OR last_seen_at < NOW() - INTERVAL '30 seconds')
+                "#,
+            )
+            .bind(machine_id)
+            .execute(&self.db)
+            .await;
             Ok(Some(m))
         })
     }
@@ -859,18 +997,81 @@ impl ServerNodeStore for PgRedisServerNodeStore {
         })
     }
 
+    fn fetch_available_user_ids_by_groups(
+        &self,
+        group_ids: &[i64],
+    ) -> BoxFuture<'_, AppResult<HashMap<i64, Vec<i64>>>> {
+        let ids = group_ids.to_vec();
+        Box::pin(async move {
+            if ids.is_empty() {
+                return Ok(HashMap::new());
+            }
+            let rows: Vec<(i64, i64)> = sqlx::query_as(
+                r#"
+                SELECT id, group_id
+                FROM v2_user
+                WHERE group_id = ANY($1)
+                  AND banned = FALSE
+                  AND transfer_enable > 0
+                  AND (u::numeric + d::numeric) < transfer_enable::numeric
+                  AND (expired_at IS NULL OR expired_at >= NOW())
+                ORDER BY id ASC
+                "#,
+            )
+            .bind(&ids)
+            .fetch_all(&self.db)
+            .await?;
+
+            let mut out: HashMap<i64, Vec<i64>> = HashMap::with_capacity(ids.len());
+            for (uid, gid) in rows {
+                out.entry(gid).or_default().push(uid);
+            }
+            Ok(out)
+        })
+    }
+
+    fn filter_user_ids_in_groups(
+        &self,
+        group_ids: &[i64],
+        user_ids: &[i64],
+    ) -> BoxFuture<'_, AppResult<Vec<i64>>> {
+        let gids = group_ids.to_vec();
+        let uids = user_ids.to_vec();
+        Box::pin(async move {
+            if gids.is_empty() || uids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let allowed: Vec<i64> = sqlx::query_scalar(
+                "SELECT id FROM v2_user WHERE id = ANY($1) AND group_id = ANY($2)",
+            )
+            .bind(&uids)
+            .bind(&gids)
+            .fetch_all(&self.db)
+            .await?;
+            Ok(allowed)
+        })
+    }
+
     fn commit_traffic_batch<'a>(
         &'a self,
         node: &'a Server,
         rate_bps: i64,
-        raw_total_u: i64,
-        raw_total_d: i64,
+        _raw_total_u: i64,
+        _raw_total_d: i64,
         deltas: &'a [UserTrafficDelta],
         day_start_utc: DateTime<Utc>,
-    ) -> BoxFuture<'a, AppResult<()>> {
+        batch_id: Option<&'a str>,
+    ) -> BoxFuture<'a, AppResult<bool>> {
         Box::pin(async move {
             if deltas.is_empty() {
-                return Ok(());
+                return Ok(false);
+            }
+
+            // Fail-closed: nodes with no assigned permission groups cannot pull users
+            // and MUST NOT mutate traffic for any user or server aggregate.
+            let node_group_ids = extract_server_group_ids(node);
+            if node_group_ids.is_empty() {
+                return Ok(false);
             }
 
             let mut uids = Vec::with_capacity(deltas.len());
@@ -882,42 +1083,80 @@ impl ServerNodeStore for PgRedisServerNodeStore {
                 d_list.push(item.charged_d);
             }
 
-            let node_group_ids = extract_server_group_ids(node);
+            let norm_batch_id = normalize_traffic_batch_id(batch_id);
             let mut tx = self.db.begin().await?;
 
+            // 0. Transactional batch deduplication when caller supplies an idempotency key.
+            if let Some(ref bid) = norm_batch_id {
+                let inserted = sqlx::query(
+                    r#"
+                    INSERT INTO v2_traffic_report_dedup (server_id, batch_id, created_at)
+                    VALUES ($1, $2, NOW())
+                    ON CONFLICT (server_id, batch_id) DO NOTHING
+                    "#,
+                )
+                .bind(node.id)
+                .bind(bid)
+                .execute(&mut *tx)
+                .await?;
+                if inserted.rows_affected() == 0 {
+                    tx.rollback().await?;
+                    return Ok(false);
+                }
+            }
+
             // 1. Atomic bulk increment on `v2_user` via PostgreSQL UNNEST, clamped against i64 overflow
-            //    and scoped to users belonging to this node's permission groups (`M5`).
-            sqlx::query(
+            //    and strictly scoped to users belonging to this node's permission groups (`M5`).
+            let updated_uids: Vec<i64> = sqlx::query_scalar(
                 r#"
                 UPDATE v2_user AS u
-                SET u = LEAST(u.u::numeric + batch.du::numeric, 9000000000000000000)::bigint,
-                    d = LEAST(u.d::numeric + batch.dd::numeric, 9000000000000000000)::bigint,
+                SET u = LEAST(u.u::numeric + batch.du::numeric, $5::numeric)::bigint,
+                    d = LEAST(u.d::numeric + batch.dd::numeric, $5::numeric)::bigint,
                     t = NOW(),
                     updated_at = NOW()
                 FROM UNNEST($1::bigint[], $2::bigint[], $3::bigint[]) AS batch(uid, du, dd)
                 WHERE u.id = batch.uid
-                  AND ($4::bigint[] = '{}' OR u.group_id = ANY($4))
+                  AND u.group_id = ANY($4)
+                RETURNING u.id
                 "#,
             )
             .bind(&uids)
             .bind(&u_list)
             .bind(&d_list)
             .bind(&node_group_ids)
-            .execute(&mut *tx)
+            .bind(MAX_ACCUMULATED_TRAFFIC_BYTES)
+            .fetch_all(&mut *tx)
             .await?;
 
-            // 2. Atomic bulk upsert on `v2_stat_user` (only for existing valid group-authorized user_ids)
+            if updated_uids.is_empty() {
+                tx.commit().await?;
+                return Ok(true);
+            }
+
+            // Compute raw server totals strictly from authorized users actually updated.
+            let updated_set: std::collections::HashSet<i64> =
+                updated_uids.iter().copied().collect();
+            let mut auth_raw_u: i64 = 0;
+            let mut auth_raw_d: i64 = 0;
+            for item in deltas {
+                if updated_set.contains(&item.user_id) {
+                    auth_raw_u = auth_raw_u.saturating_add(item.raw_u);
+                    auth_raw_d = auth_raw_d.saturating_add(item.raw_d);
+                }
+            }
+
+            // 2. Atomic bulk upsert on `v2_stat_user` (strictly for group-authorized user_ids)
             sqlx::query(
                 r#"
                 INSERT INTO v2_stat_user (user_id, server_rate_bps, u, d, record_type, record_at, created_at, updated_at)
                 SELECT batch.uid, $4, batch.du, batch.dd, 'd', $5, NOW(), NOW()
                 FROM UNNEST($1::bigint[], $2::bigint[], $3::bigint[]) AS batch(uid, du, dd)
                 INNER JOIN v2_user usr ON usr.id = batch.uid
-                WHERE ($6::bigint[] = '{}' OR usr.group_id = ANY($6))
+                WHERE usr.group_id = ANY($6)
                 ON CONFLICT (user_id, server_rate_bps, record_type, record_at)
                 DO UPDATE SET
-                    u = LEAST(v2_stat_user.u::numeric + EXCLUDED.u::numeric, 9000000000000000000)::bigint,
-                    d = LEAST(v2_stat_user.d::numeric + EXCLUDED.d::numeric, 9000000000000000000)::bigint,
+                    u = LEAST(v2_stat_user.u::numeric + EXCLUDED.u::numeric, $7::numeric)::bigint,
+                    d = LEAST(v2_stat_user.d::numeric + EXCLUDED.d::numeric, $7::numeric)::bigint,
                     updated_at = NOW()
                 "#,
             )
@@ -927,61 +1166,67 @@ impl ServerNodeStore for PgRedisServerNodeStore {
             .bind(rate_bps)
             .bind(day_start_utc)
             .bind(&node_group_ids)
+            .bind(MAX_ACCUMULATED_TRAFFIC_BYTES)
             .execute(&mut *tx)
             .await?;
 
-            // 3. Atomic raw traffic increment on `v2_server`
+            // 3. Atomic raw traffic increment on `v2_server` without mutating `updated_at`/`config_version`
+            //    so node list ETags and cached UniProxy configs stay valid across traffic reports.
             sqlx::query(
                 r#"
                 UPDATE v2_server
-                SET u = LEAST(u::numeric + $1::numeric, 9000000000000000000)::bigint,
-                    d = LEAST(d::numeric + $2::numeric, 9000000000000000000)::bigint,
-                    updated_at = NOW()
+                SET u = LEAST(u::numeric + $1::numeric, $4::numeric)::bigint,
+                    d = LEAST(d::numeric + $2::numeric, $4::numeric)::bigint
                 WHERE id = $3
                 "#,
             )
-            .bind(raw_total_u)
-            .bind(raw_total_d)
+            .bind(auth_raw_u)
+            .bind(auth_raw_d)
             .bind(node.id)
+            .bind(MAX_ACCUMULATED_TRAFFIC_BYTES)
             .execute(&mut *tx)
             .await?;
 
-            // 4. Atomic daily server traffic upsert on `v2_stat_server`
+            // 4. Atomic daily server traffic upsert on `v2_stat_server` (numeric-safe clamp)
             sqlx::query(
                 r#"
                 INSERT INTO v2_stat_server (server_id, server_type, u, d, record_type, record_at, created_at, updated_at)
                 VALUES ($1, $2, $3, $4, 'd', $5, NOW(), NOW())
                 ON CONFLICT (server_id, server_type, record_type, record_at)
                 DO UPDATE SET
-                    u = v2_stat_server.u + EXCLUDED.u,
-                    d = v2_stat_server.d + EXCLUDED.d,
+                    u = LEAST(v2_stat_server.u::numeric + EXCLUDED.u::numeric, $6::numeric)::bigint,
+                    d = LEAST(v2_stat_server.d::numeric + EXCLUDED.d::numeric, $6::numeric)::bigint,
                     updated_at = NOW()
                 "#,
             )
             .bind(node.id)
             .bind(&node.server_type)
-            .bind(raw_total_u)
-            .bind(raw_total_d)
+            .bind(auth_raw_u)
+            .bind(auth_raw_d)
             .bind(day_start_utc)
+            .bind(MAX_ACCUMULATED_TRAFFIC_BYTES)
             .execute(&mut *tx)
             .await?;
 
-            // 5. Enqueue affected user IDs into PostgreSQL `v2_traffic_pending_check` in the same TX
-            //    so quota-exceeded sweeps work identically whether Redis caching is enabled or disabled.
+            // 5. Enqueue ONLY authorized updated user IDs into `v2_traffic_pending_check`.
+            //    Clearing any existing lease ensures newly arrived traffic triggers a fresh sweep.
             sqlx::query(
                 r#"
-                INSERT INTO v2_traffic_pending_check (user_id, enqueued_at)
-                SELECT DISTINCT uid, NOW()
+                INSERT INTO v2_traffic_pending_check (user_id, enqueued_at, locked_at, lease_token)
+                SELECT DISTINCT uid, NOW(), NULL, NULL
                 FROM UNNEST($1::bigint[]) AS uid
-                ON CONFLICT (user_id) DO NOTHING
+                ON CONFLICT (user_id) DO UPDATE
+                    SET enqueued_at = NOW(),
+                        locked_at = NULL,
+                        lease_token = NULL
                 "#,
             )
-            .bind(&uids)
+            .bind(&updated_uids)
             .execute(&mut *tx)
             .await?;
 
             tx.commit().await?;
-            Ok(())
+            Ok(true)
         })
     }
 
@@ -1069,22 +1314,27 @@ impl ServerNodeStore for PgRedisServerNodeStore {
             .execute(&self.db)
             .await?;
 
-            // ~5% probabilistic 24h cleanup (`MachineController::status` lines 110-115)
-            if rand::rng().random_range(1..=20u8) == 1 {
-                let _ = sqlx::query(
-                    r#"
-                    DELETE FROM v2_server_machine_load_history
-                    WHERE machine_id = $1 AND recorded_at < NOW() - INTERVAL '24 hours'
-                    "#,
-                )
-                .bind(machine_id)
-                .execute(&self.db)
-                .await;
-            }
-
+            // Retention cleanup for `v2_server_machine_load_history` is handled in bounded chunks
+            // by the scheduled maintenance job rather than probabilistic inline DELETEs here.
             Ok(())
         })
     }
+}
+
+/// Pre-serialized JSON payload paired with its lowercase SHA-1 hex ETag digest.
+#[derive(Debug, Clone)]
+pub struct CachedJsonPayload {
+    pub bytes: Vec<u8>,
+    pub sha1_hex: String,
+}
+
+type NodeConfigCacheKey = (u64, i64, i64, i64, i64, i64);
+type GroupUsersCacheKey = (u64, Vec<i64>);
+
+#[derive(Default)]
+struct DeviceSyncCoalescer {
+    pending_groups: std::sync::Mutex<std::collections::HashSet<i64>>,
+    scheduled: std::sync::atomic::AtomicBool,
 }
 
 // =============================================================================
@@ -1097,6 +1347,10 @@ pub struct ServerNodeService {
     devices: DeviceStateService,
     registry: NodeRegistry,
     store: Arc<dyn ServerNodeStore>,
+    config_payload_cache: Cache<NodeConfigCacheKey, Arc<CachedJsonPayload>>,
+    group_users_payload_cache: Cache<GroupUsersCacheKey, Arc<CachedJsonPayload>>,
+    touch_debounce_cache: Cache<i64, ()>,
+    device_sync_coalescer: Arc<DeviceSyncCoalescer>,
 }
 
 impl ServerNodeService {
@@ -1106,11 +1360,27 @@ impl ServerNodeService {
         registry: NodeRegistry,
         store: Arc<dyn ServerNodeStore>,
     ) -> Self {
+        let config_payload_cache = Cache::builder()
+            .max_capacity(2_048)
+            .time_to_live(Duration::from_secs(15))
+            .build();
+        let group_users_payload_cache = Cache::builder()
+            .max_capacity(1_024)
+            .time_to_live(Duration::from_secs(5))
+            .build();
+        let touch_debounce_cache = Cache::builder()
+            .max_capacity(10_000)
+            .time_to_live(Duration::from_secs(15))
+            .build();
         Self {
             settings,
             devices,
             registry,
             store,
+            config_payload_cache,
+            group_users_payload_cache,
+            touch_debounce_cache,
+            device_sync_coalescer: Arc::new(DeviceSyncCoalescer::default()),
         }
     }
 
@@ -1141,13 +1411,31 @@ impl ServerNodeService {
         &self.store
     }
 
-    /// Marks `SERVER_{TYPE}_LAST_CHECK_AT_{id}` in cache (`ServerService::touchNode`).
+    /// Invalidates cached serialized `/UniProxy/user` snapshots across all permission groups.
+    pub fn invalidate_group_users_cache(&self) {
+        self.registry.bump_users_cache_epoch();
+        self.group_users_payload_cache.invalidate_all();
+    }
+
+    /// Invalidates cached serialized `/UniProxy/config` snapshots across all nodes.
+    pub fn invalidate_config_cache(&self) {
+        self.registry.bump_config_cache_epoch();
+        self.config_payload_cache.invalidate_all();
+    }
+
+    /// Marks `SERVER_{TYPE}_LAST_CHECK_AT_{id}` in cache (`ServerService::touchNode`),
+    /// debounced to at most one write per 15s per node so 304 ETag polls stay zero-write.
     pub async fn touch_node(&self, node: &Server) -> AppResult<()> {
+        if self.touch_debounce_cache.get(&node.id).await.is_some() {
+            return Ok(());
+        }
         let upper = node.server_type.to_ascii_uppercase();
         let key = format!("SERVER_{upper}_LAST_CHECK_AT_{}", node.id);
         self.store
             .set_cache_json(&key, &json!(Utc::now().timestamp()), 3600)
-            .await
+            .await?;
+        self.touch_debounce_cache.insert(node.id, ()).await;
+        Ok(())
     }
 
     /// Builds raw node config (`sync.config` payload without HTTP `base_config`).
@@ -1171,6 +1459,86 @@ impl ServerNodeService {
         Ok(cfg)
     }
 
+    /// Returns a version-cached pre-serialized `/UniProxy/config` JSON payload and SHA-1 ETag.
+    /// Singleflight-coalesces concurrent pulls for the same node config version via `try_get_with`.
+    pub async fn get_cached_http_node_config_json(
+        &self,
+        node: &Server,
+    ) -> AppResult<Arc<CachedJsonPayload>> {
+        let push_interval = self.settings.get_i64("server_push_interval", 60).await?;
+        let pull_interval = self.settings.get_i64("server_pull_interval", 60).await?;
+        let cache_key: NodeConfigCacheKey = (
+            self.registry.config_cache_epoch(),
+            node.id,
+            node.config_version.max(1),
+            node.updated_at.timestamp(),
+            push_interval,
+            pull_interval,
+        );
+        let node_clone = node.clone();
+        let store = Arc::clone(&self.store);
+        self.config_payload_cache
+            .try_get_with(cache_key, async move {
+                let routes = store.fetch_routes(&node_clone.route_ids.0).await?;
+                let mut cfg = build_node_config_json(&node_clone, &routes);
+                cfg.insert(
+                    "base_config".to_string(),
+                    json!({
+                        "push_interval": push_interval,
+                        "pull_interval": pull_interval,
+                    }),
+                );
+                let bytes = serde_json::to_vec(&cfg).map_err(|err| {
+                    AppError::Internal(anyhow::anyhow!("JSON encode error: {err}"))
+                })?;
+                let sha1_hex = hex::encode(Sha1::digest(&bytes));
+                Ok::<Arc<CachedJsonPayload>, AppError>(Arc::new(CachedJsonPayload {
+                    bytes,
+                    sha1_hex,
+                }))
+            })
+            .await
+            .map_err(|arc_err| match Arc::try_unwrap(arc_err) {
+                Ok(err) => err,
+                Err(shared) => AppError::Internal(anyhow::anyhow!("{shared}")),
+            })
+    }
+
+    /// Returns a short-TTL group-snapshot pre-serialized `{"users": [...]}` JSON payload and SHA-1 ETag.
+    /// Multiple nodes sharing the same permission groups reuse one serialized snapshot + SHA-1 digest.
+    pub async fn get_cached_available_users_json(
+        &self,
+        node: &Server,
+    ) -> AppResult<Arc<CachedJsonPayload>> {
+        let mut group_ids = extract_server_group_ids(node);
+        group_ids.sort_unstable();
+        group_ids.dedup();
+        if group_ids.is_empty() {
+            let bytes = br#"{"users":[]}"#.to_vec();
+            let sha1_hex = hex::encode(Sha1::digest(&bytes));
+            return Ok(Arc::new(CachedJsonPayload { bytes, sha1_hex }));
+        }
+        let cache_key: GroupUsersCacheKey = (self.registry.users_cache_epoch(), group_ids.clone());
+        let store = Arc::clone(&self.store);
+        self.group_users_payload_cache
+            .try_get_with(cache_key, async move {
+                let users = store.fetch_available_users(&group_ids).await?;
+                let bytes = serde_json::to_vec(&json!({ "users": users })).map_err(|err| {
+                    AppError::Internal(anyhow::anyhow!("JSON encode error: {err}"))
+                })?;
+                let sha1_hex = hex::encode(Sha1::digest(&bytes));
+                Ok::<Arc<CachedJsonPayload>, AppError>(Arc::new(CachedJsonPayload {
+                    bytes,
+                    sha1_hex,
+                }))
+            })
+            .await
+            .map_err(|arc_err| match Arc::try_unwrap(arc_err) {
+                Ok(err) => err,
+                Err(shared) => AppError::Internal(anyhow::anyhow!("{shared}")),
+            })
+    }
+
     /// Returns available users belonging to `node.group_ids` (`GET /UniProxy/user`).
     pub async fn get_available_users(&self, node: &Server) -> AppResult<Vec<NodeAvailableUser>> {
         let group_ids = extract_server_group_ids(node);
@@ -1183,34 +1551,37 @@ impl ServerNodeService {
         node: &Server,
         raw_traffic: &HashMap<String, Value>,
     ) -> AppResult<()> {
+        let _ = self
+            .process_traffic_with_batch_id(node, raw_traffic, None)
+            .await?;
+        Ok(())
+    }
+
+    /// Processes typed `(user_id, u_raw, d_raw)` traffic deltas directly without intermediate
+    /// `serde_json::Value` boxing, combining online-count and last-push-at updates into one batch write.
+    pub async fn process_traffic_typed<I>(
+        &self,
+        node: &Server,
+        entries: I,
+        reported_count: usize,
+        batch_id: Option<&str>,
+    ) -> AppResult<bool>
+    where
+        I: IntoIterator<Item = (i64, i64, i64)>,
+    {
         let now = Utc::now();
         let rate_bps = resolve_effective_rate_bps(node, now);
+        // M5: Cap single-interval raw upload/download report at 10 TiB per user to reject corrupted/spoofed deltas
+        const MAX_REPORT_BYTES_PER_INTERVAL: i64 = 10 * 1_099_511_627_776;
 
-        let mut deltas = Vec::with_capacity(raw_traffic.len());
+        let mut deltas = Vec::with_capacity(reported_count);
         let mut raw_total_u: i64 = 0;
         let mut raw_total_d: i64 = 0;
 
-        for (uid_str, val) in raw_traffic {
-            let Ok(uid) = uid_str.trim().parse::<i64>() else {
-                continue;
-            };
-            let Some(arr) = val.as_array() else {
-                continue;
-            };
-            if arr.len() != 2 {
-                continue;
-            }
-            let Some(u_raw) = arr[0].as_i64() else {
-                continue;
-            };
-            let Some(d_raw) = arr[1].as_i64() else {
-                continue;
-            };
+        for (uid, u_raw, d_raw) in entries {
             if u_raw < 0 || d_raw < 0 || (u_raw == 0 && d_raw == 0) {
                 continue;
             }
-            // M5: Cap single-interval raw upload/download report at 10 TiB per user to reject corrupted/spoofed deltas
-            const MAX_REPORT_BYTES_PER_INTERVAL: i64 = 10 * 1_099_511_627_776;
             let u_clamped = u_raw.min(MAX_REPORT_BYTES_PER_INTERVAL);
             let d_clamped = d_raw.min(MAX_REPORT_BYTES_PER_INTERVAL);
 
@@ -1218,30 +1589,30 @@ impl ServerNodeService {
             raw_total_d = raw_total_d.saturating_add(d_clamped);
             deltas.push(UserTrafficDelta {
                 user_id: uid,
+                raw_u: u_clamped,
+                raw_d: d_clamped,
                 charged_u: apply_rate_bps(u_clamped, rate_bps),
                 charged_d: apply_rate_bps(d_clamped, rate_bps),
             });
         }
 
-        let online_count = raw_traffic.len();
         let upper = node.server_type.to_ascii_uppercase();
-        self.store
-            .set_cache_json(
-                &format!("SERVER_{upper}_ONLINE_USER_{}", node.id),
-                &json!(online_count),
-                3600,
-            )
-            .await?;
-        self.store
-            .set_cache_json(
-                &format!("SERVER_{upper}_LAST_PUSH_AT_{}", node.id),
-                &json!(now.timestamp()),
-                3600,
-            )
-            .await?;
+        let runtime_entries = [
+            (
+                format!("SERVER_{upper}_ONLINE_USER_{}", node.id),
+                json!(reported_count),
+                3600u64,
+            ),
+            (
+                format!("SERVER_{upper}_LAST_PUSH_AT_{}", node.id),
+                json!(now.timestamp()),
+                3600u64,
+            ),
+        ];
+        self.store.set_cache_json_batch(&runtime_entries).await?;
 
         if deltas.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
 
         let day_start = Utc
@@ -1250,7 +1621,35 @@ impl ServerNodeService {
             .unwrap_or(now);
 
         self.store
-            .commit_traffic_batch(node, rate_bps, raw_total_u, raw_total_d, &deltas, day_start)
+            .commit_traffic_batch(
+                node,
+                rate_bps,
+                raw_total_u,
+                raw_total_d,
+                &deltas,
+                day_start,
+                batch_id,
+            )
+            .await
+    }
+
+    /// Processes reported `[u, d]` traffic map with optional transactional `batch_id` deduplication.
+    /// Returns `Ok(true)` when newly applied, `Ok(false)` when deduplicated or no authorized traffic.
+    pub async fn process_traffic_with_batch_id(
+        &self,
+        node: &Server,
+        raw_traffic: &HashMap<String, Value>,
+        batch_id: Option<&str>,
+    ) -> AppResult<bool> {
+        let typed = raw_traffic.iter().filter_map(|(uid_str, val)| {
+            let uid = uid_str.trim().parse::<i64>().ok()?;
+            let arr = val.as_array()?;
+            if arr.len() != 2 {
+                return None;
+            }
+            Some((uid, arr[0].as_i64()?, arr[1].as_i64()?))
+        });
+        self.process_traffic_typed(node, typed, raw_traffic.len(), batch_id)
             .await
     }
 
@@ -1266,22 +1665,77 @@ impl ServerNodeService {
     }
 
     /// Processes `POST /UniProxy/alive` and broadcasts updated device state to peer WS nodes
-    /// sharing permission groups with `node`.
+    /// sharing permission groups with `node`. Strictly filters reported UIDs to `node.group_ids`.
     pub async fn process_alive(
         &self,
         node: &Server,
         alive_map: &BTreeMap<String, Vec<String>>,
     ) -> AppResult<()> {
-        let mut batch = Vec::with_capacity(alive_map.len());
+        let node_groups = extract_server_group_ids(node);
+        if node_groups.is_empty() {
+            return Ok(());
+        }
+        let mut parsed = Vec::with_capacity(alive_map.len());
+        let mut candidate_uids = Vec::with_capacity(alive_map.len());
         for (uid_str, ips) in alive_map {
             if let Ok(uid) = uid_str.trim().parse::<i64>()
                 && uid > 0
             {
-                batch.push((uid, ips.clone()));
+                candidate_uids.push(uid);
+                parsed.push((uid, ips.clone()));
             }
         }
+        if parsed.is_empty() {
+            return Ok(());
+        }
+        let allowed_set: std::collections::HashSet<i64> = self
+            .store
+            .filter_user_ids_in_groups(&node_groups, &candidate_uids)
+            .await?
+            .into_iter()
+            .collect();
+        let batch: Vec<(i64, Vec<String>)> = parsed
+            .into_iter()
+            .filter(|(uid, _)| allowed_set.contains(uid))
+            .collect();
+        if batch.is_empty() {
+            return Ok(());
+        }
         self.devices.set_devices_batch(node.id, &batch).await?;
-        self.broadcast_device_sync_for_node_groups(node).await
+        self.broadcast_device_sync_for_groups(&node_groups).await
+    }
+
+    /// Processes WebSocket `report.devices` snapshot for `node_id` with strict permission-group
+    /// enforcement so a node cannot overwrite device presence for users outside its groups.
+    pub async fn process_ws_device_snapshot(
+        &self,
+        node_id: i64,
+        reported: &BTreeMap<i64, Vec<String>>,
+    ) -> AppResult<Vec<i64>> {
+        let Some(node) = self.store.find_server_by_id(node_id).await? else {
+            return Ok(Vec::new());
+        };
+        let node_groups = extract_server_group_ids(&node);
+        if node_groups.is_empty() {
+            let _ = self.devices.clear_all_node_devices(node_id).await;
+            return Ok(Vec::new());
+        }
+        let candidate_uids: Vec<i64> = reported.keys().copied().collect();
+        let allowed_set: std::collections::HashSet<i64> = self
+            .store
+            .filter_user_ids_in_groups(&node_groups, &candidate_uids)
+            .await?
+            .into_iter()
+            .collect();
+        let filtered: BTreeMap<i64, Vec<String>> = reported
+            .iter()
+            .filter(|(uid, _)| allowed_set.contains(uid))
+            .map(|(&uid, ips)| (uid, ips.clone()))
+            .collect();
+        self.devices
+            .apply_node_device_snapshot(node_id, &filtered)
+            .await?;
+        Ok(node_groups)
     }
 
     /// Broadcasts `sync.devices` ONLY to connected WS nodes sharing at least one permission group
@@ -1307,7 +1761,11 @@ impl ServerNodeService {
         self.broadcast_device_sync_for_groups(&groups).await
     }
 
-    async fn broadcast_device_sync_for_groups(&self, source_groups: &[i64]) -> AppResult<()> {
+    pub async fn broadcast_device_sync_for_groups(&self, source_groups: &[i64]) -> AppResult<()> {
+        // Fail-closed: empty permission groups MUST NOT fan out to all online WS nodes.
+        if source_groups.is_empty() {
+            return Ok(());
+        }
         let connected_ids = self.registry.connected_node_ids();
         if connected_ids.is_empty() {
             return Ok(());
@@ -1317,13 +1775,12 @@ impl ServerNodeService {
         let source_group_set: std::collections::HashSet<i64> =
             source_groups.iter().copied().collect();
 
-        // Filter peer nodes to those overlapping with `source_groups` (if `source_groups` is non-empty)
+        // Filter peer nodes strictly to those overlapping with `source_groups`.
         let mut targets: Vec<(i64, Vec<i64>)> = Vec::new();
         let mut unique_groups = std::collections::BTreeSet::new();
         for srv in connected_servers {
             let gids = extract_server_group_ids(&srv);
-            let overlaps = source_group_set.is_empty()
-                || gids.iter().any(|g| source_group_set.contains(g));
+            let overlaps = gids.iter().any(|g| source_group_set.contains(g));
             if overlaps && !gids.is_empty() {
                 for &g in &gids {
                     unique_groups.insert(g);
@@ -1335,19 +1792,20 @@ impl ServerNodeService {
             return Ok(());
         }
 
-        // Fetch available user IDs once per unique group (not once per peer node!)
-        let mut users_by_group: HashMap<i64, Vec<i64>> = HashMap::with_capacity(unique_groups.len());
+        // Fetch available user IDs for ALL target groups in ONE batch query instead of N serial queries.
+        let unique_group_vec: Vec<i64> = unique_groups.into_iter().collect();
+        let users_by_group = self
+            .store
+            .fetch_available_user_ids_by_groups(&unique_group_vec)
+            .await?;
         let mut all_user_ids = std::collections::BTreeSet::new();
-        for gid in unique_groups {
-            let users = self.store.fetch_available_users(&[gid]).await?;
-            let uids: Vec<i64> = users.into_iter().map(|u| u.id).collect();
-            for &uid in &uids {
+        for uids in users_by_group.values() {
+            for &uid in uids {
                 all_user_ids.insert(uid);
             }
-            users_by_group.insert(gid, uids);
         }
 
-        // Pipelined single-pass Redis read for ALL unique user IDs across all target peers!
+        // Pipelined single-pass read for ALL unique user IDs across all target peers!
         let all_uid_vec: Vec<i64> = all_user_ids.into_iter().collect();
         let all_devices = self.devices.get_users_devices(&all_uid_vec).await?;
 
@@ -1368,6 +1826,78 @@ impl ServerNodeService {
                 .send_to_node(peer_nid, "sync.devices", json!({ "users": peer_devices }));
         }
         Ok(())
+    }
+
+    /// Coalesces rapid `report.devices` updates across nodes within a short window (120ms) into a
+    /// single batched `broadcast_device_sync_for_groups` pass instead of spawning one task per frame.
+    pub fn schedule_device_sync_broadcast(&self, source_groups: &[i64]) {
+        if source_groups.is_empty() || self.registry.node_count() == 0 {
+            return;
+        }
+        {
+            let mut guard = self
+                .device_sync_coalescer
+                .pending_groups
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for &gid in source_groups {
+                guard.insert(gid);
+            }
+        }
+        if self
+            .device_sync_coalescer
+            .scheduled
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            let svc = self.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    let groups: Vec<i64> = {
+                        let mut guard = svc
+                            .device_sync_coalescer
+                            .pending_groups
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard.drain().collect()
+                    };
+                    if !groups.is_empty() {
+                        let _ = svc.broadcast_device_sync_for_groups(&groups).await;
+                    }
+                    svc.device_sync_coalescer
+                        .scheduled
+                        .store(false, std::sync::atomic::Ordering::Release);
+
+                    // Re-check in case another group arrived between drain and clearing `scheduled`.
+                    let has_more = !svc
+                        .device_sync_coalescer
+                        .pending_groups
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_empty();
+                    if !has_more
+                        || svc
+                            .device_sync_coalescer
+                            .scheduled
+                            .compare_exchange(
+                                false,
+                                true,
+                                std::sync::atomic::Ordering::AcqRel,
+                                std::sync::atomic::Ordering::Acquire,
+                            )
+                            .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
     }
 
     /// Pushes `sync.devices` to a single connected WS node (`NodeEventHandlers::pushDeviceStateToNode`).
@@ -1398,6 +1928,25 @@ impl ServerNodeService {
         Ok(())
     }
 
+    /// Backpressured variant of `push_full_sync` used during initial WS handshake after the writer
+    /// task is already running, preventing frame drops on multi-node machines.
+    pub async fn push_full_sync_async(&self, node: &Server) -> AppResult<bool> {
+        let config = self.build_raw_node_config(node).await?;
+        if !self
+            .registry
+            .send_to_node_async(node.id, "sync.config", json!({ "config": config }))
+            .await
+        {
+            return Ok(false);
+        }
+
+        let users = self.get_available_users(node).await?;
+        Ok(self
+            .registry
+            .send_to_node_async(node.id, "sync.users", json!({ "users": users }))
+            .await)
+    }
+
     /// Processes `POST /UniProxy/status`.
     pub async fn process_status(&self, node: &Server, status: &NodeStatusReport) -> AppResult<()> {
         if !(0.0..=100.0).contains(&status.cpu)
@@ -1425,23 +1974,23 @@ impl ServerNodeService {
             "kernel_status": status.kernel_status,
         });
 
-        self.store
-            .set_cache_json(
-                &format!("SERVER_{upper}_LOAD_STATUS_{}", node.id),
-                &status_data,
+        let status_entries = [
+            (
+                format!("SERVER_{upper}_LOAD_STATUS_{}", node.id),
+                status_data,
                 ttl,
-            )
-            .await?;
-        self.store
-            .set_cache_json(
-                &format!("SERVER_{upper}_LAST_LOAD_AT_{}", node.id),
-                &json!(now_ts),
+            ),
+            (
+                format!("SERVER_{upper}_LAST_LOAD_AT_{}", node.id),
+                json!(now_ts),
                 ttl,
-            )
-            .await
+            ),
+        ];
+        self.store.set_cache_json_batch(&status_entries).await
     }
 
-    /// Processes per-user connection counts (`ServerService::processOnline`) using a Redis pipeline.
+    /// Processes per-user connection counts (`ServerService::processOnline`) using a Redis pipeline,
+    /// strictly scoped to users belonging to `node.group_ids`.
     pub async fn process_online(
         &self,
         node: &Server,
@@ -1450,19 +1999,44 @@ impl ServerNodeService {
         if online.is_empty() {
             return Ok(());
         }
+        let node_groups = extract_server_group_ids(node);
+        if node_groups.is_empty() {
+            return Ok(());
+        }
+        let candidate_uids: Vec<i64> = online
+            .keys()
+            .filter_map(|k| k.trim().parse::<i64>().ok())
+            .filter(|&id| id > 0)
+            .collect();
+        let allowed_set: std::collections::HashSet<i64> = self
+            .store
+            .filter_user_ids_in_groups(&node_groups, &candidate_uids)
+            .await?
+            .into_iter()
+            .collect();
+        if allowed_set.is_empty() {
+            return Ok(());
+        }
         let push_interval = self.settings.get_i64("server_push_interval", 60).await?;
         let ttl = u64::try_from((push_interval.saturating_mul(3)).max(300)).unwrap_or(300);
 
         let entries: Vec<(String, Value, u64)> = online
             .iter()
-            .map(|(uid, conn_cnt)| {
-                (
+            .filter_map(|(uid_str, conn_cnt)| {
+                let uid = uid_str.trim().parse::<i64>().ok()?;
+                if !allowed_set.contains(&uid) {
+                    return None;
+                }
+                Some((
                     format!("USER_ONLINE_CONN_{}_{}_{}", node.server_type, node.id, uid),
                     json!((*conn_cnt).max(0)),
                     ttl,
-                )
+                ))
             })
             .collect();
+        if entries.is_empty() {
+            return Ok(());
+        }
         self.store.set_cache_json_batch(&entries).await
     }
 
@@ -1632,6 +2206,7 @@ mod tests {
             show: true,
             enabled: Some(true),
             sort: Some(1),
+            config_version: 1,
             created_at: created,
             updated_at: created,
         }
@@ -1864,14 +2439,36 @@ mod tests {
         assert_eq!(cfg["network"], "xhttp");
         assert_eq!(cfg["networkSettings"]["mode"], "packet-up");
         assert_eq!(cfg["networkSettings"]["extra"]["noGRPCHeader"], true);
-        assert_eq!(cfg["flow"], "xtls-rprx-vision-udp443");
+        // Xray-core v26.11.9 VLESS inbound rejects `-udp443`; server config MUST normalize to `xtls-rprx-vision`
+        assert_eq!(cfg["flow"], "xtls-rprx-vision");
         assert_eq!(cfg["decryption"], "mlkem768x25519plus.native.600s.serverPriv");
         assert_eq!(cfg["tls"], 2);
+        assert_eq!(cfg["tls_settings"]["dest"], "www.microsoft.com:443");
         assert_eq!(cfg["tls_settings"]["mldsa65Seed"], "seed_mldsa65_priv");
         assert_eq!(cfg["tls_settings"]["mldsa65Verify"], "verify_mldsa65_pub");
         assert_eq!(cfg["finalmask"]["tcp"][0]["type"], "fragment");
         assert_eq!(cfg["custom_outbounds"][0]["tag"], "direct");
         assert_eq!(cfg["custom_routes"][0]["outboundTag"], "direct");
+
+        // Malformed array `finalmask` / `extra` are ignored and `tls: 0` does not leak preserved `tls_settings`
+        let malformed_node = make_sample_node(
+            "vless",
+            json!({
+                "network": "xhttp",
+                "network_settings": {
+                    "path": "/x",
+                    "extra": ["invalid-array"]
+                },
+                "tls": 0,
+                "tls_settings": { "server_name": "preserved-inactive.example.com" },
+                "reality_settings": { "private_key": "preserved-priv" },
+                "finalmask": ["invalid-array"]
+            }),
+        );
+        let malformed_cfg = build_node_config_json(&malformed_node, &[]);
+        assert!(malformed_cfg.get("finalmask").is_none());
+        assert!(malformed_cfg["networkSettings"].get("extra").is_none());
+        assert_eq!(malformed_cfg["tls_settings"], Value::Null);
 
         // Trojan Reality falls back to `reality_settings.server_name` and forwards `finalmask`
         let trojan_node = make_sample_node(
@@ -1881,17 +2478,19 @@ mod tests {
                 "tls": 2,
                 "reality_settings": {
                     "server_name": "reality-trojan.example.com",
+                    "server_port": 8443,
                     "private_key": "priv_tr",
                     "public_key": "pub_tr",
                     "short_id": "beef",
-                    "mldsa65Seed": "tr_seed"
+                    "mldsa65_seed": "tr_seed"
                 },
-                "finalmask": { "type": "none" }
+                "finalmask": { "tcp": [{ "type": "fragment" }] }
             }),
         );
         let tr_cfg = build_node_config_json(&trojan_node, &[]);
         assert_eq!(tr_cfg["server_name"], "reality-trojan.example.com");
+        assert_eq!(tr_cfg["tls_settings"]["dest"], "reality-trojan.example.com:8443");
         assert_eq!(tr_cfg["tls_settings"]["mldsa65Seed"], "tr_seed");
-        assert_eq!(tr_cfg["finalmask"]["type"], "none");
+        assert_eq!(tr_cfg["finalmask"]["tcp"][0]["type"], "fragment");
     }
 }

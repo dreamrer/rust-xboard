@@ -16,6 +16,9 @@ type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 const DEVICE_CACHE_PREFIX: &str = "device:cache:u:";
 const DEVICE_TTL_SECS: i64 = 300;
+/// Minimum age before refreshing `v2_user_node_device.last_seen_at` for an already-present IP
+/// (safely below `DEVICE_TTL_SECS = 300` while avoiding redundant index-updating writes every report).
+const DEVICE_HEARTBEAT_REFRESH_SECS: f64 = 60.0;
 const DEVICE_REDIS_CACHE_TTL_SECS: u64 = 45;
 const DEVICE_LOCAL_CACHE_TTL_SECS: u64 = 3;
 const DB_THROTTLE_SECS: u64 = 10;
@@ -370,53 +373,79 @@ impl DeviceStore for PgRedisDeviceStore {
             }
 
             let mut tx = self.db.begin().await?;
+            let mut mutated_uids: BTreeSet<i64> = BTreeSet::new();
             if ins_uids.is_empty() {
-                sqlx::query(
-                    "DELETE FROM v2_user_node_device WHERE node_id = $1 AND user_id = ANY($2)",
+                let del_uids: Vec<i64> = sqlx::query_scalar(
+                    r#"
+                    WITH del AS (
+                        DELETE FROM v2_user_node_device
+                        WHERE node_id = $1 AND user_id = ANY($2)
+                        RETURNING user_id
+                    )
+                    SELECT DISTINCT user_id FROM del
+                    "#,
                 )
                 .bind(node_id)
                 .bind(&reported_uids)
-                .execute(&mut *tx)
+                .fetch_all(&mut *tx)
                 .await?;
+                mutated_uids.extend(del_uids);
             } else {
-                sqlx::query(
+                let del_uids: Vec<i64> = sqlx::query_scalar(
                     r#"
-                    DELETE FROM v2_user_node_device d
-                    WHERE d.node_id = $1
-                      AND d.user_id = ANY($2::bigint[])
-                      AND NOT EXISTS (
-                          SELECT 1
-                          FROM UNNEST($3::bigint[], $4::text[]) AS inc(uid, ip)
-                          WHERE inc.uid = d.user_id AND inc.ip = d.ip
-                      )
+                    WITH del AS (
+                        DELETE FROM v2_user_node_device d
+                        WHERE d.node_id = $1
+                          AND d.user_id = ANY($2::bigint[])
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM UNNEST($3::bigint[], $4::text[]) AS inc(uid, ip)
+                              WHERE inc.uid = d.user_id AND inc.ip = d.ip
+                          )
+                        RETURNING d.user_id
+                    )
+                    SELECT DISTINCT user_id FROM del
                     "#,
                 )
                 .bind(node_id)
                 .bind(&reported_uids)
                 .bind(&ins_uids)
                 .bind(&ins_ips)
-                .execute(&mut *tx)
+                .fetch_all(&mut *tx)
                 .await?;
+                mutated_uids.extend(del_uids);
 
-                sqlx::query(
+                // Debounce unchanged heartbeat writes: inserts happen immediately, while existing
+                // `(node_id, user_id, ip)` rows only refresh `last_seen_at` once >= 60s stale.
+                let upserted_uids: Vec<i64> = sqlx::query_scalar(
                     r#"
-                    INSERT INTO v2_user_node_device (user_id, node_id, ip, last_seen_at)
-                    SELECT inc.uid, $1, inc.ip, to_timestamp($4::double precision)
-                    FROM UNNEST($2::bigint[], $3::text[]) AS inc(uid, ip)
-                    ON CONFLICT (node_id, user_id, ip)
-                    DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at
+                    WITH upserted AS (
+                        INSERT INTO v2_user_node_device (user_id, node_id, ip, last_seen_at)
+                        SELECT inc.uid, $1, inc.ip, to_timestamp($4::double precision)
+                        FROM UNNEST($2::bigint[], $3::text[]) AS inc(uid, ip)
+                        ON CONFLICT (node_id, user_id, ip)
+                        DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at
+                        WHERE v2_user_node_device.last_seen_at < EXCLUDED.last_seen_at - make_interval(secs => $5)
+                        RETURNING user_id
+                    )
+                    SELECT DISTINCT user_id FROM upserted
                     "#,
                 )
                 .bind(node_id)
                 .bind(&ins_uids)
                 .bind(&ins_ips)
                 .bind(now_ts as f64)
-                .execute(&mut *tx)
+                .bind(DEVICE_HEARTBEAT_REFRESH_SECS)
+                .fetch_all(&mut *tx)
                 .await?;
+                mutated_uids.extend(upserted_uids);
             }
             tx.commit().await?;
 
-            self.invalidate_user_caches(&reported_uids).await;
+            if !mutated_uids.is_empty() {
+                let invalidated: Vec<i64> = mutated_uids.into_iter().collect();
+                self.invalidate_user_caches(&invalidated).await;
+            }
             Ok(())
         })
     }
@@ -438,9 +467,7 @@ impl DeviceStore for PgRedisDeviceStore {
         Box::pin(async move {
             let mut ins_uids = Vec::new();
             let mut ins_ips = Vec::new();
-            let mut affected: BTreeSet<i64> = BTreeSet::new();
             for (&uid, ips) in &coalesced {
-                affected.insert(uid);
                 for ip in ips {
                     ins_uids.push(uid);
                     ins_ips.push(ip.clone());
@@ -448,8 +475,9 @@ impl DeviceStore for PgRedisDeviceStore {
             }
 
             let mut tx = self.db.begin().await?;
-            let removed_uids: Vec<i64> = if ins_uids.is_empty() {
-                sqlx::query_scalar(
+            let mut affected: BTreeSet<i64> = BTreeSet::new();
+            if ins_uids.is_empty() {
+                let removed_uids: Vec<i64> = sqlx::query_scalar(
                     r#"
                     WITH del AS (
                         DELETE FROM v2_user_node_device WHERE node_id = $1 RETURNING user_id
@@ -459,7 +487,8 @@ impl DeviceStore for PgRedisDeviceStore {
                 )
                 .bind(node_id)
                 .fetch_all(&mut *tx)
-                .await?
+                .await?;
+                affected.extend(removed_uids);
             } else {
                 let del_uids: Vec<i64> = sqlx::query_scalar(
                     r#"
@@ -481,31 +510,39 @@ impl DeviceStore for PgRedisDeviceStore {
                 .bind(&ins_ips)
                 .fetch_all(&mut *tx)
                 .await?;
+                affected.extend(del_uids);
 
-                sqlx::query(
+                // Debounce unchanged heartbeat writes (>= 60s refresh window) while applying new
+                // connections immediately and returning only actually inserted/refreshed users.
+                let upserted_uids: Vec<i64> = sqlx::query_scalar(
                     r#"
-                    INSERT INTO v2_user_node_device (user_id, node_id, ip, last_seen_at)
-                    SELECT inc.uid, $1, inc.ip, to_timestamp($4::double precision)
-                    FROM UNNEST($2::bigint[], $3::text[]) AS inc(uid, ip)
-                    ON CONFLICT (node_id, user_id, ip)
-                    DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at
+                    WITH upserted AS (
+                        INSERT INTO v2_user_node_device (user_id, node_id, ip, last_seen_at)
+                        SELECT inc.uid, $1, inc.ip, to_timestamp($4::double precision)
+                        FROM UNNEST($2::bigint[], $3::text[]) AS inc(uid, ip)
+                        ON CONFLICT (node_id, user_id, ip)
+                        DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at
+                        WHERE v2_user_node_device.last_seen_at < EXCLUDED.last_seen_at - make_interval(secs => $5)
+                        RETURNING user_id
+                    )
+                    SELECT DISTINCT user_id FROM upserted
                     "#,
                 )
                 .bind(node_id)
                 .bind(&ins_uids)
                 .bind(&ins_ips)
                 .bind(now_ts as f64)
-                .execute(&mut *tx)
+                .bind(DEVICE_HEARTBEAT_REFRESH_SECS)
+                .fetch_all(&mut *tx)
                 .await?;
-                del_uids
-            };
+                affected.extend(upserted_uids);
+            }
             tx.commit().await?;
 
-            for uid in removed_uids {
-                affected.insert(uid);
-            }
             let affected_vec: Vec<i64> = affected.into_iter().collect();
-            self.invalidate_user_caches(&affected_vec).await;
+            if !affected_vec.is_empty() {
+                self.invalidate_user_caches(&affected_vec).await;
+            }
             Ok(affected_vec)
         })
     }

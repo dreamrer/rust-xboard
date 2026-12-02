@@ -91,6 +91,7 @@ struct FullStackDb {
     sessions: Vec<PersonalAccessToken>,
     sent_emails: Vec<(String, String, String)>,
     tg_messages: Vec<(i64, String)>,
+    traffic_dedup: std::collections::HashSet<(i64, String)>,
     next_id: i64,
 }
 
@@ -810,14 +811,31 @@ impl OrderStore for FullStackHarness {
         trade_no: String,
         callback_no: String,
         paid_amount_cents: Option<i64>,
+        verified_payment_id: Option<i64>,
         _policy: OrderPolicyConfig,
         now: DateTime<Utc>,
     ) -> BoxFuture<'_, AppResult<PaidOutcome>> {
         Box::pin(async move {
+            let trimmed_cb = callback_no.trim().to_string();
             let mut db = self.db.lock().await;
             let Some(idx) = db.orders.iter().position(|o| o.trade_no == trade_no) else {
                 return Err(AppError::NotFound("Order not found".to_string()));
             };
+            if let Some(vpid) = verified_payment_id {
+                match db.orders[idx].payment_id {
+                    Some(pid) if pid == vpid => {}
+                    Some(_) => {
+                        return Err(AppError::business(400, 400, "Payment channel mismatch"));
+                    }
+                    None => {
+                        return Err(AppError::business(
+                            400,
+                            400,
+                            "Order has no bound payment channel",
+                        ));
+                    }
+                }
+            }
             if db.orders[idx].status != Order::STATUS_PENDING {
                 return Ok(PaidOutcome::AlreadyProcessed {
                     status: db.orders[idx].status,
@@ -835,7 +853,7 @@ impl OrderStore for FullStackHarness {
             let uid = db.orders[idx].user_id;
             let pid = db.orders[idx].plan_id;
             db.orders[idx].status = Order::STATUS_COMPLETED;
-            db.orders[idx].callback_no = Some(callback_no);
+            db.orders[idx].callback_no = Some(trimmed_cb);
             db.orders[idx].paid_at = Some(now);
 
             if let Some(plan) = db.plans.iter().find(|p| p.id == pid).cloned()
@@ -1380,29 +1398,78 @@ impl ServerNodeStore for FullStackHarness {
         })
     }
 
+    fn filter_user_ids_in_groups(
+        &self,
+        group_ids: &[i64],
+        user_ids: &[i64],
+    ) -> BoxFuture<'_, AppResult<Vec<i64>>> {
+        let gids = group_ids.to_vec();
+        let uids: std::collections::HashSet<i64> = user_ids.iter().copied().collect();
+        Box::pin(async move {
+            if gids.is_empty() || uids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let db = self.db.lock().await;
+            Ok(db
+                .users
+                .iter()
+                .filter(|u| uids.contains(&u.id) && u.group_id.is_some_and(|g| gids.contains(&g)))
+                .map(|u| u.id)
+                .collect())
+        })
+    }
+
     fn commit_traffic_batch<'a>(
         &'a self,
         node: &'a Server,
         _rate_bps: i64,
-        raw_total_u: i64,
-        raw_total_d: i64,
+        _raw_total_u: i64,
+        _raw_total_d: i64,
         deltas: &'a [UserTrafficDelta],
         _day_start_utc: DateTime<Utc>,
-    ) -> BoxFuture<'a, AppResult<()>> {
+        batch_id: Option<&'a str>,
+    ) -> BoxFuture<'a, AppResult<bool>> {
         Box::pin(async move {
-            let mut db = self.db.lock().await;
-            if let Some(srv) = db.servers.iter_mut().find(|s| s.id == node.id) {
-                srv.u = srv.u.saturating_add(raw_total_u);
-                srv.d = srv.d.saturating_add(raw_total_d);
+            let node_groups = extract_server_group_ids(node);
+            if node_groups.is_empty() || deltas.is_empty() {
+                return Ok(false);
             }
+            let mut db = self.db.lock().await;
+            if let Some(bid) = xboard_core::services::server::normalize_traffic_batch_id(batch_id)
+                && !db.traffic_dedup.insert((node.id, bid))
+            {
+                return Ok(false);
+            }
+            let mut auth_raw_u: i64 = 0;
+            let mut auth_raw_d: i64 = 0;
             for delta in deltas {
-                if let Some(u) = db.users.iter_mut().find(|u| u.id == delta.user_id) {
-                    u.u = u.u.saturating_add(delta.charged_u);
-                    u.d = u.d.saturating_add(delta.charged_d);
+                if let Some(u) = db.users.iter_mut().find(|u| {
+                    u.id == delta.user_id && u.group_id.is_some_and(|g| node_groups.contains(&g))
+                }) {
+                    u.u = u
+                        .u
+                        .saturating_add(delta.charged_u)
+                        .min(xboard_core::services::server::MAX_ACCUMULATED_TRAFFIC_BYTES);
+                    u.d = u
+                        .d
+                        .saturating_add(delta.charged_d)
+                        .min(xboard_core::services::server::MAX_ACCUMULATED_TRAFFIC_BYTES);
                     u.t = Some(Utc::now());
+                    auth_raw_u = auth_raw_u.saturating_add(delta.raw_u);
+                    auth_raw_d = auth_raw_d.saturating_add(delta.raw_d);
                 }
             }
-            Ok(())
+            if let Some(srv) = db.servers.iter_mut().find(|s| s.id == node.id) {
+                srv.u = srv
+                    .u
+                    .saturating_add(auth_raw_u)
+                    .min(xboard_core::services::server::MAX_ACCUMULATED_TRAFFIC_BYTES);
+                srv.d = srv
+                    .d
+                    .saturating_add(auth_raw_d)
+                    .min(xboard_core::services::server::MAX_ACCUMULATED_TRAFFIC_BYTES);
+            }
+            Ok(true)
         })
     }
 
@@ -1656,12 +1723,21 @@ impl OpsCliStore for FullStackHarness {
             let mut db = self.db.lock().await;
             let before = db.users.len();
             let epoch = Utc.timestamp_opt(0, 0).single();
+            let order_uids: std::collections::HashSet<i64> =
+                db.orders.iter().map(|o| o.user_id).collect();
+            let inviter_uids: std::collections::HashSet<i64> =
+                db.users.iter().filter_map(|u| u.invite_user_id).collect();
             db.users.retain(|u| {
                 let is_inactive = u.plan_id.is_none()
                     && u.transfer_enable == 0
                     && (u.expired_at.is_none() || u.expired_at == epoch)
                     && u.last_login_at.is_none()
-                    && !u.is_admin;
+                    && !u.is_admin
+                    && !u.is_staff
+                    && u.balance == 0
+                    && u.commission_balance == 0
+                    && !order_uids.contains(&u.id)
+                    && !inviter_uids.contains(&u.id);
                 !is_inactive
             });
             Ok((before - db.users.len()) as u64)
@@ -1692,11 +1768,17 @@ impl OpsCliStore for FullStackHarness {
     fn import_legacy_bundle(
         &self,
         bundle: LegacyMigrationBundle,
+        settings_to_save: Vec<(String, Option<String>)>,
     ) -> BoxFuture<'_, AppResult<MigrateSummary>> {
         Box::pin(async move {
             let mut db = self.db.lock().await;
             let now = Utc::now();
             let mut summary = MigrateSummary::default();
+
+            for (k, v) in settings_to_save {
+                db.settings_db.insert(k, v);
+                summary.settings_imported += 1;
+            }
 
             for g in bundle.server_groups {
                 db.server_groups.push(ServerGroup {
@@ -1786,6 +1868,7 @@ impl OpsCliStore for FullStackHarness {
                     show: s.show,
                     enabled: Some(true),
                     sort: s.sort,
+                    config_version: 1,
                     created_at: c_at,
                     updated_at: now,
                 });
@@ -1985,6 +2068,7 @@ fn make_server(
         show: true,
         enabled: Some(true),
         sort: Some(id as i32),
+        config_version: 1,
         created_at,
         updated_at: created_at,
     }
@@ -3005,10 +3089,93 @@ async fn ops_cli_commands_and_v2b_migration_e2e() {
         .unwrap();
     assert_eq!(bob_sub.status(), StatusCode::OK);
 
-    // 3. `clear-user` deletes `ghost-inactive@example.com` while preserving admin & Bob
+    // 3. `clear-user` deletes ONLY `ghost-inactive@example.com` while preserving admin, Bob,
+    //    funded accounts (`balance > 0`), staff accounts, and accounts with historical orders.
+    {
+        let mut db = stack.harness.db.lock().await;
+        let now = Utc::now();
+        let make_inactive = |id: i64, email: &str, bal: i64, staff: bool| User {
+            id,
+            invite_user_id: None,
+            parent_id: None,
+            telegram_id: None,
+            email: email.into(),
+            password: "hash".into(),
+            password_algo: None,
+            password_salt: None,
+            balance: bal,
+            discount: None,
+            commission_type: 0,
+            commission_rate: None,
+            commission_auto_check: false,
+            commission_balance: 0,
+            t: None,
+            u: 0,
+            d: 0,
+            transfer_enable: 0,
+            banned: false,
+            is_admin: false,
+            is_staff: staff,
+            last_login_at: None,
+            last_login_ip: None,
+            uuid: Uuid::new_v4(),
+            group_id: None,
+            plan_id: None,
+            speed_limit: None,
+            device_limit: None,
+            online_count: 0,
+            last_online_at: None,
+            remind_expire: true,
+            remind_traffic: true,
+            token: random_hex_32(),
+            expired_at: None,
+            next_reset_at: None,
+            last_reset_at: None,
+            reset_count: 0,
+            remarks: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let funded_id = db.alloc_id();
+        let staff_id = db.alloc_id();
+        let ordered_id = db.alloc_id();
+        db.users.push(make_inactive(funded_id, "funded-inactive@example.com", 500, false));
+        db.users.push(make_inactive(staff_id, "staff-inactive@example.com", 0, true));
+        db.users.push(make_inactive(ordered_id, "ordered-inactive@example.com", 0, false));
+        let oid = db.alloc_id();
+        db.orders.push(Order {
+            id: oid,
+            invite_user_id: None,
+            user_id: ordered_id,
+            plan_id: 1,
+            coupon_id: None,
+            payment_id: None,
+            order_type: Order::TYPE_NEW_PURCHASE,
+            period: "monthly".into(),
+            trade_no: format!("HIST{oid}"),
+            callback_no: None,
+            total_amount: 1000,
+            handling_amount: None,
+            discount_amount: None,
+            surplus_amount: None,
+            surplus_credit: None,
+            balance_amount: None,
+            surplus_order_ids: None,
+            status: Order::STATUS_COMPLETED,
+            commission_status: 0,
+            commission_balance: 0,
+            actual_commission_balance: None,
+            paid_at: Some(now),
+            created_at: now,
+            updated_at: now,
+        });
+    }
     let clear_res = stack.ops_cli.clear_inactive_users().await.unwrap();
-    assert_eq!(clear_res.deleted_count, 1);
-    assert_eq!(stack.harness.db.lock().await.users.len(), 2);
+    assert_eq!(
+        clear_res.deleted_count, 1,
+        "only true ghost account without balance/staff/orders should be deleted"
+    );
+    assert_eq!(stack.harness.db.lock().await.users.len(), 5);
 
     // 4. `reset-password` updates Bob's password & rejects old password
     let reset_pw = stack
@@ -3062,7 +3229,7 @@ async fn ops_cli_commands_and_v2b_migration_e2e() {
 
     // 5. `reset-user` rotates UUID & subscription token -> old link 403s, new link 200s
     let rotate_res = stack.ops_cli.reset_all_users().await.unwrap();
-    assert_eq!(rotate_res.affected_count, 2);
+    assert_eq!(rotate_res.affected_count, 5);
 
     let old_link_res = stack
         .app

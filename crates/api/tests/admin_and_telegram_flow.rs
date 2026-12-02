@@ -857,8 +857,8 @@ impl AdminOpsStore for InMemoryAdminHarness {
         &self,
         trade_no: &str,
         _now: DateTime<Utc>,
-        _sys_reset_method: i16,
-    ) -> BoxFuture<'_, AppResult<Option<(Order, User, Plan, bool)>>> {
+        _policy: xboard_core::services::admin_ops::AdminOrderOpenPolicy,
+    ) -> BoxFuture<'_, AppResult<Option<(Order, User, Plan)>>> {
         let mut orders = self.orders.lock().unwrap();
         let Some(order) = orders.iter_mut().find(|o| o.trade_no == trade_no) else {
             return Box::pin(async { Ok(None) });
@@ -882,7 +882,7 @@ impl AdminOpsStore for InMemoryAdminHarness {
             .find(|p| p.id == ord.plan_id)
             .cloned()
             .unwrap();
-        Box::pin(async move { Ok(Some((ord, user, plan, false))) })
+        Box::pin(async move { Ok(Some((ord, user, plan))) })
     }
     fn cancel_order_tx(&self, trade_no: &str) -> BoxFuture<'_, AppResult<bool>> {
         let mut orders = self.orders.lock().unwrap();
@@ -1230,6 +1230,7 @@ impl AdminStore for InMemoryAdminHarness {
             show: spec.show,
             enabled: Some(spec.enabled),
             sort: Some(1),
+            config_version: 1,
             created_at: now,
             updated_at: now,
         };
@@ -3099,7 +3100,7 @@ async fn performance_reliability_batching_and_mail_counting_regressions() {
 
     // D) Optional Redis cache admin API: defaults disabled, refuses enabling without reachable REDIS_URL,
     //    and leaves PostgreSQL-only state untouched on failure
-    let (app, _h, admin_jwt, _member_jwt) = build_test_app();
+    let (app, h, admin_jwt, _member_jwt) = build_test_app();
     let (st_get, body_get) = send_json(
         &app,
         Method::GET,
@@ -3134,4 +3135,92 @@ async fn performance_reliability_batching_and_mail_counting_regressions() {
     assert_eq!(st_disable, StatusCode::OK);
     assert_eq!(body_disable["data"]["state"], "disabled");
     assert_eq!(body_disable["data"]["enabled"], false);
+
+    // E) Scheduled traffic reset re-checks due state under lock so newly arrived traffic is not wiped
+    let now = Utc::now();
+    {
+        let mut users = h.users.lock().unwrap();
+        let target = users.iter_mut().find(|u| u.id == 2).unwrap();
+        target.plan_id = Some(1);
+        target.u = 500;
+        target.d = 700;
+        target.expired_at = Some(now + chrono::Duration::days(30));
+        target.next_reset_at = Some(now - chrono::Duration::minutes(1));
+        target.reset_count = 0;
+    }
+    let traffic_settings = SettingService::with_store(h.clone(), std::time::Duration::from_secs(60));
+    let traffic_svc = AdminTrafficResetService::new(h.clone(), traffic_settings);
+    let first = traffic_svc
+        .perform_due_reset(2, "cron", None, now)
+        .await
+        .unwrap();
+    assert!(first.is_some(), "first due reset must succeed");
+
+    // Simulate new traffic arriving immediately after the first reset before a duplicate trigger
+    {
+        let mut users = h.users.lock().unwrap();
+        let target = users.iter_mut().find(|u| u.id == 2).unwrap();
+        target.u = 1234;
+        target.d = 5678;
+    }
+    let second = traffic_svc
+        .perform_due_reset(2, "cron", None, now)
+        .await
+        .unwrap();
+    assert!(
+        second.is_none(),
+        "second due reset in same cycle must be skipped without wiping new traffic"
+    );
+    {
+        let users = h.users.lock().unwrap();
+        let target = users.iter().find(|u| u.id == 2).unwrap();
+        assert_eq!(target.u, 1234);
+        assert_eq!(target.d, 5678);
+        assert_eq!(target.reset_count, 1);
+    }
+
+    // F) Telegram `/bind` refuses binding one chat_id to a second account
+    {
+        let mut users = h.users.lock().unwrap();
+        users.iter_mut().find(|u| u.id == 1).unwrap().telegram_id = Some(777_888);
+        users.iter_mut().find(|u| u.id == 2).unwrap().telegram_id = None;
+    }
+    let user2_token = h
+        .users
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|u| u.id == 2)
+        .unwrap()
+        .token
+        .clone();
+    let valid_hook_token = hex::encode(Md5::digest(TEST_BOT_TOKEN.as_bytes()));
+    let (st_dup_bind, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/guest/telegram/webhook?access_token={valid_hook_token}"),
+        None,
+        Some(json!({
+            "update_id": 99551,
+            "message": {
+                "message_id": 1,
+                "from": { "id": 777888, "is_bot": false },
+                "chat": { "id": 777888, "type": "private" },
+                "text": format!("/bind https://panel.example.com/s/{user2_token}")
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_dup_bind, StatusCode::OK);
+    assert_eq!(
+        h.users
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|u| u.id == 2)
+            .unwrap()
+            .telegram_id,
+        None,
+        "chat_id already bound to user 1 must not be bound to user 2"
+    );
 }

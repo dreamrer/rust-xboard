@@ -86,6 +86,10 @@ impl FromStr for ServerType {
     }
 }
 
+fn default_config_version() -> i64 {
+    1
+}
+
 /// Unified proxy server entity mapped to `v2_server`.
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct Server {
@@ -118,6 +122,9 @@ pub struct Server {
     pub show: bool,
     pub enabled: Option<bool>,
     pub sort: Option<i32>,
+    #[sqlx(default)]
+    #[serde(default = "default_config_version")]
+    pub config_version: i64,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

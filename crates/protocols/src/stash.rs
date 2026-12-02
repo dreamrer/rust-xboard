@@ -3,8 +3,9 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value, json};
 
 use crate::helpers::{
-    extract_alpn, extract_vless_encryption, extract_xhttp_host, get_tls_fingerprint, json_bool,
-    json_i64, json_str, raw_urlencode, render_clash_family_yaml, string_vec,
+    build_clash_xhttp_opts, extract_alpn, extract_reality_support_x25519mlkem768,
+    extract_vless_encryption, get_tls_fingerprint, json_bool, json_i64, json_str,
+    normalize_vless_flow_standard, raw_urlencode, render_clash_family_yaml, string_vec,
     subscription_userinfo_value,
 };
 use crate::templates::DEFAULT_CLASH_YAML;
@@ -88,16 +89,19 @@ fn build_vmess(uuid: &str, node: &NodeConfig) -> Value {
     obj.insert("alterId".to_string(), json!(0));
     obj.insert("cipher".to_string(), json!("auto"));
     obj.insert("udp".to_string(), json!(true));
-    obj.insert("tls".to_string(), json!(json_bool(s, "/tls")));
-    obj.insert(
-        "skip-cert-verify".to_string(),
-        json!(json_bool(s, "/tls_settings/allow_insecure")),
-    );
-    if let Some(sni) = json_str(s, "/tls_settings/server_name") {
-        obj.insert("servername".to_string(), json!(sni));
-    }
-    if let Some(alpn) = extract_alpn(s) {
-        obj.insert("alpn".to_string(), json!(alpn));
+    let tls_enabled = json_bool(s, "/tls");
+    obj.insert("tls".to_string(), json!(tls_enabled));
+    if tls_enabled {
+        obj.insert(
+            "skip-cert-verify".to_string(),
+            json!(json_bool(s, "/tls_settings/allow_insecure")),
+        );
+        if let Some(sni) = json_str(s, "/tls_settings/server_name") {
+            obj.insert("servername".to_string(), json!(sni));
+        }
+        if let Some(alpn) = extract_alpn(s) {
+            obj.insert("alpn".to_string(), json!(alpn));
+        }
     }
 
     match json_str(s, "/network") {
@@ -191,7 +195,7 @@ fn build_vless(uuid: &str, node: &NodeConfig) -> Value {
                 obj.insert("alpn".to_string(), json!(alpn));
             }
             if let Some(flow) = json_str(s, "/flow") {
-                obj.insert("flow".to_string(), json!(flow));
+                obj.insert("flow".to_string(), json!(normalize_vless_flow_standard(flow)));
             }
         }
         2 => {
@@ -205,17 +209,29 @@ fn build_vless(uuid: &str, node: &NodeConfig) -> Value {
                 obj.insert("sni".to_string(), json!(sni));
             }
             if let Some(flow) = json_str(s, "/flow") {
-                obj.insert("flow".to_string(), json!(flow));
+                obj.insert("flow".to_string(), json!(normalize_vless_flow_standard(flow)));
             }
-            obj.insert(
-                "reality-opts".to_string(),
-                json!({
-                    "public-key": json_str(s, "/reality_settings/public_key").unwrap_or(""),
-                    "short-id": json_str(s, "/reality_settings/short_id").unwrap_or(""),
-                }),
+            let mut reality_opts = Map::new();
+            reality_opts.insert(
+                "public-key".to_string(),
+                json!(json_str(s, "/reality_settings/public_key").unwrap_or("")),
             );
+            reality_opts.insert(
+                "short-id".to_string(),
+                json!(json_str(s, "/reality_settings/short_id").unwrap_or("")),
+            );
+            if extract_reality_support_x25519mlkem768(s) {
+                reality_opts.insert("support-x25519mlkem768".to_string(), json!(true));
+            }
+            obj.insert("reality-opts".to_string(), Value::Object(reality_opts));
         }
-        _ => {}
+        _ => {
+            if enc != "none"
+                && let Some(flow) = json_str(s, "/flow")
+            {
+                obj.insert("flow".to_string(), json!(normalize_vless_flow_standard(flow)));
+            }
+        }
     }
 
     match json_str(s, "/network") {
@@ -272,16 +288,7 @@ fn build_vless(uuid: &str, node: &NodeConfig) -> Value {
         }
         Some("xhttp") => {
             obj.insert("network".to_string(), json!("xhttp"));
-            let mut xhttp_opts = Map::new();
-            if let Some(path) = json_str(s, "/network_settings/path") {
-                xhttp_opts.insert("path".to_string(), json!(path));
-            }
-            if let Some(host) = extract_xhttp_host(s) {
-                xhttp_opts.insert("host".to_string(), json!(host));
-            }
-            if let Some(mode) = json_str(s, "/network_settings/mode") {
-                xhttp_opts.insert("mode".to_string(), json!(mode));
-            }
+            let xhttp_opts = build_clash_xhttp_opts(s, true);
             if !xhttp_opts.is_empty() {
                 obj.insert("xhttp-opts".to_string(), Value::Object(xhttp_opts));
             }

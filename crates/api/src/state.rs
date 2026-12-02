@@ -44,6 +44,8 @@ pub struct AppState {
     pub trusted_proxies: Arc<Vec<IpCidr>>,
     pub cors_allowed_origins: Arc<Vec<String>>,
     pub max_concurrent_requests: usize,
+    pub node_report_max_concurrency: usize,
+    pub heavy_query_max_concurrency: usize,
     pub rate_limiter: ApiRateLimiter,
     pub job_dispatcher: Option<JobDispatcher>,
     pub core: Option<Arc<CoreContext>>,
@@ -72,6 +74,8 @@ impl AppState {
         let trusted_proxies = Arc::new(core.config.trusted_proxies.clone());
         let cors_allowed_origins = Arc::new(core.config.cors_allowed_origins.clone());
         let max_concurrent_requests = core.config.max_concurrent_requests;
+        let node_report_max_concurrency = core.config.node_report_max_concurrency;
+        let heavy_query_max_concurrency = core.config.heavy_query_max_concurrency;
         Self {
             auth,
             guest,
@@ -91,6 +95,8 @@ impl AppState {
             trusted_proxies,
             cors_allowed_origins,
             max_concurrent_requests,
+            node_report_max_concurrency,
+            heavy_query_max_concurrency,
             rate_limiter: ApiRateLimiter::default(),
             job_dispatcher: None,
             core: Some(Arc::new(core)),
@@ -122,10 +128,24 @@ impl AppState {
             trusted_proxies: Arc::new(Vec::new()),
             cors_allowed_origins: Arc::new(Vec::new()),
             max_concurrent_requests: 2048,
+            node_report_max_concurrency: 64,
+            heavy_query_max_concurrency: 64,
             rate_limiter: ApiRateLimiter::new(500, 3000, 5000, 10_000),
             job_dispatcher: None,
             core: None,
         }
+    }
+
+    pub fn with_concurrency_limits(
+        mut self,
+        max_concurrent_requests: usize,
+        node_report_max_concurrency: usize,
+        heavy_query_max_concurrency: usize,
+    ) -> Self {
+        self.max_concurrent_requests = max_concurrent_requests;
+        self.node_report_max_concurrency = node_report_max_concurrency;
+        self.heavy_query_max_concurrency = heavy_query_max_concurrency;
+        self
     }
 
     pub fn with_job_dispatcher(mut self, dispatcher: Option<JobDispatcher>) -> Self {

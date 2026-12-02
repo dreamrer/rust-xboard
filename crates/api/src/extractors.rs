@@ -408,6 +408,7 @@ mod tests {
             show: true,
             enabled: Some(true),
             sort: Some(1),
+            config_version: 1,
             created_at: now,
             updated_at: now,
         };

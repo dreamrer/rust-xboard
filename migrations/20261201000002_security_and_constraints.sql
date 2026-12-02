@@ -22,8 +22,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_v2_coupon_code
     ON v2_coupon (code);
 
 -- 3. Cross-order payment callback replay prevention index (Audit M2)
+-- Truncate prefix so appending '-dup-' || id::text never exceeds VARCHAR(255).
 UPDATE v2_order o
-SET callback_no = o.callback_no || '-dup-' || o.id::text
+SET callback_no = LEFT(o.callback_no, GREATEST(0, 255 - LENGTH('-dup-' || o.id::text))) || '-dup-' || o.id::text
 WHERE o.payment_id IS NOT NULL
   AND o.callback_no IS NOT NULL
   AND o.callback_no <> ''

@@ -86,22 +86,25 @@ fn build_vmess(uuid: &str, node: &NodeConfig) -> String {
     cfg.insert("type".to_string(), json!("none"));
     cfg.insert("host".to_string(), json!(""));
     cfg.insert("path".to_string(), json!(""));
+    let tls_enabled = json_bool(s, "/tls");
     cfg.insert(
         "tls".to_string(),
-        json!(if json_bool(s, "/tls") { "tls" } else { "" }),
+        json!(if tls_enabled { "tls" } else { "" }),
     );
 
-    if let Some(sni) = json_str(s, "/tls_settings/server_name") {
-        cfg.insert("sni".to_string(), json!(sni));
-    }
-    if let Some(alpn) = extract_alpn(s) {
-        cfg.insert("alpn".to_string(), json!(alpn.join(",")));
-    }
-    if let Some(fp) = get_tls_fingerprint(s) {
-        cfg.insert("fp".to_string(), json!(fp));
-    }
-    if json_bool(s, "/tls") && json_bool(s, "/tls_settings/allow_insecure") {
-        cfg.insert("allowInsecure".to_string(), json!(1));
+    if tls_enabled {
+        if let Some(sni) = json_str(s, "/tls_settings/server_name") {
+            cfg.insert("sni".to_string(), json!(sni));
+        }
+        if let Some(alpn) = extract_alpn(s) {
+            cfg.insert("alpn".to_string(), json!(alpn.join(",")));
+        }
+        if let Some(fp) = get_tls_fingerprint(s) {
+            cfg.insert("fp".to_string(), json!(fp));
+        }
+        if json_bool(s, "/tls_settings/allow_insecure") {
+            cfg.insert("allowInsecure".to_string(), json!(1));
+        }
     }
 
     match json_str(s, "/network") {
@@ -160,11 +163,8 @@ fn build_vmess(uuid: &str, node: &NodeConfig) -> String {
             cfg.insert("host".to_string(), json!(host));
             let mode = json_str(s, "/network_settings/mode").unwrap_or("auto");
             cfg.insert("mode".to_string(), json!(mode));
-            if let Some(extra) = s.pointer("/network_settings/extra")
-                && (extra.is_object() || extra.is_array())
+            if let Some(extra) = extract_xhttp_extra(s)
                 && let Ok(extra_str) = serde_json::to_string(extra)
-                && extra_str != "{}"
-                && extra_str != "[]"
             {
                 cfg.insert("extra".to_string(), json!(extra_str));
             }

@@ -455,11 +455,12 @@ impl PgTelegramStore {
 impl TelegramStore for PgTelegramStore {
     fn find_user_by_telegram_id(&self, telegram_id: i64) -> BoxFuture<'_, AppResult<Option<User>>> {
         Box::pin(async move {
-            let row: Option<User> =
-                sqlx::query_as("SELECT * FROM v2_user WHERE telegram_id = $1 LIMIT 1")
-                    .bind(telegram_id)
-                    .fetch_optional(&self.db)
-                    .await?;
+            let row: Option<User> = sqlx::query_as(
+                "SELECT * FROM v2_user WHERE telegram_id = $1 ORDER BY id ASC LIMIT 1",
+            )
+            .bind(telegram_id)
+            .fetch_optional(&self.db)
+            .await?;
             Ok(row)
         })
     }
@@ -481,12 +482,44 @@ impl TelegramStore for PgTelegramStore {
         telegram_id: Option<i64>,
     ) -> BoxFuture<'_, AppResult<()>> {
         Box::pin(async move {
-            sqlx::query("UPDATE v2_user SET telegram_id = $1, updated_at = NOW() WHERE id = $2")
-                .bind(telegram_id)
-                .bind(user_id)
-                .execute(&self.db)
-                .await?;
-            Ok(())
+            match telegram_id {
+                Some(tid) => {
+                    let res = sqlx::query(
+                        "UPDATE v2_user SET telegram_id = $1, updated_at = NOW() WHERE id = $2 AND telegram_id IS NULL",
+                    )
+                    .bind(tid)
+                    .bind(user_id)
+                    .execute(&self.db)
+                    .await;
+                    match res {
+                        Ok(done) if done.rows_affected() == 1 => Ok(()),
+                        Ok(_) => Err(AppError::business(
+                            409,
+                            409,
+                            "该账号已经绑定了Telegram账号",
+                        )),
+                        Err(sqlx::Error::Database(db_err))
+                            if db_err.code().as_deref() == Some("23505") =>
+                        {
+                            Err(AppError::business(
+                                409,
+                                409,
+                                "当前Telegram账号已绑定其他账号，请先解绑",
+                            ))
+                        }
+                        Err(other) => Err(AppError::Database(other)),
+                    }
+                }
+                None => {
+                    sqlx::query(
+                        "UPDATE v2_user SET telegram_id = NULL, updated_at = NOW() WHERE id = $1",
+                    )
+                    .bind(user_id)
+                    .execute(&self.db)
+                    .await?;
+                    Ok(())
+                }
+            }
         })
     }
 
@@ -1077,11 +1110,40 @@ impl TelegramService {
             return;
         }
 
+        // Prevent one Telegram chat_id from being bound to multiple panel accounts.
+        match self.store.find_user_by_telegram_id(chat_id).await {
+            Ok(Some(existing)) => {
+                let msg = if existing.id == user.id {
+                    "该账号已经绑定了Telegram账号"
+                } else {
+                    "当前Telegram账号已绑定其他账号，请先解绑"
+                };
+                let _ = self
+                    .transport
+                    .send_message(bot_token, chat_id, msg, Some("markdown"))
+                    .await;
+                return;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                error!(error = %err, "Telegram /bind duplicate chat_id check failed");
+                let _ = self
+                    .transport
+                    .send_message(bot_token, chat_id, "系统繁忙，请稍后重试", None)
+                    .await;
+                return;
+            }
+        }
+
         if let Err(err) = self.store.set_user_telegram_id(user.id, Some(chat_id)).await {
             error!(user_id = user.id, error = %err, "Telegram /bind save failed");
+            let reply = match err {
+                AppError::Business { message, .. } => message,
+                _ => "设置失败".to_string(),
+            };
             let _ = self
                 .transport
-                .send_message(bot_token, chat_id, "设置失败", Some("markdown"))
+                .send_message(bot_token, chat_id, &reply, Some("markdown"))
                 .await;
             return;
         }

@@ -659,13 +659,35 @@ impl OrderStore for TransactionalHarness {
         trade_no: String,
         callback_no: String,
         paid_amount_cents: Option<i64>,
+        verified_payment_id: Option<i64>,
         policy: OrderPolicyConfig,
         now: DateTime<Utc>,
     ) -> BoxFuture<'_, AppResult<PaidOutcome>> {
         Box::pin(async move {
+            let trimmed_cb = callback_no.trim().to_string();
             let order_id = {
                 let mut db = self.db.lock().await;
-                if !callback_no.trim().is_empty() {
+                if let Some(vpid) = verified_payment_id {
+                    let bound_pid = db
+                        .orders
+                        .iter()
+                        .find(|o| o.trade_no == trade_no)
+                        .and_then(|o| o.payment_id);
+                    match bound_pid {
+                        Some(pid) if pid == vpid => {}
+                        Some(_) => {
+                            return Err(AppError::business(400, 400, "Payment channel mismatch"));
+                        }
+                        None => {
+                            return Err(AppError::business(
+                                400,
+                                400,
+                                "Order has no bound payment channel",
+                            ));
+                        }
+                    }
+                }
+                if !trimmed_cb.is_empty() {
                     let existing_pid = db
                         .orders
                         .iter()
@@ -674,7 +696,7 @@ impl OrderStore for TransactionalHarness {
                     let dup = db.orders.iter().any(|o| {
                         o.trade_no != trade_no
                             && o.payment_id == existing_pid
-                            && o.callback_no.as_deref() == Some(callback_no.as_str())
+                            && o.callback_no.as_deref() == Some(trimmed_cb.as_str())
                     });
                     if dup {
                         return Err(AppError::business(
@@ -713,7 +735,7 @@ impl OrderStore for TransactionalHarness {
                 }
                 order.status = Order::STATUS_PROCESSING;
                 order.paid_at = Some(now);
-                order.callback_no = Some(callback_no);
+                order.callback_no = Some(trimmed_cb);
                 order.updated_at = now;
                 order.id
             };
@@ -2062,6 +2084,7 @@ async fn setup_env() -> TestEnv {
             show: true,
             enabled: Some(true),
             sort: Some(1),
+            config_version: 1,
             created_at: now,
             updated_at: now,
         });
@@ -3201,5 +3224,38 @@ async fn underpaid_webhook_and_cross_order_callback_replay_are_rejected() {
             .unwrap()
             .status,
         Order::STATUS_PENDING
+    );
+
+    // C2 channel binding: Order B is bound to payment_id=1; callback verified on payment_id=2 MUST fail!
+    let wrong_channel_res = env
+        .order_service
+        .mark_paid_and_open_verified(&trade_b, "CB_WRONG_CHANNEL_1", 2090, 2)
+        .await;
+    assert!(
+        wrong_channel_res.is_err(),
+        "callback verified by another payment channel must be rejected"
+    );
+
+    // M2 callback_no trim consistency: whitespace-padded callback_no is trimmed before persisting
+    // so replaying the trimmed string later is caught as duplicate.
+    let ok_trimmed = env
+        .order_service
+        .mark_paid_and_open_verified(&trade_b, "  EPAY_TRIMMED_999  ", 2090, 1)
+        .await
+        .expect("matching payment channel should succeed");
+    assert!(matches!(ok_trimmed, PaidOutcome::Opened { .. }));
+    assert_eq!(
+        env.harness
+            .db
+            .lock()
+            .await
+            .orders
+            .iter()
+            .find(|o| o.trade_no == trade_b)
+            .unwrap()
+            .callback_no
+            .as_deref(),
+        Some("EPAY_TRIMMED_999"),
+        "persisted callback_no must be trimmed identically to duplicate lookup"
     );
 }

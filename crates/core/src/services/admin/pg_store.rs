@@ -44,47 +44,217 @@ impl PgRedisAdminStore {
     }
 }
 
-/// Safe whitelisted dynamic filter/sort helper (zero SQL injection).
+/// Column type metadata for strictly typed PostgreSQL filter parameter binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FilterColType {
+    Text,
+    Numeric,
+    Timestamp,
+    Bool,
+    Email,
+    Uuid,
+}
+
+fn parse_filter_timestamp_str(raw: &str) -> Option<DateTime<Utc>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(ts) = trimmed.parse::<i64>() {
+        return DateTime::from_timestamp(ts, 0);
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
+        return Some(DateTime::from_naive_utc_and_offset(naive, Utc));
+    }
+    None
+}
+
+fn parse_filter_timestamp_val(item: &Value) -> Option<DateTime<Utc>> {
+    if let Some(ts) = item.as_i64() {
+        return DateTime::from_timestamp(ts, 0);
+    }
+    item.as_str().and_then(parse_filter_timestamp_str)
+}
+
+fn resolve_order_filter_column(field_id: &str) -> Option<(&'static str, FilterColType)> {
+    match field_id {
+        "id" => Some(("o.id", FilterColType::Numeric)),
+        "user_id" => Some(("o.user_id", FilterColType::Numeric)),
+        "invite_user_id" => Some(("o.invite_user_id", FilterColType::Numeric)),
+        "plan_id" => Some(("o.plan_id", FilterColType::Numeric)),
+        "type" => Some(("o.\"type\"", FilterColType::Numeric)),
+        "period" => Some(("o.period", FilterColType::Text)),
+        "trade_no" => Some(("o.trade_no", FilterColType::Text)),
+        "callback_no" => Some(("o.callback_no", FilterColType::Text)),
+        "total_amount" => Some(("o.total_amount", FilterColType::Numeric)),
+        "status" => Some(("o.status", FilterColType::Numeric)),
+        "commission_status" => Some(("o.commission_status", FilterColType::Numeric)),
+        "commission_balance" => Some(("o.commission_balance", FilterColType::Numeric)),
+        "paid_at" => Some(("o.paid_at", FilterColType::Timestamp)),
+        "created_at" => Some(("o.created_at", FilterColType::Timestamp)),
+        _ => None,
+    }
+}
+
+fn resolve_user_filter_column(field_id: &str) -> Option<(&'static str, FilterColType)> {
+    match field_id {
+        "invite_user.email" => Some(("inv.email", FilterColType::Email)),
+        "plan.name" => Some(("p.name", FilterColType::Text)),
+        "id" => Some(("u.id", FilterColType::Numeric)),
+        "email" => Some(("u.email", FilterColType::Email)),
+        "uuid" => Some(("u.uuid", FilterColType::Uuid)),
+        "token" => Some(("u.token", FilterColType::Text)),
+        "telegram_id" => Some(("u.telegram_id", FilterColType::Numeric)),
+        "invite_user_id" => Some(("u.invite_user_id", FilterColType::Numeric)),
+        "plan_id" => Some(("u.plan_id", FilterColType::Numeric)),
+        "group_id" | "group_ids" => Some(("u.group_id", FilterColType::Numeric)),
+        "balance" => Some(("u.balance", FilterColType::Numeric)),
+        "commission_balance" => Some(("u.commission_balance", FilterColType::Numeric)),
+        "u" => Some(("u.u", FilterColType::Numeric)),
+        "d" => Some(("u.d", FilterColType::Numeric)),
+        "total_used" => Some(("(u.u::numeric + u.d::numeric)", FilterColType::Numeric)),
+        "transfer_enable" => Some(("u.transfer_enable", FilterColType::Numeric)),
+        "banned" => Some(("u.banned", FilterColType::Bool)),
+        "is_admin" => Some(("u.is_admin", FilterColType::Bool)),
+        "is_staff" => Some(("u.is_staff", FilterColType::Bool)),
+        "online_count" => Some(("u.online_count", FilterColType::Numeric)),
+        "remarks" => Some(("u.remarks", FilterColType::Text)),
+        "expired_at" => Some(("u.expired_at", FilterColType::Timestamp)),
+        "t" => Some(("u.t", FilterColType::Timestamp)),
+        "created_at" => Some(("u.created_at", FilterColType::Timestamp)),
+        _ => None,
+    }
+}
+
+/// Validates that all user filter field names are whitelisted (never silently skipped).
+pub(crate) fn validate_user_filters(filters: &[FilterItem]) -> AppResult<()> {
+    for f in filters {
+        if resolve_user_filter_column(&f.id).is_none() {
+            return Err(AppError::validation(format!(
+                "不支持的用户筛选字段: {}",
+                f.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Safe whitelisted dynamic filter/sort helper (zero SQL injection, strictly typed PG bindings).
 fn push_dynamic_filter(
     qb: &mut QueryBuilder<Postgres>,
     col_expr: &str,
     value: &Value,
-    is_numeric_col: bool,
-    is_timestamp_col: bool,
-    is_bool_col: bool,
-    is_email_col: bool,
+    col_type: FilterColType,
 ) {
     if let Some(arr) = value.as_array() {
         if arr.is_empty() {
             qb.push("1=0");
             return;
         }
-        qb.push(col_expr);
-        qb.push(" IN (");
-        let mut sep = qb.separated(", ");
-        for item in arr {
-            if is_numeric_col {
-                let v = item
-                    .as_i64()
-                    .or_else(|| item.as_str().and_then(|s| s.parse::<i64>().ok()))
-                    .unwrap_or(0);
-                sep.push_bind(v);
-            } else if is_bool_col {
-                let v = item
-                    .as_bool()
-                    .or_else(|| item.as_i64().map(|i| i != 0))
-                    .unwrap_or(false);
-                sep.push_bind(v);
-            } else {
-                let s = item
-                    .as_str()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| item.to_string());
-                let final_s = if is_email_col { normalize_email(&s) } else { s };
-                sep.push_bind(final_s);
+        match col_type {
+            FilterColType::Numeric => {
+                let parsed: Vec<i64> = arr
+                    .iter()
+                    .filter_map(|item| {
+                        item.as_i64()
+                            .or_else(|| item.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                    })
+                    .collect();
+                if parsed.is_empty() {
+                    qb.push("1=0");
+                    return;
+                }
+                qb.push(col_expr);
+                qb.push(" IN (");
+                let mut sep = qb.separated(", ");
+                for v in parsed {
+                    sep.push_bind(v);
+                }
+                qb.push(")");
+            }
+            FilterColType::Bool => {
+                let parsed: Vec<bool> = arr
+                    .iter()
+                    .filter_map(|item| {
+                        item.as_bool()
+                            .or_else(|| item.as_i64().map(|i| i != 0))
+                            .or_else(|| {
+                                item.as_str().and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                                    "1" | "true" => Some(true),
+                                    "0" | "false" => Some(false),
+                                    _ => None,
+                                })
+                            })
+                    })
+                    .collect();
+                if parsed.is_empty() {
+                    qb.push("1=0");
+                    return;
+                }
+                qb.push(col_expr);
+                qb.push(" IN (");
+                let mut sep = qb.separated(", ");
+                for v in parsed {
+                    sep.push_bind(v);
+                }
+                qb.push(")");
+            }
+            FilterColType::Uuid => {
+                let parsed: Vec<Uuid> = arr
+                    .iter()
+                    .filter_map(|item| item.as_str().and_then(|s| Uuid::parse_str(s.trim()).ok()))
+                    .collect();
+                if parsed.is_empty() {
+                    qb.push("1=0");
+                    return;
+                }
+                qb.push(col_expr);
+                qb.push(" IN (");
+                let mut sep = qb.separated(", ");
+                for v in parsed {
+                    sep.push_bind(v);
+                }
+                qb.push(")");
+            }
+            FilterColType::Timestamp => {
+                let parsed: Vec<DateTime<Utc>> = arr
+                    .iter()
+                    .filter_map(parse_filter_timestamp_val)
+                    .collect();
+                if parsed.is_empty() {
+                    qb.push("1=0");
+                    return;
+                }
+                qb.push(col_expr);
+                qb.push(" IN (");
+                let mut sep = qb.separated(", ");
+                for v in parsed {
+                    sep.push_bind(v);
+                }
+                qb.push(")");
+            }
+            FilterColType::Email | FilterColType::Text => {
+                qb.push(col_expr);
+                qb.push(" IN (");
+                let mut sep = qb.separated(", ");
+                for item in arr {
+                    let s = item
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| item.to_string());
+                    let final_s = if col_type == FilterColType::Email {
+                        normalize_email(&s)
+                    } else {
+                        s
+                    };
+                    sep.push_bind(final_s);
+                }
+                qb.push(")");
             }
         }
-        qb.push(")");
         return;
     }
 
@@ -98,7 +268,7 @@ fn push_dynamic_filter(
 
     if let Some((op_raw, val_raw)) = raw_str.split_once(':') {
         let op = op_raw.to_ascii_lowercase();
-        let val_str = if is_email_col {
+        let val_str = if col_type == FilterColType::Email {
             normalize_email(val_raw)
         } else {
             val_raw.to_string()
@@ -122,28 +292,47 @@ fn push_dynamic_filter(
                     "lt" => " < ",
                     _ => " <= ",
                 };
-                if is_timestamp_col {
-                    if let Ok(ts) = val_str.trim().parse::<i64>()
-                        && let Some(dt) = DateTime::from_timestamp(ts, 0)
-                    {
-                        qb.push(col_expr);
-                        qb.push(sql_op);
-                        qb.push_bind(dt);
+                match col_type {
+                    FilterColType::Timestamp => {
+                        if let Some(dt) = parse_filter_timestamp_str(&val_str) {
+                            qb.push(col_expr);
+                            qb.push(sql_op);
+                            qb.push_bind(dt);
+                            return;
+                        }
+                        qb.push("1=0");
                         return;
                     }
-                } else if is_bool_col {
-                    let b = matches!(val_str.trim().to_ascii_lowercase().as_str(), "1" | "true");
-                    qb.push(col_expr);
-                    qb.push(sql_op);
-                    qb.push_bind(b);
-                    return;
-                } else if is_numeric_col
-                    && let Ok(num) = val_str.trim().parse::<i64>()
-                {
-                    qb.push(col_expr);
-                    qb.push(sql_op);
-                    qb.push_bind(num);
-                    return;
+                    FilterColType::Uuid => {
+                        if let Ok(uid) = Uuid::parse_str(val_str.trim()) {
+                            qb.push(col_expr);
+                            qb.push(sql_op);
+                            qb.push_bind(uid);
+                            return;
+                        }
+                        if op == "eq" {
+                            qb.push("1=0");
+                            return;
+                        }
+                    }
+                    FilterColType::Bool => {
+                        let b = matches!(val_str.trim().to_ascii_lowercase().as_str(), "1" | "true");
+                        qb.push(col_expr);
+                        qb.push(sql_op);
+                        qb.push_bind(b);
+                        return;
+                    }
+                    FilterColType::Numeric => {
+                        if let Ok(num) = val_str.trim().parse::<i64>() {
+                            qb.push(col_expr);
+                            qb.push(sql_op);
+                            qb.push_bind(num);
+                            return;
+                        }
+                        qb.push("1=0");
+                        return;
+                    }
+                    FilterColType::Email | FilterColType::Text => {}
                 }
                 qb.push("CAST(");
                 qb.push(col_expr);
@@ -165,7 +354,7 @@ fn push_dynamic_filter(
         }
     }
 
-    let plain = if is_email_col {
+    let plain = if col_type == FilterColType::Email {
         normalize_email(&raw_str)
     } else {
         raw_str
@@ -177,86 +366,54 @@ fn push_dynamic_filter(
     qb.push(" ESCAPE '\\'");
 }
 
-fn push_order_filters(qb: &mut QueryBuilder<Postgres>, query: &AdminOrderQuery) {
+fn push_order_filters(qb: &mut QueryBuilder<Postgres>, query: &AdminOrderQuery) -> AppResult<()> {
     if query.is_commission == Some(true) {
         qb.push(" AND o.invite_user_id IS NOT NULL AND o.status NOT IN (0, 2) AND o.commission_balance > 0");
     }
     for f in &query.filter {
-        let (col, is_num, is_ts) = match f.id.as_str() {
-            "id" => ("o.id", true, false),
-            "user_id" => ("o.user_id", true, false),
-            "invite_user_id" => ("o.invite_user_id", true, false),
-            "plan_id" => ("o.plan_id", true, false),
-            "type" => ("o.\"type\"", true, false),
-            "period" => ("o.period", false, false),
-            "trade_no" => ("o.trade_no", false, false),
-            "callback_no" => ("o.callback_no", false, false),
-            "total_amount" => ("o.total_amount", true, false),
-            "status" => ("o.status", true, false),
-            "commission_status" => ("o.commission_status", true, false),
-            "commission_balance" => ("o.commission_balance", true, false),
-            "paid_at" => ("o.paid_at", false, true),
-            "created_at" => ("o.created_at", false, true),
-            _ => continue,
+        let Some((col, col_type)) = resolve_order_filter_column(&f.id) else {
+            return Err(AppError::validation(format!(
+                "不支持的订单筛选字段: {}",
+                f.id
+            )));
         };
         qb.push(" AND (");
-        push_dynamic_filter(qb, col, &f.value, is_num, is_ts, false, false);
+        push_dynamic_filter(qb, col, &f.value, col_type);
         qb.push(")");
     }
+    Ok(())
 }
 
-fn push_user_filters(qb: &mut QueryBuilder<Postgres>, filters: &[FilterItem]) {
-    for f in filters {
-        let logic_prefix = if f
-            .logic
-            .as_deref()
-            .is_some_and(|l| l.eq_ignore_ascii_case("or"))
-        {
-            " OR ("
-        } else {
-            " AND ("
-        };
-        if f.id == "invite_user.email" {
-            qb.push(logic_prefix);
-            push_dynamic_filter(qb, "inv.email", &f.value, false, false, false, true);
-            qb.push(")");
-            continue;
+/// Appends user filters wrapped in an outer `AND (...)` group so `OR` clauses can never
+/// escape base predicates such as `WHERE 1=1` or pagination cursors (`WHERE u.id > $1`).
+pub(crate) fn push_user_filters(
+    qb: &mut QueryBuilder<Postgres>,
+    filters: &[FilterItem],
+) -> AppResult<()> {
+    validate_user_filters(filters)?;
+    if filters.is_empty() {
+        return Ok(());
+    }
+    qb.push(" AND (");
+    for (idx, f) in filters.iter().enumerate() {
+        let (col, col_type) = resolve_user_filter_column(&f.id)
+            .ok_or_else(|| AppError::validation(format!("不支持的用户筛选字段: {}", f.id)))?;
+        if idx > 0 {
+            if f.logic
+                .as_deref()
+                .is_some_and(|l| l.eq_ignore_ascii_case("or"))
+            {
+                qb.push(" OR ");
+            } else {
+                qb.push(" AND ");
+            }
         }
-        if f.id == "plan.name" {
-            qb.push(logic_prefix);
-            push_dynamic_filter(qb, "p.name", &f.value, false, false, false, false);
-            qb.push(")");
-            continue;
-        }
-        let (col, is_num, is_ts, is_bool, is_email) = match f.id.as_str() {
-            "id" => ("u.id", true, false, false, false),
-            "email" => ("u.email", false, false, false, true),
-            "uuid" => ("u.uuid", false, false, false, false),
-            "token" => ("u.token", false, false, false, false),
-            "telegram_id" => ("u.telegram_id", true, false, false, false),
-            "invite_user_id" => ("u.invite_user_id", true, false, false, false),
-            "plan_id" => ("u.plan_id", true, false, false, false),
-            "group_id" | "group_ids" => ("u.group_id", true, false, false, false),
-            "balance" => ("u.balance", true, false, false, false),
-            "commission_balance" => ("u.commission_balance", true, false, false, false),
-            "u" => ("u.u", true, false, false, false),
-            "d" => ("u.d", true, false, false, false),
-            "total_used" => ("(u.u + u.d)", true, false, false, false),
-            "transfer_enable" => ("u.transfer_enable", true, false, false, false),
-            "banned" => ("u.banned", false, false, true, false),
-            "is_admin" => ("u.is_admin", false, false, true, false),
-            "is_staff" => ("u.is_staff", false, false, true, false),
-            "online_count" => ("u.online_count", true, false, false, false),
-            "remarks" => ("u.remarks", false, false, false, false),
-            "expired_at" => ("u.expired_at", false, true, false, false),
-            "t" => ("u.t", false, true, false, false),
-            "created_at" => ("u.created_at", false, true, false, false),
-            _ => continue,
-        };
-        qb.push(logic_prefix);
-        push_dynamic_filter(qb, col, &f.value, is_num, is_ts, is_bool, is_email);
+        qb.push("(");
+        push_dynamic_filter(qb, col, &f.value, col_type);
         qb.push(")");
     }
+    qb.push(")");
+    Ok(())
 }
 
 fn push_user_sort(qb: &mut QueryBuilder<Postgres>, sorts: &[SortClause]) {
@@ -268,7 +425,7 @@ fn push_user_sort(qb: &mut QueryBuilder<Postgres>, sorts: &[SortClause]) {
             "balance" => "u.balance",
             "commission_balance" => "u.commission_balance",
             "transfer_enable" => "u.transfer_enable",
-            "total_used" => "(u.u + u.d)",
+            "total_used" => "(u.u::numeric + u.d::numeric)",
             "u" => "u.u",
             "d" => "u.d",
             "expired_at" => "u.expired_at",
@@ -819,6 +976,7 @@ impl AdminStore for PgRedisAdminStore {
                         tags = $12, excludes = $13, ips = $14, host = $15, port = $16,
                         server_port = $17, protocol_settings = $18, custom_outbounds = $19,
                         custom_routes = $20, cert_config = $21, show = $22, enabled = $23,
+                        config_version = config_version + 1,
                         updated_at = NOW()
                     WHERE id = $24
                     "#,
@@ -906,7 +1064,8 @@ impl AdminStore for PgRedisAdminStore {
         enabled: Option<bool>,
     ) -> BoxFuture<'_, AppResult<bool>> {
         Box::pin(async move {
-            let mut qb: QueryBuilder<Postgres> = QueryBuilder::new("UPDATE v2_server SET updated_at = NOW()");
+            let mut qb: QueryBuilder<Postgres> =
+                QueryBuilder::new("UPDATE v2_server SET config_version = config_version + 1, updated_at = NOW()");
             if let Some(s) = show {
                 qb.push(", show = ");
                 qb.push_bind(s);
@@ -1001,7 +1160,7 @@ impl AdminStore for PgRedisAdminStore {
         Box::pin(async move {
             let mut tx = self.db.begin().await?;
             for item in &list {
-                sqlx::query("UPDATE v2_server SET sort = $1, updated_at = NOW() WHERE id = $2")
+                sqlx::query("UPDATE v2_server SET sort = $1, config_version = config_version + 1, updated_at = NOW() WHERE id = $2")
                     .bind(item.order)
                     .bind(item.id)
                     .execute(&mut *tx)
@@ -1032,7 +1191,8 @@ impl AdminStore for PgRedisAdminStore {
     ) -> BoxFuture<'_, AppResult<bool>> {
         let list = ids.to_vec();
         Box::pin(async move {
-            let mut qb: QueryBuilder<Postgres> = QueryBuilder::new("UPDATE v2_server SET updated_at = NOW()");
+            let mut qb: QueryBuilder<Postgres> =
+                QueryBuilder::new("UPDATE v2_server SET config_version = config_version + 1, updated_at = NOW()");
             if let Some(s) = show {
                 qb.push(", show = ");
                 qb.push_bind(s);
@@ -1056,7 +1216,8 @@ impl AdminStore for PgRedisAdminStore {
     fn reset_server_traffic(&self, ids: &[i64]) -> BoxFuture<'_, AppResult<bool>> {
         let list = ids.to_vec();
         Box::pin(async move {
-            let res = sqlx::query("UPDATE v2_server SET u = 0, d = 0, updated_at = NOW() WHERE id = ANY($1)")
+            // Keep `config_version` and `updated_at` untouched when only resetting traffic counters.
+            let res = sqlx::query("UPDATE v2_server SET u = 0, d = 0 WHERE id = ANY($1)")
                 .bind(&list)
                 .execute(&self.db)
                 .await?;
@@ -1186,7 +1347,7 @@ impl AdminStore for PgRedisAdminStore {
     fn drop_machine(&self, id: i64) -> BoxFuture<'_, AppResult<bool>> {
         Box::pin(async move {
             let mut tx = self.db.begin().await?;
-            sqlx::query("UPDATE v2_server SET machine_id = NULL, updated_at = NOW() WHERE machine_id = $1")
+            sqlx::query("UPDATE v2_server SET machine_id = NULL, config_version = config_version + 1, updated_at = NOW() WHERE machine_id = $1")
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
@@ -1523,13 +1684,13 @@ impl AdminStore for PgRedisAdminStore {
 
             let mut count_qb: QueryBuilder<Postgres> =
                 QueryBuilder::new("SELECT COUNT(*)::BIGINT FROM v2_order o WHERE 1=1");
-            push_order_filters(&mut count_qb, &q);
+            push_order_filters(&mut count_qb, &q)?;
             let total: i64 = count_qb.build_query_scalar().fetch_one(&self.db).await?;
 
             let mut data_qb: QueryBuilder<Postgres> = QueryBuilder::new(
                 "SELECT o.*, p.name AS plan_name FROM v2_order o LEFT JOIN v2_plan p ON p.id = o.plan_id WHERE 1=1",
             );
-            push_order_filters(&mut data_qb, &q);
+            push_order_filters(&mut data_qb, &q)?;
 
             let mut sorted = false;
             for s in &q.sort {
@@ -1660,13 +1821,13 @@ impl AdminStore for PgRedisAdminStore {
 
             let mut count_qb: QueryBuilder<Postgres> =
                 QueryBuilder::new(format!("SELECT COUNT(*)::BIGINT {base_from}"));
-            push_user_filters(&mut count_qb, &q.filter);
+            push_user_filters(&mut count_qb, &q.filter)?;
             let total: i64 = count_qb.build_query_scalar().fetch_one(&self.db).await?;
 
             let mut data_qb: QueryBuilder<Postgres> = QueryBuilder::new(format!(
                 "SELECT u.*, p.name AS plan_name, g.name AS group_name, inv.email AS invite_user_email {base_from}"
             ));
-            push_user_filters(&mut data_qb, &q.filter);
+            push_user_filters(&mut data_qb, &q.filter)?;
             push_user_sort(&mut data_qb, &q.sort);
             data_qb.push(" LIMIT ");
             data_qb.push_bind(page_size);
@@ -1678,20 +1839,25 @@ impl AdminStore for PgRedisAdminStore {
         })
     }
 
-    fn list_users_by_scope(
+    fn list_users_by_scope_page(
         &self,
         scope: BulkScope,
         req: &AdminUserBulkScopeRequest,
+        after_id: i64,
+        limit: i64,
     ) -> BoxFuture<'_, AppResult<Vec<UserWithRelations>>> {
         let r = req.clone();
+        let page_limit = limit.clamp(1, 2000);
         Box::pin(async move {
             let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
                 "SELECT u.*, p.name AS plan_name, g.name AS group_name, inv.email AS invite_user_email \
                  FROM v2_user u \
                  LEFT JOIN v2_plan p ON p.id = u.plan_id \
                  LEFT JOIN v2_server_group g ON g.id = u.group_id \
-                 LEFT JOIN v2_user inv ON inv.id = u.invite_user_id WHERE 1=1",
+                 LEFT JOIN v2_user inv ON inv.id = u.invite_user_id \
+                 WHERE u.id > ",
             );
+            qb.push_bind(after_id);
             match scope {
                 BulkScope::Selected => {
                     qb.push(" AND u.id = ANY(");
@@ -1699,17 +1865,51 @@ impl AdminStore for PgRedisAdminStore {
                     qb.push(")");
                 }
                 BulkScope::Filtered => {
-                    push_user_filters(&mut qb, &r.filter);
-                    push_user_sort(&mut qb, &r.sort);
+                    if r.filter.is_empty() {
+                        return Err(AppError::validation(
+                            "filtered scope 需要至少一个有效筛选条件",
+                        ));
+                    }
+                    push_user_filters(&mut qb, &r.filter)?;
                 }
-                BulkScope::All => {
-                    qb.push(" ORDER BY u.id ASC");
-                }
+                BulkScope::All => {}
             }
-            // B4: Bound bulk export / mass-mail row set to prevent OOM on large databases
-            qb.push(" LIMIT 10000");
+            qb.push(" ORDER BY u.id ASC LIMIT ");
+            qb.push_bind(page_limit);
             let rows: Vec<JoinedUserRow> = qb.build_query_as().fetch_all(&self.db).await?;
             Ok(rows.into_iter().map(Into::into).collect())
+        })
+    }
+
+    fn list_users_by_scope(
+        &self,
+        scope: BulkScope,
+        req: &AdminUserBulkScopeRequest,
+    ) -> BoxFuture<'_, AppResult<Vec<UserWithRelations>>> {
+        let r = req.clone();
+        Box::pin(async move {
+            const CHUNK_SIZE: i64 = 1000;
+            let mut last_id: i64 = 0;
+            let mut out = Vec::new();
+            loop {
+                let page = self
+                    .list_users_by_scope_page(scope, &r, last_id, CHUNK_SIZE)
+                    .await?;
+                let page_len = page.len() as i64;
+                if let Some(last) = page.last() {
+                    if last.user.id <= last_id {
+                        return Err(AppError::Internal(anyhow::anyhow!(
+                            "User scope pagination cursor did not advance"
+                        )));
+                    }
+                    last_id = last.user.id;
+                }
+                out.extend(page);
+                if page_len < CHUNK_SIZE {
+                    break;
+                }
+            }
+            Ok(out)
         })
     }
 
@@ -1975,7 +2175,13 @@ impl AdminStore for PgRedisAdminStore {
                         sel.push(")");
                     }
                     BulkScope::Filtered => {
-                        push_user_filters(&mut sel, &r.filter);
+                        if r.filter.is_empty() {
+                            tx.rollback().await?;
+                            return Err(AppError::validation(
+                                "filtered scope 需要至少一个有效筛选条件",
+                            ));
+                        }
+                        push_user_filters(&mut sel, &r.filter)?;
                     }
                     BulkScope::All => {}
                 }
@@ -1989,6 +2195,12 @@ impl AdminStore for PgRedisAdminStore {
                     break;
                 }
                 if let Some(&max_id) = ids.last() {
+                    if max_id <= last_id {
+                        tx.rollback().await?;
+                        return Err(AppError::Internal(anyhow::anyhow!(
+                            "Bulk ban pagination cursor failed to advance (last_id={last_id}, max_id={max_id})"
+                        )));
+                    }
                     last_id = max_id;
                 }
 
@@ -2081,16 +2293,21 @@ impl AdminStore for PgRedisAdminStore {
             macro_rules! push_coupon_filters {
                 ($qb:expr) => {
                     for f in &q.filter {
-                        let (col, is_num) = match f.id.as_str() {
-                            "id" => ("id", true),
-                            "code" => ("code", false),
-                            "name" => ("name", false),
-                            "type" => ("\"type\"", true),
-                            "value" => ("value", true),
-                            _ => continue,
+                        let (col, col_type) = match f.id.as_str() {
+                            "id" => ("id", FilterColType::Numeric),
+                            "code" => ("code", FilterColType::Text),
+                            "name" => ("name", FilterColType::Text),
+                            "type" => ("\"type\"", FilterColType::Numeric),
+                            "value" => ("value", FilterColType::Numeric),
+                            _ => {
+                                return Err(AppError::validation(format!(
+                                    "不支持的优惠券筛选字段: {}",
+                                    f.id
+                                )));
+                            }
                         };
                         $qb.push(" AND (");
-                        push_dynamic_filter($qb, col, &f.value, is_num, false, false, false);
+                        push_dynamic_filter($qb, col, &f.value, col_type);
                         $qb.push(")");
                     }
                 };
@@ -2835,16 +3052,21 @@ impl AdminStore for PgRedisAdminStore {
                         }
                     }
                     for f in &q.filter {
-                        let (col, is_num) = match f.id.as_str() {
-                            "id" => ("tk.id", true),
-                            "subject" => ("tk.subject", false),
-                            "level" => ("tk.level", true),
-                            "status" => ("tk.status", true),
-                            "reply_status" => ("tk.reply_status", true),
-                            _ => continue,
+                        let (col, col_type) = match f.id.as_str() {
+                            "id" => ("tk.id", FilterColType::Numeric),
+                            "subject" => ("tk.subject", FilterColType::Text),
+                            "level" => ("tk.level", FilterColType::Numeric),
+                            "status" => ("tk.status", FilterColType::Numeric),
+                            "reply_status" => ("tk.reply_status", FilterColType::Numeric),
+                            _ => {
+                                return Err(AppError::validation(format!(
+                                    "不支持的工单筛选字段: {}",
+                                    f.id
+                                )));
+                            }
                         };
                         $qb.push(" AND (");
-                        push_dynamic_filter($qb, col, &f.value, is_num, false, false, false);
+                        push_dynamic_filter($qb, col, &f.value, col_type);
                         $qb.push(")");
                     }
                 };
@@ -3282,5 +3504,120 @@ pub fn gift_card_status_name(status: i16) -> &'static str {
         2 => "已过期",
         3 => "已禁用",
         _ => "未知状态",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use sqlx::{Postgres, QueryBuilder};
+
+    use super::*;
+
+    #[test]
+    fn user_filters_wrap_or_expression_inside_outer_parentheses_for_cursor_and_list() {
+        // 1. Bulk ban cursor base: `WHERE u.id > $1` MUST stay conjuncted with `(cond1 OR cond2)`.
+        let filters = vec![
+            FilterItem {
+                id: "email".into(),
+                value: json!("eq:a@example.com"),
+                logic: Some("and".into()),
+            },
+            FilterItem {
+                id: "email".into(),
+                value: json!("eq:b@example.com"),
+                logic: Some("or".into()),
+            },
+        ];
+        let mut qb: QueryBuilder<Postgres> =
+            QueryBuilder::new("SELECT u.id FROM v2_user u WHERE u.id > ");
+        qb.push_bind(500_i64);
+        push_user_filters(&mut qb, &filters).expect("valid user filters");
+        let sql_owned = qb.sql();
+        let sql = sql_owned.as_str();
+        assert!(
+            sql.contains("WHERE u.id > $1 AND (("),
+            "expected outer AND ((...)) around OR filters, got: {sql}"
+        );
+        assert!(
+            sql.contains(") OR (") && sql.ends_with("))"),
+            "expected inner OR enclosed inside outer parentheses, got: {sql}"
+        );
+
+        // 2. Leading OR on `WHERE 1=1` MUST NOT degrade to `WHERE 1=1 OR (...)`.
+        let leading_or = vec![FilterItem {
+            id: "banned".into(),
+            value: json!("eq:1"),
+            logic: Some("or".into()),
+        }];
+        let mut qb2: QueryBuilder<Postgres> = QueryBuilder::new("SELECT u.id FROM v2_user u WHERE 1=1");
+        push_user_filters(&mut qb2, &leading_or).expect("leading OR filter");
+        let sql2_owned = qb2.sql();
+        let sql2 = sql2_owned.as_str();
+        assert!(
+            sql2.contains("WHERE 1=1 AND ((") && !sql2.contains("WHERE 1=1 OR"),
+            "leading OR must still be AND-grouped, got: {sql2}"
+        );
+    }
+
+    #[test]
+    fn user_filters_reject_unknown_fields_and_use_typed_uuid_timestamp_and_numeric_total_used() {
+        let unknown = vec![FilterItem {
+            id: "nonexistent_col".into(),
+            value: json!("eq:1"),
+            logic: None,
+        }];
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new("SELECT 1 FROM v2_user u WHERE 1=1");
+        assert!(
+            push_user_filters(&mut qb, &unknown).is_err(),
+            "unknown filter field must error instead of being silently skipped"
+        );
+
+        let typed_filters = vec![
+            FilterItem {
+                id: "uuid".into(),
+                value: json!(["550e8400-e29b-41d4-a716-446655440000"]),
+                logic: None,
+            },
+            FilterItem {
+                id: "created_at".into(),
+                value: json!([1_700_000_000_i64, "2026-01-01T00:00:00Z"]),
+                logic: None,
+            },
+            FilterItem {
+                id: "total_used".into(),
+                value: json!("gte:1000"),
+                logic: None,
+            },
+        ];
+        let mut qb_typed: QueryBuilder<Postgres> =
+            QueryBuilder::new("SELECT u.id FROM v2_user u WHERE 1=1");
+        push_user_filters(&mut qb_typed, &typed_filters).expect("typed filters");
+        let sql_owned = qb_typed.sql();
+        let sql = sql_owned.as_str();
+        assert!(sql.contains("u.uuid IN ($1)"), "uuid array SQL: {sql}");
+        assert!(
+            sql.contains("u.created_at IN ($2, $3)"),
+            "timestamp array SQL: {sql}"
+        );
+        assert!(
+            sql.contains("(u.u::numeric + u.d::numeric) >= $4"),
+            "total_used must use numeric arithmetic to avoid BIGINT overflow: {sql}"
+        );
+
+        // Invalid UUID array yields false predicate `1=0` instead of binding text against uuid column
+        let bad_uuid = vec![FilterItem {
+            id: "uuid".into(),
+            value: json!(["not-a-uuid"]),
+            logic: None,
+        }];
+        let mut qb_bad: QueryBuilder<Postgres> =
+            QueryBuilder::new("SELECT u.id FROM v2_user u WHERE 1=1");
+        push_user_filters(&mut qb_bad, &bad_uuid).expect("invalid uuid array yields 1=0");
+        assert!(
+            qb_bad.sql().as_str().contains("1=0"),
+            "got: {}",
+            qb_bad.sql().as_str()
+        );
     }
 }

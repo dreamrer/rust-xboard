@@ -391,13 +391,15 @@ impl StatisticalStore for PgStatisticalStore {
                 sqlx::query_as(
                     r#"
                     SELECT
-                        COALESCE(SUM(total_amount) FILTER (WHERE created_at >= $1 AND created_at < $2), 0)::BIGINT,
-                        COALESCE(SUM(total_amount) FILTER (WHERE created_at >= $3 AND created_at < $1), 0)::BIGINT,
-                        COALESCE(SUM(total_amount) FILTER (WHERE created_at >= $4 AND created_at < $2), 0)::BIGINT,
-                        COALESCE(SUM(total_amount) FILTER (WHERE created_at >= $5 AND created_at < $4), 0)::BIGINT,
-                        COALESCE(SUM(total_amount) FILTER (WHERE created_at >= $6 AND created_at < $5), 0)::BIGINT
+                        COALESCE(SUM(total_amount) FILTER (WHERE COALESCE(paid_at, created_at) >= $1 AND COALESCE(paid_at, created_at) < $2), 0)::BIGINT,
+                        COALESCE(SUM(total_amount) FILTER (WHERE COALESCE(paid_at, created_at) >= $3 AND COALESCE(paid_at, created_at) < $1), 0)::BIGINT,
+                        COALESCE(SUM(total_amount) FILTER (WHERE COALESCE(paid_at, created_at) >= $4 AND COALESCE(paid_at, created_at) < $2), 0)::BIGINT,
+                        COALESCE(SUM(total_amount) FILTER (WHERE COALESCE(paid_at, created_at) >= $5 AND COALESCE(paid_at, created_at) < $4), 0)::BIGINT,
+                        COALESCE(SUM(total_amount) FILTER (WHERE COALESCE(paid_at, created_at) >= $6 AND COALESCE(paid_at, created_at) < $5), 0)::BIGINT
                     FROM v2_order
                     WHERE status NOT IN (0, 2)
+                      AND COALESCE(paid_at, created_at) >= $6
+                      AND COALESCE(paid_at, created_at) < $2
                     "#,
                 )
                 .bind(today_start)
@@ -417,6 +419,8 @@ impl StatisticalStore for PgStatisticalStore {
                         COALESCE(SUM(get_amount) FILTER (WHERE created_at >= $3 AND created_at < $1), 0)::BIGINT,
                         COALESCE(SUM(get_amount) FILTER (WHERE created_at >= $4 AND created_at < $3), 0)::BIGINT
                     FROM v2_commission_log
+                    WHERE created_at >= $4
+                      AND created_at < $2
                     "#,
                 )
                 .bind(cur_month_start)
@@ -742,7 +746,8 @@ impl StatisticalStore for PgStatisticalStore {
             let sql = if is_node {
                 r#"
                 WITH cur AS (
-                    SELECT server_id AS id, COALESCE(SUM(u + d), 0)::BIGINT AS val
+                    SELECT server_id AS id,
+                           LEAST(COALESCE(SUM(u::numeric + d::numeric), 0), 9223372036854775807)::BIGINT AS val
                     FROM v2_stat_server
                     WHERE record_at >= $1 AND record_at <= $2
                     GROUP BY server_id
@@ -750,7 +755,8 @@ impl StatisticalStore for PgStatisticalStore {
                     LIMIT $5
                 ),
                 prev AS (
-                    SELECT server_id AS id, COALESCE(SUM(u + d), 0)::BIGINT AS val
+                    SELECT server_id AS id,
+                           LEAST(COALESCE(SUM(u::numeric + d::numeric), 0), 9223372036854775807)::BIGINT AS val
                     FROM v2_stat_server
                     WHERE record_at >= $3 AND record_at < $4
                     GROUP BY server_id
@@ -768,7 +774,8 @@ impl StatisticalStore for PgStatisticalStore {
             } else {
                 r#"
                 WITH cur AS (
-                    SELECT user_id AS id, COALESCE(SUM(u + d), 0)::BIGINT AS val
+                    SELECT user_id AS id,
+                           LEAST(COALESCE(SUM(u::numeric + d::numeric), 0), 9223372036854775807)::BIGINT AS val
                     FROM v2_stat_user
                     WHERE record_at >= $1 AND record_at <= $2
                     GROUP BY user_id
@@ -776,7 +783,8 @@ impl StatisticalStore for PgStatisticalStore {
                     LIMIT $5
                 ),
                 prev AS (
-                    SELECT user_id AS id, COALESCE(SUM(u + d), 0)::BIGINT AS val
+                    SELECT user_id AS id,
+                           LEAST(COALESCE(SUM(u::numeric + d::numeric), 0), 9223372036854775807)::BIGINT AS val
                     FROM v2_stat_user
                     WHERE record_at >= $3 AND record_at < $4
                     GROUP BY user_id
@@ -831,7 +839,9 @@ impl StatisticalStore for PgStatisticalStore {
                 r#"
                 SELECT COUNT(*)::BIGINT, COALESCE(SUM(total_amount), 0)::BIGINT
                 FROM v2_order
-                WHERE paid_at >= $1 AND paid_at < $2 AND status NOT IN (0, 2)
+                WHERE COALESCE(paid_at, created_at) >= $1
+                  AND COALESCE(paid_at, created_at) < $2
+                  AND status NOT IN (0, 2)
                 "#,
             )
             .bind(start_at)
@@ -867,9 +877,9 @@ impl StatisticalStore for PgStatisticalStore {
 
             let transfer_used_total: i64 = sqlx::query_scalar(
                 r#"
-                SELECT COALESCE(SUM(u + d), 0)::BIGINT
+                SELECT LEAST(COALESCE(SUM(u::numeric + d::numeric), 0), 9223372036854775807)::BIGINT
                 FROM v2_stat_server
-                WHERE created_at >= $1 AND created_at < $2
+                WHERE record_at >= $1 AND record_at < $2
                 "#,
             )
             .bind(start_at)

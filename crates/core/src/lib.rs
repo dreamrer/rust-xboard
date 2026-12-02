@@ -17,7 +17,7 @@ use sqlx::PgPool;
 
 use crate::auth::{AuthService, JwtManager, PgAuthRepository};
 use crate::config::EnvConfig;
-use crate::db::{create_pg_pool, run_migrations};
+use crate::db::{create_migration_pg_pool, create_pg_pool, run_migrations};
 use crate::error::AppResult;
 use crate::ops_cli::OpsCliService;
 use crate::payments::PaymentGatewayRegistry;
@@ -81,7 +81,16 @@ pub struct CoreContext {
 impl CoreContext {
     pub async fn bootstrap(config: EnvConfig) -> AppResult<Self> {
         let db = create_pg_pool(&config).await?;
-        run_migrations(&db).await?;
+        if config.run_migrations_on_startup {
+            if let Some(ref migration_url) = config.migration_database_url {
+                let mig_pool = create_migration_pg_pool(migration_url).await?;
+                let mig_res = run_migrations(&mig_pool).await;
+                mig_pool.close().await;
+                mig_res?;
+            } else {
+                run_migrations(&db).await?;
+            }
+        }
 
         // PostgreSQL-first startup: Redis is optional and defaults to disabled.
         // Only connect (best-effort with automatic fallback) when `redis_cache_enable` is enabled in PostgreSQL.
@@ -139,7 +148,8 @@ impl CoreContext {
         );
 
         let devices = DeviceStateService::from_pg_redis(db.clone(), redis.clone());
-        let node_registry = NodeRegistry::new();
+        let node_registry = NodeRegistry::new().with_pg_outbox(db.clone());
+        node_registry.spawn_pg_outbox_listener();
         let server_node = ServerNodeService::from_pg_redis(
             db.clone(),
             redis.clone(),

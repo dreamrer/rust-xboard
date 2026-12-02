@@ -347,6 +347,25 @@ pub trait AdminStore: Send + Sync {
         scope: BulkScope,
         req: &AdminUserBulkScopeRequest,
     ) -> BoxFuture<'_, AppResult<Vec<UserWithRelations>>>;
+    /// Keyset cursor-paginated slice of users matching `scope` (`u.id > after_id ORDER BY u.id ASC LIMIT limit`).
+    fn list_users_by_scope_page(
+        &self,
+        scope: BulkScope,
+        req: &AdminUserBulkScopeRequest,
+        after_id: i64,
+        limit: i64,
+    ) -> BoxFuture<'_, AppResult<Vec<UserWithRelations>>> {
+        let r = req.clone();
+        Box::pin(async move {
+            let mut all = self.list_users_by_scope(scope, &r).await?;
+            all.sort_by_key(|u| u.user.id);
+            Ok(all
+                .into_iter()
+                .filter(|u| u.user.id > after_id)
+                .take(usize::try_from(limit.max(0)).unwrap_or(0))
+                .collect())
+        })
+    }
     fn find_user_by_id(&self, id: i64) -> BoxFuture<'_, AppResult<Option<UserWithRelations>>>;
     fn find_user_by_email(&self, email: &str) -> BoxFuture<'_, AppResult<Option<User>>>;
     /// Batch-checks which normalized emails already exist in `v2_user` (avoids N+1 checks in `generate_users`).

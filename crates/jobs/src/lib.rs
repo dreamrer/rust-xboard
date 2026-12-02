@@ -31,10 +31,10 @@ impl JobRunner {
     pub fn new(ctx: CoreContext) -> Self {
         let metrics = Arc::new(JobMetricsRegistry::new());
         let lock: Arc<dyn DistributedLock> = Arc::new(PgDistributedLock::new(ctx.db.clone()));
-        let store = Arc::new(PgRedisJobMaintenanceStore::new(
-            ctx.db.clone(),
-            ctx.redis.clone(),
-        ));
+        let store = Arc::new(
+            PgRedisJobMaintenanceStore::new(ctx.db.clone(), ctx.redis.clone())
+                .with_traffic_dedup_retention_hours(ctx.config.traffic_dedup_retention_hours),
+        );
         let tasks = Arc::new(ScheduledTasks::new(
             lock,
             store,
@@ -594,8 +594,8 @@ mod tests {
             &self,
             _trade_no: &str,
             _now: DateTime<Utc>,
-            _sys_reset_method: i16,
-        ) -> BoxFuture<'_, AppResult<Option<(Order, User, Plan, bool)>>> {
+            _policy: xboard_core::services::admin_ops::AdminOrderOpenPolicy,
+        ) -> BoxFuture<'_, AppResult<Option<(Order, User, Plan)>>> {
             Box::pin(async { Ok(None) })
         }
 
@@ -1295,5 +1295,126 @@ mod tests {
                 .iter()
                 .any(|(c, t)| *c == 888 && t == "drain-me")
         );
+    }
+
+    #[tokio::test]
+    async fn reminder_cursor_pagination_and_traffic_exceeded_claim_ack_work() {
+        let (tasks, _lock, maint, mail_tx, _tg_tx, _stat, registry, _metrics, _deps) =
+            build_harness();
+        let now = Utc::now();
+
+        // 1. Seed 650 traffic-remind users (> PAGE_SIZE=500) and verify ALL 650 receive reminders
+        //    without starving IDs above the page boundary.
+        {
+            let mut traffic_users = maint.traffic_users.lock().unwrap();
+            traffic_users.clear();
+            for id in 1..=650_i64 {
+                traffic_users.push(RemindUser {
+                    id,
+                    email: format!("u{id}@example.com"),
+                    telegram_id: None,
+                    u: 850,
+                    d: 0,
+                    transfer_enable: 1000,
+                    expired_at: None,
+                });
+            }
+            maint.expiring_users.lock().unwrap().clear();
+        }
+        let summary = tasks.run_send_remind(now).await.unwrap().unwrap();
+        assert_eq!(
+            summary.traffic_emails_sent, 650,
+            "cursor pagination must reach users past single-page boundary"
+        );
+        assert_eq!(mail_tx.sent.lock().unwrap().len(), 650);
+
+        // 2. Traffic-exceeded claim-then-ack delivers WS remove delta cleanly.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        registry.register_node(77, 1, tx);
+        maint.group_servers.lock().unwrap().insert(5, vec![77]);
+        let target_uuid = Uuid::new_v4();
+        maint.exceeded_users.lock().unwrap().push(TrafficExceededUser {
+            id: 909,
+            uuid: target_uuid,
+            group_id: Some(5),
+        });
+        maint.pending_exceeded.lock().unwrap().push(909);
+
+        let removed = tasks.run_check_traffic_exceeded().await.unwrap().unwrap();
+        assert_eq!(removed, 1);
+        let frame: Value = serde_json::from_str(&rx.try_recv().expect("ws delta")).unwrap();
+        assert_eq!(frame["event"], "sync.user.delta");
+        assert_eq!(frame["data"]["action"], "remove");
+        assert_eq!(frame["data"]["users"][0]["id"], 909);
+    }
+
+    #[test]
+    fn pg_job_idle_backoff_and_retry_curves_are_bounded() {
+        use crate::queue::{
+            PG_POLL_INITIAL_MS, PG_POLL_MAX_MS, compute_pg_retry_backoff_secs,
+            next_idle_poll_backoff_ms,
+        };
+
+        let mut poll = PG_POLL_INITIAL_MS;
+        let mut seq = vec![poll];
+        for _ in 0..5 {
+            poll = next_idle_poll_backoff_ms(poll);
+            seq.push(poll);
+        }
+        assert_eq!(seq, vec![500, 1000, 2000, 4000, PG_POLL_MAX_MS, PG_POLL_MAX_MS]);
+
+        assert_eq!(compute_pg_retry_backoff_secs(1), 2.0);
+        assert_eq!(compute_pg_retry_backoff_secs(2), 8.0);
+        assert_eq!(compute_pg_retry_backoff_secs(3), 32.0);
+        assert_eq!(compute_pg_retry_backoff_secs(4), 128.0);
+        assert_eq!(compute_pg_retry_backoff_secs(5), 300.0);
+    }
+
+    #[tokio::test]
+    async fn run_check_traffic_exceeded_drains_multiple_500_user_batches_in_one_tick() {
+        let (tasks, _lock, maint, _mail_tx, _tg_tx, _stat, registry, _metrics, _deps) =
+            build_harness();
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        registry.register_node(88, 1, tx);
+        maint.group_servers.lock().unwrap().insert(9, vec![88]);
+
+        {
+            let mut pending = maint.pending_exceeded.lock().unwrap();
+            let mut exceeded = maint.exceeded_users.lock().unwrap();
+            pending.clear();
+            exceeded.clear();
+            // Seed 1,250 pending users (3 batches: 500 + 500 + 250) with 3 exceeded across batches.
+            for id in 1..=1_250_i64 {
+                pending.push(id);
+                if matches!(id, 10 | 600 | 1_249) {
+                    exceeded.push(TrafficExceededUser {
+                        id,
+                        uuid: Uuid::new_v4(),
+                        group_id: Some(9),
+                    });
+                }
+            }
+        }
+
+        let removed = tasks.run_check_traffic_exceeded().await.unwrap().unwrap();
+        assert_eq!(
+            removed, 3,
+            "all 3 exceeded users spanning 3 consecutive 500-user batches must be drained in one tick"
+        );
+        assert!(
+            maint.pending_exceeded.lock().unwrap().is_empty(),
+            "pending queue must be fully emptied"
+        );
+
+        let mut received_ids = Vec::new();
+        while let Ok(raw) = rx.try_recv() {
+            let frame: Value = serde_json::from_str(&raw).unwrap();
+            for u in frame["data"]["users"].as_array().unwrap() {
+                received_ids.push(u["id"].as_i64().unwrap());
+            }
+        }
+        received_ids.sort_unstable();
+        assert_eq!(received_ids, vec![10, 600, 1_249]);
     }
 }

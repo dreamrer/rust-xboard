@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -10,7 +12,9 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 use xboard_core::auth::NodeAuthQuery;
-use xboard_core::services::node_registry::WS_CHANNEL_CAPACITY;
+use xboard_core::services::node_registry::{
+    WS_CHANNEL_CAPACITY, WS_MAX_PENDING_BYTES, release_ws_pending_bytes,
+};
 use xboard_core::services::server::ServerNodeService;
 
 use crate::state::AppState;
@@ -175,12 +179,33 @@ async fn handle_node_socket(mut socket: WebSocket, state: AppState, initial_quer
 
     let (mut ws_sink, mut ws_stream) = socket.split();
     let (tx, mut rx) = mpsc::channel::<String>(WS_CHANNEL_CAPACITY);
+    let pending_bytes = Arc::new(AtomicUsize::new(0));
     let conn_id = srv_svc.registry().allocate_conn_id();
 
-    // Register session in `NodeRegistry`, clear stale devices, emit `auth.success`, and push full sync
+    // Start the WebSocket writer BEFORE emitting `auth.success` and initial full sync so
+    // multi-node machines stream frames smoothly instead of filling the bounded queue before drain.
+    let writer_pending_bytes = Arc::clone(&pending_bytes);
+    let writer_task = tokio::spawn(async move {
+        while let Some(outbound) = rx.recv().await {
+            let len = outbound.len();
+            let send_res = ws_sink.send(Message::Text(outbound.into())).await;
+            release_ws_pending_bytes(&writer_pending_bytes, len);
+            if send_res.is_err() {
+                break;
+            }
+        }
+        let _ = ws_sink.close().await;
+    });
+
+    // Register session in `NodeRegistry`, clear stale devices, emit `auth.success`, and stream full sync
     match &identity {
         WsSessionIdentity::SingleNode { node_id } => {
-            srv_svc.registry().register_node(*node_id, conn_id, tx.clone());
+            srv_svc.registry().register_node_with_budget(
+                *node_id,
+                conn_id,
+                tx.clone(),
+                Arc::clone(&pending_bytes),
+            );
             let _ = srv_svc
                 .store()
                 .set_cache_json(&format!("node_ws_alive:{node_id}"), &json!(true), 86_400)
@@ -192,19 +217,29 @@ async fn handle_node_socket(mut socket: WebSocket, state: AppState, initial_quer
                 "data": { "node_id": node_id }
             })
             .to_string();
-            let _ = tx.try_send(auth_ok);
-
-            for node in &bound_nodes {
-                let _ = srv_svc.push_full_sync(node).await;
+            let len = auth_ok.len();
+            pending_bytes.fetch_add(len, Ordering::AcqRel);
+            if tx.send(auth_ok).await.is_err() {
+                release_ws_pending_bytes(&pending_bytes, len);
+            } else {
+                for node in &bound_nodes {
+                    if !srv_svc.push_full_sync_async(node).await.unwrap_or(false) {
+                        break;
+                    }
+                }
             }
         }
         WsSessionIdentity::Machine {
             machine_id,
             node_ids,
         } => {
-            srv_svc
-                .registry()
-                .register_machine(*machine_id, node_ids.clone(), conn_id, tx.clone());
+            srv_svc.registry().register_machine_with_budget(
+                *machine_id,
+                node_ids.clone(),
+                conn_id,
+                tx.clone(),
+                Arc::clone(&pending_bytes),
+            );
             let alive_batch: Vec<(String, Value, u64)> = node_ids
                 .iter()
                 .map(|&nid| (format!("node_ws_alive:{nid}"), json!(true), 86_400))
@@ -222,34 +257,40 @@ async fn handle_node_socket(mut socket: WebSocket, state: AppState, initial_quer
                 }
             })
             .to_string();
-            let _ = tx.try_send(auth_ok);
-
-            for node in &bound_nodes {
-                let _ = srv_svc.push_full_sync(node).await;
+            let len = auth_ok.len();
+            pending_bytes.fetch_add(len, Ordering::AcqRel);
+            if tx.send(auth_ok).await.is_err() {
+                release_ws_pending_bytes(&pending_bytes, len);
+            } else {
+                for node in &bound_nodes {
+                    if !srv_svc.push_full_sync_async(node).await.unwrap_or(false) {
+                        break;
+                    }
+                }
             }
         }
     }
 
-    // Writer + periodic 55s server `ping` task
+    // Periodic 55s server `ping` task (respecting the shared pending byte cap)
     let ping_tx = tx.clone();
+    let ping_pending_bytes = Arc::clone(&pending_bytes);
     let ping_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(PING_INTERVAL_SECS));
         interval.tick().await; // skip immediate tick
         loop {
             interval.tick().await;
-            if ping_tx.try_send(r#"{"event":"ping"}"#.to_string()).is_err() {
+            let frame = r#"{"event":"ping"}"#.to_string();
+            let len = frame.len();
+            let cur = ping_pending_bytes.load(Ordering::Acquire);
+            if cur > 0 && cur.saturating_add(len) > WS_MAX_PENDING_BYTES {
+                break;
+            }
+            ping_pending_bytes.fetch_add(len, Ordering::AcqRel);
+            if ping_tx.try_send(frame).is_err() {
+                release_ws_pending_bytes(&ping_pending_bytes, len);
                 break;
             }
         }
-    });
-
-    let writer_task = tokio::spawn(async move {
-        while let Some(outbound) = rx.recv().await {
-            if ws_sink.send(Message::Text(outbound.into())).await.is_err() {
-                break;
-            }
-        }
-        let _ = ws_sink.close().await;
     });
 
     // Inbound event loop (`pong`, `node.status`, `report.devices`, `request.devices`)
@@ -290,14 +331,23 @@ async fn handle_node_socket(mut socket: WebSocket, state: AppState, initial_quer
         }
     }
 
-    // Cleanup on disconnect (`NodeWorker::onClose`)
+    // Cleanup on disconnect (`NodeWorker::onClose`): unregister first so registry releases its `tx`
+    // clone before dropping local `tx` and awaiting `writer_task`.
     ping_task.abort();
+    let removed_machine_nodes = match &identity {
+        WsSessionIdentity::SingleNode { node_id } => {
+            srv_svc.registry().unregister_node(*node_id, conn_id);
+            Vec::new()
+        }
+        WsSessionIdentity::Machine { machine_id, .. } => {
+            srv_svc.registry().unregister_machine(*machine_id, conn_id)
+        }
+    };
     drop(tx);
     let _ = writer_task.await;
 
     match identity {
         WsSessionIdentity::SingleNode { node_id } => {
-            srv_svc.registry().unregister_node(node_id, conn_id);
             if let Ok(affected) = srv_svc.devices().clear_all_node_devices(node_id).await
                 && !affected.is_empty()
             {
@@ -311,9 +361,8 @@ async fn handle_node_socket(mut socket: WebSocket, state: AppState, initial_quer
             debug!(node_id, "Node WebSocket disconnected");
         }
         WsSessionIdentity::Machine { machine_id, .. } => {
-            let removed = srv_svc.registry().unregister_machine(machine_id, conn_id);
             let mut affected_nodes = Vec::new();
-            for nid in removed {
+            for nid in removed_machine_nodes {
                 if let Ok(affected) = srv_svc.devices().clear_all_node_devices(nid).await
                     && !affected.is_empty()
                 {
@@ -381,18 +430,12 @@ async fn dispatch_ws_node_event(
                 }
             }
 
-            if srv_svc
-                .devices()
-                .apply_node_device_snapshot(node_id, &reported)
+            if let Ok(node_groups) = srv_svc
+                .process_ws_device_snapshot(node_id, &reported)
                 .await
-                .is_ok()
+                && !node_groups.is_empty()
             {
-                let srv_clone = srv_svc.clone();
-                tokio::spawn(async move {
-                    let _ = srv_clone
-                        .broadcast_device_sync_for_node_ids(&[node_id])
-                        .await;
-                });
+                srv_svc.schedule_device_sync_broadcast(&node_groups);
             }
         }
         "request.devices" => {

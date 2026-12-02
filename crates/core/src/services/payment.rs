@@ -13,12 +13,25 @@ use crate::error::{AppError, AppResult};
 use crate::models::Payment;
 use crate::payments::{
     NotifyOutcome, NotifyRequest, PaymentContext, PaymentFormField, PaymentGatewayRegistry,
-    PaymentMethodDescriptor, PaymentPayResult,
+    PaymentMethodDescriptor, PaymentPayResult, VerifiedNotify,
 };
 use crate::security::validate_public_http_url;
 use crate::settings::SettingService;
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Verified payment callback outcome enriched with the database `payment.id`
+/// that passed signature verification (`C2` channel-binding enforcement).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaymentNotifyOutcome {
+    Verified {
+        payment_id: i64,
+        notify: VerifiedNotify,
+    },
+    Ignored {
+        custom_result: String,
+    },
+}
 
 /// Public payment method item returned by `GET /api/v1/user/order/getPaymentMethod`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -321,12 +334,14 @@ impl PaymentService {
     /// 1. Payment row exists by `uuid`
     /// 2. `method` matches configured `payment.payment` (prevents driver spoofing)
     /// 3. `payment.enable == true`
+    ///
+    /// Preserves the verified `payment.id` so downstream order settlement validates channel identity.
     pub async fn verify_notify(
         &self,
         method: &str,
         uuid: &str,
         req: &NotifyRequest,
-    ) -> AppResult<NotifyOutcome> {
+    ) -> AppResult<PaymentNotifyOutcome> {
         let payment = self
             .store
             .find_payment_by_uuid(uuid)
@@ -345,6 +360,14 @@ impl PaymentService {
             .resolve(&payment.payment)
             .ok_or_else(|| AppError::business(400, 400, "payment method is unavailable"))?;
 
-        gw.verify_notify(req, &payment.config.0).await
+        match gw.verify_notify(req, &payment.config.0).await? {
+            NotifyOutcome::Verified(notify) => Ok(PaymentNotifyOutcome::Verified {
+                payment_id: payment.id,
+                notify,
+            }),
+            NotifyOutcome::Ignored { custom_result } => {
+                Ok(PaymentNotifyOutcome::Ignored { custom_result })
+            }
+        }
     }
 }

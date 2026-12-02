@@ -8,8 +8,9 @@ use axum::http::header::CONTENT_TYPE;
 use axum::response::{IntoResponse, Response};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
-use xboard_core::payments::{NotifyOutcome, NotifyRequest};
+use xboard_core::payments::NotifyRequest;
 use xboard_core::services::guest::{GuestCommConfig, PublicPlanDto};
+use xboard_core::services::payment::PaymentNotifyOutcome;
 use xboard_core::services::telegram::{TelegramWebhookQuery, TelegramWebhookUpdate};
 
 use crate::response::{ApiEnvelope, ApiResult};
@@ -87,14 +88,18 @@ async fn handle_payment_notify(
         .await?;
 
     match outcome {
-        NotifyOutcome::Ignored { custom_result } => Ok(custom_result.into_response()),
-        NotifyOutcome::Verified(verified) => {
+        PaymentNotifyOutcome::Ignored { custom_result } => Ok(custom_result.into_response()),
+        PaymentNotifyOutcome::Verified {
+            payment_id,
+            notify: verified,
+        } => {
             let paid_outcome = state
                 .order_service()?
                 .mark_paid_and_open_verified(
                     &verified.trade_no,
                     &verified.callback_no,
                     verified.paid_amount_cents,
+                    payment_id,
                 )
                 .await?;
             if matches!(

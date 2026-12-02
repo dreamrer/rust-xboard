@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lettre::message::{Mailbox, header::ContentType};
+use lettre::transport::smtp::PoolConfig;
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use moka::future::Cache;
@@ -176,14 +177,93 @@ pub trait MailTransport: Send + Sync {
     ) -> BoxFuture<'a, Result<(), String>>;
 }
 
-/// Dynamic SMTP transport powered by `lettre` + `rustls`, reading live SMTP settings from `SettingService`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SmtpTransportKey {
+    host: String,
+    port: u16,
+    encryption: String,
+    username: String,
+    password: String,
+    allow_insecure: bool,
+}
+
+/// Dynamic pooled SMTP transport powered by `lettre` + `rustls`, reading live SMTP settings from
+/// `SettingService` and reusing a pooled `AsyncSmtpTransport` until configuration changes.
 pub struct LettreMailTransport {
     settings: SettingService,
+    cached: tokio::sync::RwLock<Option<(SmtpTransportKey, AsyncSmtpTransport<Tokio1Executor>)>>,
 }
 
 impl LettreMailTransport {
     pub fn new(settings: SettingService) -> Self {
-        Self { settings }
+        Self {
+            settings,
+            cached: tokio::sync::RwLock::new(None),
+        }
+    }
+
+    fn build_pooled_transport(
+        key: &SmtpTransportKey,
+    ) -> Result<AsyncSmtpTransport<Tokio1Executor>, String> {
+        // L26: Strictly require TLS or STARTTLS unless `email_encryption == "none"` AND `ALLOW_INSECURE_SMTP=true`
+        let mut builder = match key.encryption.as_str() {
+            "ssl" | "tls" | "smtps" | "" => {
+                AsyncSmtpTransport::<Tokio1Executor>::relay(&key.host)
+                    .map_err(|_| "SMTP TLS relay configuration error".to_string())?
+                    .port(key.port)
+            }
+            "starttls" => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&key.host)
+                .map_err(|_| "SMTP STARTTLS relay configuration error".to_string())?
+                .port(key.port),
+            "none" if key.allow_insecure => {
+                AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&key.host).port(key.port)
+            }
+            _ => {
+                return Err(
+                    "Plain unencrypted SMTP is disabled; configure TLS or STARTTLS".to_string(),
+                );
+            }
+        };
+
+        if !key.username.is_empty() {
+            builder = builder.credentials(Credentials::new(
+                key.username.clone(),
+                key.password.clone(),
+            ));
+        }
+
+        let pool_cfg = PoolConfig::new()
+            .max_size(8)
+            .idle_timeout(Duration::from_secs(60));
+        Ok(builder
+            .pool_config(pool_cfg)
+            .timeout(Some(Duration::from_secs(15)))
+            .build())
+    }
+
+    async fn get_or_build_transport(
+        &self,
+        key: SmtpTransportKey,
+    ) -> Result<AsyncSmtpTransport<Tokio1Executor>, String> {
+        {
+            let guard = self.cached.read().await;
+            if let Some((cached_key, cached_transport)) = guard.as_ref()
+                && *cached_key == key
+            {
+                return Ok(cached_transport.clone());
+            }
+        }
+
+        let mut guard = self.cached.write().await;
+        if let Some((cached_key, cached_transport)) = guard.as_ref()
+            && *cached_key == key
+        {
+            return Ok(cached_transport.clone());
+        }
+
+        let transport = Self::build_pooled_transport(&key)?;
+        *guard = Some((key, transport.clone()));
+        Ok(transport)
     }
 }
 
@@ -274,32 +354,15 @@ impl MailTransport for LettreMailTransport {
                 .body(html_body.to_string())
                 .map_err(|_| "Failed to construct email message".to_string())?;
 
-            // L26: Strictly require TLS or STARTTLS unless `email_encryption == "none"` AND `ALLOW_INSECURE_SMTP=true`
-            let mut builder = match encryption.trim().to_ascii_lowercase().as_str() {
-                "ssl" | "tls" | "smtps" | "" => {
-                    AsyncSmtpTransport::<Tokio1Executor>::relay(trimmed_host)
-                        .map_err(|_| "SMTP TLS relay configuration error".to_string())?
-                        .port(port_u16)
-                }
-                "starttls" => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(trimmed_host)
-                    .map_err(|_| "SMTP STARTTLS relay configuration error".to_string())?
-                    .port(port_u16),
-                "none" if allow_insecure_smtp => {
-                    AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(trimmed_host)
-                        .port(port_u16)
-                }
-                _ => {
-                    return Err(
-                        "Plain unencrypted SMTP is disabled; configure TLS or STARTTLS".to_string(),
-                    );
-                }
+            let key = SmtpTransportKey {
+                host: trimmed_host.to_string(),
+                port: port_u16,
+                encryption: encryption.trim().to_ascii_lowercase(),
+                username,
+                password,
+                allow_insecure: allow_insecure_smtp,
             };
-
-            if !username.is_empty() {
-                builder = builder.credentials(Credentials::new(username, password));
-            }
-
-            let mailer = builder.build();
+            let mailer = self.get_or_build_transport(key).await?;
             mailer
                 .send(message)
                 .await

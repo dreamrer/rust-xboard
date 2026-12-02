@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use axum::Json;
 use axum::Router;
@@ -9,43 +9,39 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde::Deserialize;
-use serde::Serialize;
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 use xboard_core::auth::AuthenticatedNode;
 use xboard_core::error::AppError;
-use xboard_core::services::server::{MachineStatusReport, NodeMergedReport, NodeStatusReport};
+use xboard_core::services::server::{
+    CachedJsonPayload, MachineStatusReport, NodeMergedReport, NodeStatusReport,
+};
 
 use crate::extractors::{FlexibleBody, NodeAuthV1, NodeAuthV2};
 use crate::response::{ApiEnvelope, ApiError, ApiResult};
 use crate::state::AppState;
 
-/// Serializes `payload` to JSON, computes its lowercase SHA-1 digest (`sha1(json_encode($response))`),
-/// and returns `304 Not Modified` when `If-None-Match` contains the hash, or `200 OK` with `ETag: "<sha1>"`.
-fn json_with_sha1_etag<T: Serialize>(headers: &HeaderMap, payload: &T) -> ApiResult<Response> {
-    let bytes = serde_json::to_vec(payload)
-        .map_err(|err| ApiError(AppError::Internal(anyhow::anyhow!("JSON encode error: {err}"))))?;
-
-    let sha1_hex = hex::encode(Sha1::digest(&bytes));
-    let quoted_etag = format!("\"{sha1_hex}\"");
+/// Emits a `304 Not Modified` or `200 OK` response from a pre-serialized JSON + SHA-1 ETag entry.
+fn cached_json_with_sha1_etag(headers: &HeaderMap, payload: &CachedJsonPayload) -> Response {
+    let quoted_etag = format!("\"{}\"", payload.sha1_hex);
     let etag_header = HeaderValue::from_str(&quoted_etag)
         .unwrap_or_else(|_| HeaderValue::from_static("\"\""));
 
     if let Some(if_none_match) = headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok())
-        && if_none_match.contains(&sha1_hex)
+        && if_none_match.contains(&payload.sha1_hex)
     {
-        return Ok((StatusCode::NOT_MODIFIED, [(ETAG, etag_header)]).into_response());
+        return (StatusCode::NOT_MODIFIED, [(ETAG, etag_header)]).into_response();
     }
 
-    Ok((
+    (
         StatusCode::OK,
         [
             (CONTENT_TYPE, HeaderValue::from_static("application/json")),
             (ETAG, etag_header),
         ],
-        bytes,
+        payload.bytes.clone(),
     )
-        .into_response())
+        .into_response()
 }
 
 // =============================================================================
@@ -58,11 +54,11 @@ async fn handle_uniproxy_config(
     headers: &HeaderMap,
 ) -> ApiResult<Response> {
     let node = auth_node.require_node()?;
-    let cfg = state
+    let cached = state
         .server_node_service()?
-        .build_http_node_config(node)
+        .get_cached_http_node_config_json(node)
         .await?;
-    json_with_sha1_etag(headers, &cfg)
+    Ok(cached_json_with_sha1_etag(headers, &cached))
 }
 
 async fn handle_uniproxy_user(
@@ -72,15 +68,37 @@ async fn handle_uniproxy_user(
 ) -> ApiResult<Response> {
     let node = auth_node.require_node()?;
     let svc = state.server_node_service()?;
+    let cached = svc.get_cached_available_users_json(node).await?;
     svc.touch_node(node).await?;
-    let users = svc.get_available_users(node).await?;
-    let body = json!({ "users": users });
-    json_with_sha1_etag(headers, &body)
+    Ok(cached_json_with_sha1_etag(headers, &cached))
+}
+
+fn extract_traffic_batch_id(headers: &HeaderMap, payload_batch_id: Option<&str>) -> Option<String> {
+    if let Some(raw) = payload_batch_id
+        && let Some(norm) = xboard_core::services::server::normalize_traffic_batch_id(Some(raw))
+    {
+        return Some(norm);
+    }
+    for name in [
+        "idempotency-key",
+        "x-batch-id",
+        "x-idempotency-key",
+        "x-request-id",
+    ] {
+        if let Some(val) = headers.get(name).and_then(|v| v.to_str().ok())
+            && let Some(norm) =
+                xboard_core::services::server::normalize_traffic_batch_id(Some(val))
+        {
+            return Some(norm);
+        }
+    }
+    None
 }
 
 async fn handle_uniproxy_push(
     state: &AppState,
     auth_node: &AuthenticatedNode,
+    headers: &HeaderMap,
     raw_body: Bytes,
 ) -> ApiResult<Json<ApiEnvelope<bool>>> {
     let node = auth_node.require_node()?;
@@ -90,8 +108,19 @@ async fn handle_uniproxy_push(
         return Err(ApiError(AppError::validation("Invalid data format")));
     };
 
-    let map: HashMap<String, Value> = obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    state.server_node_service()?.process_traffic(node, &map).await?;
+    let typed = obj.iter().filter_map(|(k, v)| {
+        let uid = k.trim().parse::<i64>().ok()?;
+        let arr = v.as_array()?;
+        if arr.len() != 2 {
+            return None;
+        }
+        Some((uid, arr[0].as_i64()?, arr[1].as_i64()?))
+    });
+    let batch_id = extract_traffic_batch_id(headers, None);
+    let _ = state
+        .server_node_service()?
+        .process_traffic_typed(node, typed, obj.len(), batch_id.as_deref())
+        .await?;
     Ok(ApiEnvelope::success(true))
 }
 
@@ -167,9 +196,10 @@ async fn v1_user(
 async fn v1_push(
     State(state): State<AppState>,
     NodeAuthV1(node): NodeAuthV1,
+    headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Json<ApiEnvelope<bool>>> {
-    handle_uniproxy_push(&state, &node, body).await
+    handle_uniproxy_push(&state, &node, &headers, body).await
 }
 
 async fn v1_alivelist(
@@ -251,16 +281,20 @@ async fn v1_ss_tidalab_user(
 async fn v1_tidalab_submit(
     State(state): State<AppState>,
     NodeAuthV1(auth_node): NodeAuthV1,
+    headers: HeaderMap,
     FlexibleBody(items): FlexibleBody<Vec<TidalabTrafficItem>>,
 ) -> ApiResult<Response> {
     let node = auth_node.require_node()?;
-    let mut formatted = HashMap::with_capacity(items.len());
-    for item in items {
-        formatted.insert(item.user_id.to_string(), json!([item.u, item.d]));
-    }
-    state
+    let count = items.len();
+    let batch_id = extract_traffic_batch_id(&headers, None);
+    let _ = state
         .server_node_service()?
-        .process_traffic(node, &formatted)
+        .process_traffic_typed(
+            node,
+            items.into_iter().map(|item| (item.user_id, item.u, item.d)),
+            count,
+            batch_id.as_deref(),
+        )
         .await?;
     Ok(Json(json!({ "ret": 1, "msg": "ok" })).into_response())
 }
@@ -393,6 +427,7 @@ async fn v2_handshake(
 async fn v2_report(
     State(state): State<AppState>,
     NodeAuthV2(auth_node): NodeAuthV2,
+    headers: HeaderMap,
     FlexibleBody(payload): FlexibleBody<NodeMergedReport>,
 ) -> ApiResult<Response> {
     let node = auth_node.require_node()?;
@@ -402,11 +437,14 @@ async fn v2_report(
     if let Some(ref traffic) = payload.traffic
         && !traffic.is_empty()
     {
-        let raw_map: HashMap<String, Value> = traffic
-            .iter()
-            .map(|(uid, pair)| (uid.clone(), json!(pair)))
-            .collect();
-        svc.process_traffic(node, &raw_map).await?;
+        let typed = traffic.iter().filter_map(|(uid_str, pair)| {
+            let uid = uid_str.trim().parse::<i64>().ok()?;
+            Some((uid, pair[0], pair[1]))
+        });
+        let batch_id = extract_traffic_batch_id(&headers, payload.batch_id.as_deref());
+        let _ = svc
+            .process_traffic_typed(node, typed, traffic.len(), batch_id.as_deref())
+            .await?;
     }
 
     if let Some(ref alive) = payload.alive
@@ -453,9 +491,10 @@ async fn v2_user(
 async fn v2_push(
     State(state): State<AppState>,
     NodeAuthV2(node): NodeAuthV2,
+    headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Json<ApiEnvelope<bool>>> {
-    handle_uniproxy_push(&state, &node, body).await
+    handle_uniproxy_push(&state, &node, &headers, body).await
 }
 
 async fn v2_alivelist(

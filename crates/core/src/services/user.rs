@@ -753,22 +753,13 @@ impl UserCenterStore for PgRedisUserCenterStore {
 
     fn get_user_dashboard_stat(&self, user_id: i64) -> BoxFuture<'_, AppResult<[i64; 3]>> {
         Box::pin(async move {
-            let pending_orders: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*)::bigint FROM v2_order WHERE user_id = $1 AND status = 0",
-            )
-            .bind(user_id)
-            .fetch_one(&self.db)
-            .await?;
-
-            let open_tickets: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*)::bigint FROM v2_ticket WHERE user_id = $1 AND status = 0",
-            )
-            .bind(user_id)
-            .fetch_one(&self.db)
-            .await?;
-
-            let invited_users: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*)::bigint FROM v2_user WHERE invite_user_id = $1",
+            let (pending_orders, open_tickets, invited_users): (i64, i64, i64) = sqlx::query_as(
+                r#"
+                SELECT
+                    (SELECT COUNT(*)::bigint FROM v2_order WHERE user_id = $1 AND status = 0),
+                    (SELECT COUNT(*)::bigint FROM v2_ticket WHERE user_id = $1 AND status = 0),
+                    (SELECT COUNT(*)::bigint FROM v2_user WHERE invite_user_id = $1)
+                "#,
             )
             .bind(user_id)
             .fetch_one(&self.db)
@@ -971,7 +962,7 @@ impl UserCenterStore for PgRedisUserCenterStore {
                 SELECT * FROM v2_server
                 WHERE show = TRUE
                   AND (group_ids @> $1::jsonb OR group_ids @> $2::jsonb)
-                  AND (transfer_enable IS NULL OR transfer_enable = 0 OR (u + d) < transfer_enable)
+                  AND (transfer_enable IS NULL OR transfer_enable = 0 OR (u::numeric + d::numeric) < transfer_enable::numeric)
                 ORDER BY sort ASC NULLS LAST, id ASC
                 "#,
             )
@@ -1551,13 +1542,14 @@ impl UserCenterService {
                 let last_check_at = cached_checks.get(idx).copied().flatten();
 
                 let is_online = u8::from(last_check_at.is_some_and(|ts| now_ts - 300 <= ts));
+                let rate_bps = resolve_effective_rate_bps(&srv, now);
                 let cache_key = format!(
-                    "{}-{}-{}-{is_online}",
+                    "{}-{}-v{}-{}-{rate_bps}-{is_online}",
                     srv.server_type,
                     srv.id,
+                    srv.config_version.max(1),
                     srv.updated_at.timestamp()
                 );
-                let rate_bps = resolve_effective_rate_bps(&srv, now);
 
                 nodes.push(UserNodeDto {
                     id: srv.id,

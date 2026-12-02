@@ -134,7 +134,11 @@ fn build_vmess(uuid: &str, node: &NodeConfig) -> String {
             if let Some(sn) = json_str(s, "/network_settings/serviceName") {
                 q.push(("path", sn.to_string()));
             }
-            let host = json_str(s, "/tls_settings/server_name").unwrap_or(&node.host);
+            let host = if json_bool(s, "/tls") {
+                json_str(s, "/tls_settings/server_name").unwrap_or(&node.host)
+            } else {
+                &node.host
+            };
             q.push(("host", host.to_string()));
         }
         Some("httpupgrade") => {
@@ -270,7 +274,11 @@ fn build_vless(uuid: &str, node: &NodeConfig) -> String {
             if let Some(sn) = json_str(s, "/network_settings/serviceName") {
                 q.push(("path", sn.to_string()));
             }
-            let host = json_str(s, "/tls_settings/server_name").unwrap_or(&node.host);
+            let host = match json_i64(s, "/tls").unwrap_or(0) {
+                2 => json_str(s, "/reality_settings/server_name").unwrap_or(&node.host),
+                1 => json_str(s, "/tls_settings/server_name").unwrap_or(&node.host),
+                _ => &node.host,
+            };
             q.push(("host", host.to_string()));
         }
         Some("kcp") => {

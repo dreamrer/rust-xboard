@@ -16,9 +16,10 @@ use crate::redis_pool::RuntimeRedisCache;
 use crate::services::mail::{MailService, SendMailRequest};
 use crate::services::random_hex_32;
 use crate::services::telegram::TelegramTicketReplier;
-use crate::services::traffic_reset_admin::{
-    SOURCE_ORDER, TrafficResetService, calculate_next_reset_at, days_in_month,
+use crate::services::traffic_reset::{
+    SOURCE_ORDER, calculate_next_reset_time, reset_user_traffic_in_tx,
 };
+use crate::services::traffic_reset_admin::{TrafficResetService, days_in_month};
 use crate::settings::SettingService;
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -126,6 +127,14 @@ pub struct CommissionPayoutEntry {
     pub amount_cents: i64,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct AdminOrderOpenPolicy {
+    pub system_reset_method: i16,
+    pub new_order_event_id: i64,
+    pub renew_order_event_id: i64,
+    pub change_order_event_id: i64,
+}
+
 pub trait AdminOpsStore: Send + Sync {
     // --- Orders & Commissions ---
     fn find_order_by_trade_no(&self, trade_no: &str) -> BoxFuture<'_, AppResult<Option<Order>>>;
@@ -163,8 +172,8 @@ pub trait AdminOpsStore: Send + Sync {
         &self,
         trade_no: &str,
         now: DateTime<Utc>,
-        sys_reset_method: i16,
-    ) -> BoxFuture<'_, AppResult<Option<(Order, User, Plan, bool)>>>;
+        policy: AdminOrderOpenPolicy,
+    ) -> BoxFuture<'_, AppResult<Option<(Order, User, Plan)>>>;
 
     fn cancel_order_tx(&self, trade_no: &str) -> BoxFuture<'_, AppResult<bool>>;
     fn list_open_or_pending_orders(&self, limit: i64) -> BoxFuture<'_, AppResult<Vec<Order>>>;
@@ -340,7 +349,7 @@ impl AdminOpsStore for PgRedisAdminOpsStore {
         paid_at: DateTime<Utc>,
     ) -> BoxFuture<'_, AppResult<Option<Order>>> {
         let tno = trade_no.to_string();
-        let cb = callback_no.to_string();
+        let cb = callback_no.trim().to_string();
         Box::pin(async move {
             let mut tx = self.db.begin().await?;
             let order: Option<Order> =
@@ -378,11 +387,32 @@ impl AdminOpsStore for PgRedisAdminOpsStore {
         &self,
         trade_no: &str,
         now: DateTime<Utc>,
-        sys_reset_method: i16,
-    ) -> BoxFuture<'_, AppResult<Option<(Order, User, Plan, bool)>>> {
+        policy: AdminOrderOpenPolicy,
+    ) -> BoxFuture<'_, AppResult<Option<(Order, User, Plan)>>> {
         let tno = trade_no.to_string();
         Box::pin(async move {
             let mut tx = self.db.begin().await?;
+
+            // Read plan_id first so row locks follow strict global order:
+            // `v2_plan -> v2_order -> v2_user` (matching `PgOrderStore`).
+            let Some(target_plan_id): Option<i64> = sqlx::query_scalar(
+                "SELECT plan_id FROM v2_order WHERE trade_no = $1 AND status = $2",
+            )
+            .bind(&tno)
+            .bind(Order::STATUS_PROCESSING)
+            .fetch_optional(&mut *tx)
+            .await?
+            else {
+                tx.rollback().await?;
+                return Ok(None);
+            };
+
+            let plan: Plan = sqlx::query_as("SELECT * FROM v2_plan WHERE id = $1 FOR UPDATE")
+                .bind(target_plan_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| AppError::business(400, 400202, "订阅不存在"))?;
+
             let order: Option<Order> = sqlx::query_as(
                 "SELECT * FROM v2_order WHERE trade_no = $1 AND status = $2 FOR UPDATE",
             )
@@ -396,18 +426,39 @@ impl AdminOpsStore for PgRedisAdminOpsStore {
                 return Ok(None);
             };
 
-            let plan: Plan = sqlx::query_as("SELECT * FROM v2_plan WHERE id = $1")
-                .bind(order.plan_id)
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or_else(|| AppError::business(400, 400202, "订阅不存在"))?;
-
             let mut user: User =
                 sqlx::query_as("SELECT * FROM v2_user WHERE id = $1 FOR UPDATE")
                     .bind(order.user_id)
                     .fetch_optional(&mut *tx)
                     .await?
                     .ok_or_else(|| AppError::NotFound("用户不存在".to_string()))?;
+
+            // Re-verify plan capacity limit before activating a non-renewal / non-reset order
+            // for a user not already holding this plan.
+            if let Some(cap) = plan.capacity_limit
+                && order.order_type != Order::TYPE_RENEWAL
+                && order.order_type != Order::TYPE_RESET_TRAFFIC
+                && user.plan_id != Some(plan.id)
+            {
+                let active_excluding_self: i64 = sqlx::query_scalar(
+                    r#"
+                    SELECT COUNT(*)::bigint
+                    FROM v2_user
+                    WHERE plan_id = $1
+                      AND id <> $2
+                      AND (expired_at IS NULL OR expired_at >= $3)
+                    "#,
+                )
+                .bind(plan.id)
+                .bind(user.id)
+                .bind(now)
+                .fetch_one(&mut *tx)
+                .await?;
+                if active_excluding_self >= i64::from(cap) {
+                    tx.rollback().await?;
+                    return Err(AppError::business(400, 400, "当前套餐已售罄"));
+                }
+            }
 
             if let Some(credit) = order.surplus_credit
                 && credit > 0
@@ -428,25 +479,39 @@ impl AdminOpsStore for PgRedisAdminOpsStore {
             let period = PlanPeriod::parse_flexible(&order.period)
                 .ok_or_else(|| AppError::validation("无效的套餐周期"))?;
 
-            let mut needs_traffic_reset = false;
             match period {
                 PlanPeriod::Onetime => {
-                    needs_traffic_reset = true;
+                    reset_user_traffic_in_tx(
+                        &mut tx,
+                        &mut user,
+                        Some(&plan),
+                        policy.system_reset_method,
+                        SOURCE_ORDER,
+                        now,
+                    )
+                    .await?;
                     user.transfer_enable =
                         crate::services::guest::plan_transfer_to_bytes(plan.transfer_enable);
                     user.plan_id = Some(plan.id);
                     user.group_id = plan.group_id;
                     user.expired_at = None;
+                    user.next_reset_at = None;
                 }
                 PlanPeriod::ResetTraffic => {
-                    needs_traffic_reset = true;
+                    reset_user_traffic_in_tx(
+                        &mut tx,
+                        &mut user,
+                        Some(&plan),
+                        policy.system_reset_method,
+                        SOURCE_ORDER,
+                        now,
+                    )
+                    .await?;
                 }
                 recurring => {
+                    let was_lifetime = user.expired_at.is_none();
                     if order.order_type == Order::TYPE_UPGRADE {
                         user.expired_at = Some(now);
-                    }
-                    if user.expired_at.is_none() || order.order_type == Order::TYPE_NEW_PURCHASE {
-                        needs_traffic_reset = true;
                     }
                     let base = match user.expired_at {
                         Some(exp) if exp > now => exp,
@@ -459,50 +524,87 @@ impl AdminOpsStore for PgRedisAdminOpsStore {
                     user.plan_id = Some(plan.id);
                     user.group_id = plan.group_id;
                     user.expired_at = Some(add_calendar_months(base, months));
+
+                    let event_id = match order.order_type {
+                        Order::TYPE_NEW_PURCHASE => policy.new_order_event_id,
+                        Order::TYPE_RENEWAL => policy.renew_order_event_id,
+                        Order::TYPE_UPGRADE => policy.change_order_event_id,
+                        _ => 0,
+                    };
+                    if was_lifetime
+                        || order.order_type == Order::TYPE_NEW_PURCHASE
+                        || event_id == 1
+                    {
+                        reset_user_traffic_in_tx(
+                            &mut tx,
+                            &mut user,
+                            Some(&plan),
+                            policy.system_reset_method,
+                            SOURCE_ORDER,
+                            now,
+                        )
+                        .await?;
+                    } else {
+                        user.next_reset_at = calculate_next_reset_time(
+                            &user,
+                            Some(&plan),
+                            policy.system_reset_method,
+                            now,
+                        );
+                    }
                 }
             }
 
             user.speed_limit = plan.speed_limit;
             user.device_limit = plan.device_limit;
-            let next_reset_at = calculate_next_reset_at(
-                plan.reset_traffic_method,
-                sys_reset_method,
-                user.expired_at,
-                now,
-            );
 
             let updated_user: User = sqlx::query_as(
                 r#"
                 UPDATE v2_user
-                SET balance = $1, transfer_enable = $2, plan_id = $3, group_id = $4,
-                    expired_at = $5, speed_limit = $6, device_limit = $7, next_reset_at = $8,
+                SET balance = $1,
+                    u = $2,
+                    d = $3,
+                    transfer_enable = $4,
+                    plan_id = $5,
+                    group_id = $6,
+                    expired_at = $7,
+                    speed_limit = $8,
+                    device_limit = $9,
+                    next_reset_at = $10,
+                    last_reset_at = $11,
+                    reset_count = $12,
                     updated_at = NOW()
-                WHERE id = $9
+                WHERE id = $13
                 RETURNING *
                 "#,
             )
             .bind(user.balance)
+            .bind(user.u)
+            .bind(user.d)
             .bind(user.transfer_enable)
             .bind(user.plan_id)
             .bind(user.group_id)
             .bind(user.expired_at)
             .bind(user.speed_limit)
             .bind(user.device_limit)
-            .bind(next_reset_at)
+            .bind(user.next_reset_at)
+            .bind(user.last_reset_at)
+            .bind(user.reset_count)
             .bind(user.id)
             .fetch_one(&mut *tx)
             .await?;
 
             let completed_order: Order = sqlx::query_as(
-                "UPDATE v2_order SET status = $1, updated_at = NOW() WHERE id = $2 RETURNING *",
+                "UPDATE v2_order SET status = $1, updated_at = NOW() WHERE id = $2 AND status = $3 RETURNING *",
             )
             .bind(Order::STATUS_COMPLETED)
             .bind(order.id)
+            .bind(Order::STATUS_PROCESSING)
             .fetch_one(&mut *tx)
             .await?;
 
             tx.commit().await?;
-            Ok(Some((completed_order, updated_user, plan, needs_traffic_reset)))
+            Ok(Some((completed_order, updated_user, plan)))
         })
     }
 
@@ -523,16 +625,33 @@ impl AdminOpsStore for PgRedisAdminOpsStore {
                 return Ok(false);
             };
 
-            sqlx::query("UPDATE v2_order SET status = $1, updated_at = NOW() WHERE id = $2")
-                .bind(Order::STATUS_CANCELLED)
-                .bind(order.id)
+            let updated = sqlx::query(
+                "UPDATE v2_order SET status = $1, updated_at = NOW() WHERE id = $2 AND status = $3",
+            )
+            .bind(Order::STATUS_CANCELLED)
+            .bind(order.id)
+            .bind(Order::STATUS_PENDING)
+            .execute(&mut *tx)
+            .await?;
+            if updated.rows_affected() != 1 {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+
+            // Restore limited coupon usage count inside the same transaction before locking `v2_user`.
+            if let Some(cid) = order.coupon_id {
+                sqlx::query(
+                    "UPDATE v2_coupon SET limit_use = limit_use + 1, updated_at = NOW() WHERE id = $1 AND limit_use IS NOT NULL",
+                )
+                .bind(cid)
                 .execute(&mut *tx)
                 .await?;
+            }
 
             if let Some(refund) = order.balance_amount
                 && refund > 0
             {
-                // M3: Acquire row lock on `v2_user` following global lock order (`v2_order` -> `v2_user`)
+                // M3: Acquire row lock on `v2_user` following global lock order (`v2_order` -> `v2_coupon` -> `v2_user`)
                 let _locked_uid: i64 =
                     sqlx::query_scalar("SELECT id FROM v2_user WHERE id = $1 FOR UPDATE")
                         .bind(order.user_id)
@@ -811,6 +930,7 @@ pub struct AdminOpsService {
     store: Arc<dyn AdminOpsStore>,
     settings: SettingService,
     mail: MailService,
+    #[allow(dead_code)]
     traffic_reset: TrafficResetService,
 }
 
@@ -868,33 +988,20 @@ impl AdminOpsService {
 
     pub async fn open(&self, trade_no: &str) -> AppResult<bool> {
         let now = Utc::now();
-        let sys_reset =
-            i16::try_from(self.settings.get_i64("reset_traffic_method", 1).await?).unwrap_or(1);
+        let policy = AdminOrderOpenPolicy {
+            system_reset_method: i16::try_from(
+                self.settings.get_i64("reset_traffic_method", 1).await?,
+            )
+            .unwrap_or(1),
+            new_order_event_id: self.settings.get_i64("new_order_event_id", 0).await?,
+            renew_order_event_id: self.settings.get_i64("renew_order_event_id", 0).await?,
+            change_order_event_id: self.settings.get_i64("change_order_event_id", 0).await?,
+        };
 
-        let Some((order, user, plan, mut should_reset)) =
-            self.store.open_order_tx(trade_no, now, sys_reset).await?
+        let Some((_order, _user, _plan)) = self.store.open_order_tx(trade_no, now, policy).await?
         else {
             return Ok(false);
         };
-
-        let event_key = match order.order_type {
-            Order::TYPE_NEW_PURCHASE => Some("new_order_event_id"),
-            Order::TYPE_RENEWAL => Some("renew_order_event_id"),
-            Order::TYPE_UPGRADE => Some("change_order_event_id"),
-            _ => None,
-        };
-        if let Some(key) = event_key
-            && self.settings.get_i64(key, 0).await? == 1
-        {
-            should_reset = true;
-        }
-
-        if should_reset {
-            let _ = self
-                .traffic_reset
-                .perform_reset(&user, Some(&plan), SOURCE_ORDER, None, now)
-                .await;
-        }
         Ok(true)
     }
 

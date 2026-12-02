@@ -19,6 +19,7 @@ use crate::settings::SettingService;
 const AUTH_INVALIDATE_CHANNEL: &str = "xboard:auth:invalidate";
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub type MachineWithNode = (ServerMachine, Option<Server>);
 
 /// Authenticated user principal injected by `AuthUser` / `AdminUser` extractors.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -199,6 +200,23 @@ pub trait AuthRepository: Send + Sync {
         machine_id: i64,
         node_id: i64,
     ) -> BoxFuture<'_, AppResult<Option<Server>>>;
+    /// Combined lookup fetching a managed machine and its optional bound node in a single query.
+    fn find_machine_with_node(
+        &self,
+        machine_id: i64,
+        node_id: Option<i64>,
+    ) -> BoxFuture<'_, AppResult<Option<MachineWithNode>>> {
+        Box::pin(async move {
+            let Some(machine) = self.find_machine(machine_id).await? else {
+                return Ok(None);
+            };
+            let node = match node_id {
+                Some(nid) if nid > 0 => self.find_machine_node(machine_id, nid).await?,
+                _ => None,
+            };
+            Ok(Some((machine, node)))
+        })
+    }
     fn touch_machine_seen(&self, machine_id: i64) -> BoxFuture<'_, AppResult<()>>;
 }
 
@@ -208,6 +226,8 @@ pub struct PgAuthRepository {
     db: PgPool,
     settings: SettingService,
     user_cache: Cache<i64, AuthenticatedUser>,
+    /// Throttles `v2_server_machine.last_seen_at` writes to at most once per 30s per machine.
+    machine_seen_cache: Cache<i64, ()>,
     redis: RuntimeRedisCache,
 }
 
@@ -217,10 +237,15 @@ impl PgAuthRepository {
             .max_capacity(10_000)
             .time_to_live(Duration::from_secs(10))
             .build();
+        let machine_seen_cache = Cache::builder()
+            .max_capacity(4_096)
+            .time_to_live(Duration::from_secs(30))
+            .build();
         Self {
             db,
             settings,
             user_cache,
+            machine_seen_cache,
             redis: RuntimeRedisCache::disabled(),
         }
     }
@@ -345,24 +370,41 @@ impl AuthRepository for PgAuthRepository {
     ) -> BoxFuture<'_, AppResult<Option<AuthenticatedUser>>> {
         let hash = token_sha256_hex.to_string();
         Box::pin(async move {
-            let pat_row: Option<(i64, i64)> = sqlx::query_as(
+            // Read-first lookup to avoid hot-row write locks & WAL churn on every API request.
+            let pat_row: Option<(i64, i64, Option<chrono::DateTime<Utc>>)> = sqlx::query_as(
                 r#"
-                UPDATE personal_access_tokens
-                SET last_used_at = NOW(), updated_at = NOW()
+                SELECT id, tokenable_id, last_used_at
+                FROM personal_access_tokens
                 WHERE token = $1
                   AND tokenable_type = 'App\Models\User'
                   AND abilities @> '["*"]'::jsonb
                   AND (expires_at IS NULL OR expires_at > NOW())
-                RETURNING id, tokenable_id
                 "#,
             )
             .bind(&hash)
             .fetch_optional(&self.db)
             .await?;
 
-            let Some((session_id, user_id)) = pat_row else {
+            let Some((session_id, user_id, last_used_at)) = pat_row else {
                 return Ok(None);
             };
+
+            // Throttle `last_used_at` / `updated_at` writes to at most once every 60 seconds per token.
+            let should_touch = last_used_at
+                .is_none_or(|ts| (Utc::now() - ts) >= chrono::Duration::seconds(60));
+            if should_touch {
+                let _ = sqlx::query(
+                    r#"
+                    UPDATE personal_access_tokens
+                    SET last_used_at = NOW(), updated_at = NOW()
+                    WHERE id = $1
+                      AND (last_used_at IS NULL OR last_used_at < NOW() - INTERVAL '60 seconds')
+                    "#,
+                )
+                .bind(session_id)
+                .execute(&self.db)
+                .await;
+            }
 
             let Some(mut principal) = self.find_user_by_id(user_id).await? else {
                 return Ok(None);
@@ -474,12 +516,69 @@ impl AuthRepository for PgAuthRepository {
         })
     }
 
+    fn find_machine_with_node(
+        &self,
+        machine_id: i64,
+        node_id: Option<i64>,
+    ) -> BoxFuture<'_, AppResult<Option<MachineWithNode>>> {
+        let target_node_id = node_id.filter(|&id| id > 0);
+        Box::pin(async move {
+            let row: Option<(sqlx::types::Json<serde_json::Value>, Option<sqlx::types::Json<serde_json::Value>>)> =
+                sqlx::query_as(
+                    r#"
+                    SELECT
+                        to_jsonb(m) AS machine_json,
+                        CASE WHEN s.id IS NOT NULL THEN to_jsonb(s) ELSE NULL END AS server_json
+                    FROM v2_server_machine m
+                    LEFT JOIN v2_server s
+                      ON $2::bigint IS NOT NULL
+                     AND s.id = $2
+                     AND s.machine_id = m.id
+                     AND COALESCE(s.enabled, TRUE) = TRUE
+                    WHERE m.id = $1
+                    "#,
+                )
+                .bind(machine_id)
+                .bind(target_node_id)
+                .fetch_optional(&self.db)
+                .await?;
+
+            let Some((machine_json, server_json_opt)) = row else {
+                return Ok(None);
+            };
+            let machine: ServerMachine = serde_json::from_value(machine_json.0).map_err(|err| {
+                AppError::Internal(anyhow::anyhow!("Failed to decode machine row: {err}"))
+            })?;
+            let server = match server_json_opt {
+                Some(sj) => {
+                    let srv: Server = serde_json::from_value(sj.0).map_err(|err| {
+                        AppError::Internal(anyhow::anyhow!("Failed to decode server row: {err}"))
+                    })?;
+                    Some(srv)
+                }
+                None => None,
+            };
+            Ok(Some((machine, server)))
+        })
+    }
+
     fn touch_machine_seen(&self, machine_id: i64) -> BoxFuture<'_, AppResult<()>> {
         Box::pin(async move {
-            sqlx::query("UPDATE v2_server_machine SET last_seen_at = NOW() WHERE id = $1")
-                .bind(machine_id)
-                .execute(&self.db)
-                .await?;
+            if self.machine_seen_cache.get(&machine_id).await.is_some() {
+                return Ok(());
+            }
+            sqlx::query(
+                r#"
+                UPDATE v2_server_machine
+                SET last_seen_at = NOW()
+                WHERE id = $1
+                  AND (last_seen_at IS NULL OR last_seen_at < NOW() - INTERVAL '30 seconds')
+                "#,
+            )
+            .bind(machine_id)
+            .execute(&self.db)
+            .await?;
+            self.machine_seen_cache.insert(machine_id, ()).await;
             Ok(())
         })
     }
@@ -646,9 +745,20 @@ impl AuthService {
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| AppError::validation("token is required"))?;
 
-            let machine = self
+            let requested_node_id = match query.node_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw_id) => {
+                    let parsed_id = raw_id
+                        .parse::<i64>()
+                        .map_err(|_| AppError::validation("node_id must be an integer"))?;
+                    if parsed_id > 0 { Some(parsed_id) } else { None }
+                }
+                None if is_handshake => None,
+                None => return Err(AppError::validation("node_id is required")),
+            };
+
+            let (machine, node) = self
                 .repo
-                .find_machine(machine_id)
+                .find_machine_with_node(machine_id, requested_node_id)
                 .await?
                 .ok_or_else(|| {
                     AppError::Unauthorized("Machine not found or invalid token".to_string())
@@ -664,27 +774,13 @@ impl AuthService {
                 return Err(AppError::Forbidden("Machine is disabled".to_string()));
             }
 
-            let node = match query.node_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(raw_id) => {
-                    let parsed_id = raw_id
-                        .parse::<i64>()
-                        .map_err(|_| AppError::validation("node_id must be an integer"))?;
-                    if parsed_id > 0 {
-                        let srv = self
-                            .repo
-                            .find_machine_node(machine.id, parsed_id)
-                            .await?
-                            .ok_or_else(|| {
-                                AppError::business(400, 400202, "Node not found on this machine")
-                            })?;
-                        Some(srv)
-                    } else {
-                        None
-                    }
-                }
-                None if is_handshake => None,
-                None => return Err(AppError::validation("node_id is required")),
-            };
+            if requested_node_id.is_some() && node.is_none() {
+                return Err(AppError::business(
+                    400,
+                    400202,
+                    "Node not found on this machine",
+                ));
+            }
 
             let _ = self.repo.touch_machine_seen(machine.id).await;
 
@@ -731,5 +827,68 @@ impl AuthService {
             node,
             machine: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn machine_and_server_deserialize_from_pg_to_jsonb_shape() {
+        let machine_val = json!({
+            "id": 9,
+            "name": "Tokyo-01",
+            "token": "secret-machine-token",
+            "notes": null,
+            "is_active": true,
+            "last_seen_at": "2026-12-01T12:00:00+00:00",
+            "load_status": { "cpu": 12.5 },
+            "created_at": "2026-12-01T00:00:00+00:00",
+            "updated_at": "2026-12-01T00:00:00+00:00"
+        });
+        let machine: ServerMachine = serde_json::from_value(machine_val).unwrap();
+        assert_eq!(machine.id, 9);
+        assert_eq!(machine.token, "secret-machine-token");
+        assert!(machine.is_active);
+
+        let server_val = json!({
+            "id": 42,
+            "type": "vless",
+            "code": "jp-01",
+            "parent_id": null,
+            "machine_id": 9,
+            "group_ids": [1, "2"],
+            "route_ids": [10],
+            "name": "JP VLESS",
+            "rate_bps": 10000,
+            "rate_time_enable": false,
+            "rate_time_ranges": null,
+            "transfer_enable": null,
+            "u": 0,
+            "d": 0,
+            "tags": ["JP"],
+            "excludes": null,
+            "ips": null,
+            "host": "jp.example.com",
+            "port": "443",
+            "server_port": 443,
+            "protocol_settings": { "tls": 2 },
+            "custom_outbounds": null,
+            "custom_routes": null,
+            "cert_config": null,
+            "show": true,
+            "enabled": true,
+            "sort": 1,
+            "config_version": 7,
+            "created_at": "2026-12-01T00:00:00+00:00",
+            "updated_at": "2026-12-01T00:00:00+00:00"
+        });
+        let srv: Server = serde_json::from_value(server_val).unwrap();
+        assert_eq!(srv.id, 42);
+        assert_eq!(srv.server_type, "vless");
+        assert_eq!(srv.config_version, 7);
     }
 }

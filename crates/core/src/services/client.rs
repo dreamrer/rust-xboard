@@ -249,7 +249,7 @@ impl ClientStore for PgClientStore {
                 SELECT * FROM v2_server
                 WHERE show = TRUE
                   AND (group_ids @> $1::jsonb OR group_ids @> $2::jsonb)
-                  AND (transfer_enable IS NULL OR transfer_enable = 0 OR (u + d) < transfer_enable)
+                  AND (transfer_enable IS NULL OR transfer_enable = 0 OR (u::numeric + d::numeric) < transfer_enable::numeric)
                 ORDER BY sort ASC NULLS LAST, id ASC
                 "#,
             )
@@ -308,8 +308,8 @@ impl ClientStore for PgClientStore {
 pub struct ClientService {
     settings: SettingService,
     store: Arc<dyn ClientStore>,
-    group_nodes_cache: Option<Cache<i64, Vec<ResolvedClientNode>>>,
-    templates_cache: Option<Cache<u8, BTreeMap<String, String>>>,
+    group_nodes_cache: Option<Cache<i64, Arc<Vec<ResolvedClientNode>>>>,
+    templates_cache: Option<Cache<u8, Arc<BTreeMap<String, String>>>>,
 }
 
 impl ClientService {
@@ -322,21 +322,25 @@ impl ClientService {
         }
     }
 
+    /// Enables Moka singleflight L1 caches for group node lists (5s) and custom templates (30s).
+    pub fn with_caches(mut self) -> Self {
+        self.group_nodes_cache = Some(
+            Cache::builder()
+                .max_capacity(256)
+                .time_to_live(Duration::from_secs(5))
+                .build(),
+        );
+        self.templates_cache = Some(
+            Cache::builder()
+                .max_capacity(4)
+                .time_to_live(Duration::from_secs(30))
+                .build(),
+        );
+        self
+    }
+
     pub fn from_pg(db: PgPool, settings: SettingService) -> Self {
-        let group_nodes_cache = Cache::builder()
-            .max_capacity(256)
-            .time_to_live(Duration::from_secs(5))
-            .build();
-        let templates_cache = Cache::builder()
-            .max_capacity(4)
-            .time_to_live(Duration::from_secs(30))
-            .build();
-        Self {
-            settings,
-            store: Arc::new(PgClientStore::new(db)),
-            group_nodes_cache: Some(group_nodes_cache),
-            templates_cache: Some(templates_cache),
-        }
+        Self::new(settings, Arc::new(PgClientStore::new(db))).with_caches()
     }
 
     /// Authenticates `route_token` or `?token=...` aligned with `App\Http\Middleware\Client`.
@@ -388,20 +392,15 @@ impl ClientService {
         Ok(req_host.is_some_and(|h| h.eq_ignore_ascii_case(&config_host)))
     }
 
-    async fn resolve_nodes_for_group(&self, group_id: Option<i64>) -> AppResult<Vec<ResolvedClientNode>> {
-        let Some(gid) = group_id else {
-            return Ok(Vec::new());
-        };
-        if let Some(ref cache) = self.group_nodes_cache
-            && let Some(cached) = cache.get(&gid).await
-        {
-            return Ok(cached);
-        }
-        let servers = self.store.list_available_servers_for_group(gid).await?;
+    async fn load_nodes_for_group_uncached(
+        store: &dyn ClientStore,
+        gid: i64,
+    ) -> AppResult<Vec<ResolvedClientNode>> {
+        let servers = store.list_available_servers_for_group(gid).await?;
         let mut parent_ids: Vec<i64> = servers.iter().filter_map(|s| s.parent_id).collect();
         parent_ids.sort_unstable();
         parent_ids.dedup();
-        let parent_created_map = self.store.find_servers_created_at(parent_ids).await?;
+        let parent_created_map = store.find_servers_created_at(parent_ids).await?;
 
         let mut out = Vec::with_capacity(servers.len());
         for srv in servers {
@@ -422,23 +421,103 @@ impl ClientService {
                 protocol_settings: srv.protocol_settings.0,
             });
         }
-        if let Some(ref cache) = self.group_nodes_cache {
-            cache.insert(gid, out.clone()).await;
-        }
         Ok(out)
     }
 
+    async fn resolve_nodes_for_group(&self, group_id: Option<i64>) -> AppResult<Vec<ResolvedClientNode>> {
+        let Some(gid) = group_id else {
+            return Ok(Vec::new());
+        };
+        if let Some(ref cache) = self.group_nodes_cache {
+            let store = Arc::clone(&self.store);
+            let cached = cache
+                .try_get_with(gid, async move {
+                    Self::load_nodes_for_group_uncached(store.as_ref(), gid)
+                        .await
+                        .map(Arc::new)
+                })
+                .await
+                .map_err(|arc_err| match Arc::try_unwrap(arc_err) {
+                    Ok(err) => err,
+                    Err(shared) => AppError::Internal(anyhow::anyhow!("{shared}")),
+                })?;
+            return Ok((*cached).clone());
+        }
+        Self::load_nodes_for_group_uncached(self.store.as_ref(), gid).await
+    }
+
     async fn load_cached_subscribe_templates(&self) -> AppResult<BTreeMap<String, String>> {
-        if let Some(ref cache) = self.templates_cache
-            && let Some(cached) = cache.get(&0).await
-        {
-            return Ok(cached);
-        }
-        let loaded = self.store.load_subscribe_templates().await?;
         if let Some(ref cache) = self.templates_cache {
-            cache.insert(0, loaded.clone()).await;
+            let store = Arc::clone(&self.store);
+            let cached = cache
+                .try_get_with(0, async move {
+                    store.load_subscribe_templates().await.map(Arc::new)
+                })
+                .await
+                .map_err(|arc_err| match Arc::try_unwrap(arc_err) {
+                    Ok(err) => err,
+                    Err(shared) => AppError::Internal(anyhow::anyhow!("{shared}")),
+                })?;
+            return Ok((*cached).clone());
         }
-        Ok(loaded)
+        self.store.load_subscribe_templates().await
+    }
+
+    /// Lightweight metadata-only subscription context for `HEAD` requests: skips loading plan,
+    /// custom templates, and node lists so clients polling `subscription-userinfo` headers do minimal work.
+    pub async fn prepare_subscription_head(
+        &self,
+        raw_token: Option<&str>,
+        request_host: Option<&str>,
+        request_origin: Option<&str>,
+    ) -> AppResult<Option<ClientSubscriptionContext>> {
+        let user = self.authenticate_token(raw_token).await?;
+        let now = Utc::now();
+        if !user_is_subscription_available(&user, now) {
+            return Ok(None);
+        }
+
+        let app_name = self.settings.get_string("app_name", "XBoard").await?;
+        let app_url = self
+            .settings
+            .get_opt_string("app_url")
+            .await?
+            .filter(|s| !s.trim().is_empty());
+        let sub_url_setting = self.settings.get_opt_string("subscribe_url").await?;
+        let sub_path_setting = self.settings.get_opt_string("subscribe_path").await?;
+        let subscribe_url = build_subscribe_url(
+            &user.token,
+            sub_url_setting.as_deref(),
+            sub_path_setting.as_deref(),
+            app_url.as_deref(),
+            request_origin,
+        );
+        let subscribe_domain = request_host
+            .and_then(extract_host_without_port)
+            .or_else(|| {
+                app_url
+                    .as_deref()
+                    .and_then(|u| url::Url::parse(u.trim()).ok())
+                    .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase))
+            });
+
+        Ok(Some(ClientSubscriptionContext {
+            uuid: user.uuid.to_string(),
+            token: user.token,
+            upload_bytes: user.u,
+            download_bytes: user.d,
+            total_bytes: user.transfer_enable,
+            expired_at: user.expired_at.map(|dt| dt.timestamp()),
+            reset_day: None,
+            app_name,
+            app_url,
+            subscribe_url,
+            subscribe_domain,
+            show_info_to_server: false,
+            show_protocol_to_server: false,
+            custom_templates: BTreeMap::new(),
+            nodes: Vec::new(),
+        }))
     }
 
     /// Loads user subscription metadata & available nodes for `ClientController@subscribe`.
@@ -530,7 +609,7 @@ impl ClientService {
         } else {
             Vec::new()
         };
-        let templates = self.store.load_subscribe_templates().await?;
+        let templates = self.load_cached_subscribe_templates().await?;
         let custom_app_tpl = templates.get("app_clash").cloned();
         Ok((user.uuid.to_string(), nodes, custom_app_tpl))
     }
@@ -810,5 +889,161 @@ mod tests {
             extract_host_without_port("sub.example.com").as_deref(),
             Some("sub.example.com")
         );
+    }
+
+    #[tokio::test]
+    async fn singleflight_try_get_with_coalesces_concurrent_loads_and_head_skips_nodes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use uuid::Uuid;
+        use crate::settings::SettingStore;
+
+        struct CountingClientStore {
+            user: User,
+            node_loads: AtomicUsize,
+            template_loads: AtomicUsize,
+        }
+
+        impl ClientStore for CountingClientStore {
+            fn find_user_by_token<'a>(
+                &'a self,
+                token: &'a str,
+            ) -> BoxFuture<'a, AppResult<Option<User>>> {
+                let u = (self.user.token == token).then(|| self.user.clone());
+                Box::pin(async move { Ok(u) })
+            }
+            fn find_plan_by_id(&self, _plan_id: i64) -> BoxFuture<'_, AppResult<Option<Plan>>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn list_available_servers_for_group(
+                &self,
+                _group_id: i64,
+            ) -> BoxFuture<'_, AppResult<Vec<Server>>> {
+                Box::pin(async move {
+                    self.node_loads.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    Ok(Vec::new())
+                })
+            }
+            fn find_servers_created_at(
+                &self,
+                _server_ids: Vec<i64>,
+            ) -> BoxFuture<'_, AppResult<HashMap<i64, i64>>> {
+                Box::pin(async { Ok(HashMap::new()) })
+            }
+            fn load_subscribe_templates(
+                &self,
+            ) -> BoxFuture<'_, AppResult<BTreeMap<String, String>>> {
+                Box::pin(async move {
+                    self.template_loads.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    Ok(BTreeMap::new())
+                })
+            }
+        }
+
+        struct EmptySettings;
+        impl SettingStore for EmptySettings {
+            fn load_from_cache(&self) -> BoxFuture<'_, AppResult<Option<HashMap<String, String>>>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn save_to_cache(&self, _raw: &HashMap<String, String>) -> BoxFuture<'_, AppResult<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn invalidate_cache(&self) -> BoxFuture<'_, AppResult<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn load_all_from_db(&self) -> BoxFuture<'_, AppResult<HashMap<String, Option<String>>>> {
+                Box::pin(async { Ok(HashMap::new()) })
+            }
+            fn upsert_entries(
+                &self,
+                _entries: &[(String, Option<String>)],
+            ) -> BoxFuture<'_, AppResult<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn delete_entry(&self, _name: &str) -> BoxFuture<'_, AppResult<()>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let now = Utc::now();
+        let token = "0123456789abcdef0123456789abcdef".to_string();
+        let user = User {
+            id: 1,
+            invite_user_id: None,
+            parent_id: None,
+            telegram_id: None,
+            email: "sub@example.com".to_string(),
+            password: "hash".to_string(),
+            password_algo: None,
+            password_salt: None,
+            balance: 0,
+            discount: None,
+            commission_type: 0,
+            commission_rate: None,
+            commission_auto_check: false,
+            commission_balance: 0,
+            t: None,
+            u: 100,
+            d: 200,
+            transfer_enable: 10_000,
+            banned: false,
+            is_admin: false,
+            last_login_at: None,
+            is_staff: false,
+            last_login_ip: None,
+            uuid: Uuid::new_v4(),
+            group_id: Some(7),
+            plan_id: None,
+            speed_limit: None,
+            device_limit: None,
+            remind_expire: false,
+            remind_traffic: false,
+            token: token.clone(),
+            expired_at: None,
+            remarks: None,
+            online_count: 0,
+            last_online_at: None,
+            next_reset_at: None,
+            last_reset_at: None,
+            reset_count: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        let store = Arc::new(CountingClientStore {
+            user,
+            node_loads: AtomicUsize::new(0),
+            template_loads: AtomicUsize::new(0),
+        });
+        let settings = SettingService::with_store(Arc::new(EmptySettings), Duration::from_secs(60));
+        let svc = ClientService::new(settings, store.clone()).with_caches();
+
+        // 1. HEAD skips node & template loads completely
+        let head_ctx = svc
+            .prepare_subscription_head(Some(&token), Some("sub.example.com"), None)
+            .await
+            .unwrap()
+            .expect("head context");
+        assert_eq!(head_ctx.upload_bytes, 100);
+        assert_eq!(store.node_loads.load(Ordering::SeqCst), 0);
+        assert_eq!(store.template_loads.load(Ordering::SeqCst), 0);
+
+        // 2. 16 concurrent full subscription requests coalesce into 1 node load + 1 template load
+        let mut tasks = Vec::new();
+        for _ in 0..16 {
+            let s = svc.clone();
+            let t = token.clone();
+            tasks.push(tokio::spawn(async move {
+                s.prepare_subscription(Some(&t), Some("sub.example.com"), None)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }));
+        }
+        for h in tasks {
+            let _ = h.await.unwrap();
+        }
+        assert_eq!(store.node_loads.load(Ordering::SeqCst), 1);
+        assert_eq!(store.template_loads.load(Ordering::SeqCst), 1);
     }
 }

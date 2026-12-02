@@ -1,15 +1,32 @@
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use axum::extract::{Request, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, HOST};
+use axum::http::header::{
+    ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, HOST, VARY,
+};
 use axum::http::{HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
+use moka::future::Cache;
 use xboard_core::error::AppError;
 
 use crate::response::ApiError;
 use crate::routes::client::handle_short_subscribe_request;
 use crate::state::AppState;
 use xboard_core::crypto::constant_time_eq_str;
+
+const MAX_CACHED_ASSET_BYTES: usize = 2 * 1024 * 1024; // 2 MiB per hashed asset
+const MAX_STATIC_CACHE_TOTAL_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB total RAM cap
+
+/// Bounded RAM cache for immutable hashed frontend assets (`assets/*`, including pre-compressed `.zst`/`.br`/`.gz`).
+static IMMUTABLE_ASSET_CACHE: LazyLock<Cache<PathBuf, Arc<Vec<u8>>>> = LazyLock::new(|| {
+    Cache::builder()
+        .max_capacity(MAX_STATIC_CACHE_TOTAL_BYTES)
+        .weigher(|_k: &PathBuf, v: &Arc<Vec<u8>>| u32::try_from(v.len().max(1)).unwrap_or(u32::MAX))
+        .time_to_live(Duration::from_secs(3600))
+        .build()
+});
 
 #[derive(Debug, Clone)]
 pub struct StaticSpaDirs {
@@ -70,21 +87,91 @@ fn safe_join_dist(base_dir: &Path, rel_path: &str) -> Option<PathBuf> {
     Some(joined)
 }
 
-async fn try_serve_static_file(base_dir: &Path, rel_path: &str, is_head: bool) -> Option<Response> {
+/// Checks whether an `Accept-Encoding` header allows `target` (respecting `;q=0` rejections).
+fn accepts_encoding(accept_encoding: Option<&str>, target: &str) -> bool {
+    let Some(header) = accept_encoding else {
+        return false;
+    };
+    for part in header.split(',') {
+        let mut segments = part.split(';');
+        let Some(name) = segments.next().map(str::trim) else {
+            continue;
+        };
+        if !name.eq_ignore_ascii_case(target) {
+            continue;
+        }
+        let mut rejected = false;
+        for param in segments {
+            let trimmed = param.trim();
+            if let Some(q_val) = trimmed.strip_prefix("q=").or_else(|| trimmed.strip_prefix("Q="))
+                && q_val.trim().parse::<f32>().is_ok_and(|q| q <= 0.0)
+            {
+                rejected = true;
+            }
+        }
+        return !rejected;
+    }
+    false
+}
+
+fn with_appended_extension(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+async fn read_asset_bytes(path: &Path, is_immutable: bool) -> Option<Vec<u8>> {
+    if is_immutable && let Some(cached) = IMMUTABLE_ASSET_CACHE.get(path).await {
+        return Some((*cached).clone());
+    }
+    let bytes = tokio::fs::read(path).await.ok()?;
+    if is_immutable && bytes.len() <= MAX_CACHED_ASSET_BYTES {
+        IMMUTABLE_ASSET_CACHE
+            .insert(path.to_path_buf(), Arc::new(bytes.clone()))
+            .await;
+    }
+    Some(bytes)
+}
+
+async fn try_serve_static_file(
+    base_dir: &Path,
+    rel_path: &str,
+    accept_encoding: Option<&str>,
+    is_head: bool,
+) -> Option<Response> {
     let file_path = safe_join_dist(base_dir, rel_path)?;
     let meta = tokio::fs::metadata(&file_path).await.ok()?;
     if !meta.is_file() {
         return None;
     }
 
+    let is_immutable = rel_path.trim_start_matches('/').starts_with("assets/");
+
+    // Prefer pre-compressed siblings (`.zst`, `.br`, `.gz`) when client accepts them so
+    // `CompressionLayer` skips redundant per-request compression on static frontend bundles.
+    let mut chosen_path = file_path.clone();
+    let mut chosen_encoding: Option<&'static str> = None;
+    for (enc, ext) in [("zstd", ".zst"), ("br", ".br"), ("gzip", ".gz")] {
+        if accepts_encoding(accept_encoding, enc) {
+            let candidate = with_appended_extension(&file_path, ext);
+            if let Ok(c_meta) = tokio::fs::metadata(&candidate).await
+                && c_meta.is_file()
+            {
+                chosen_path = candidate;
+                chosen_encoding = Some(enc);
+                break;
+            }
+        }
+    }
+
     let bytes = if is_head {
         Vec::new()
     } else {
-        tokio::fs::read(&file_path).await.ok()?
+        read_asset_bytes(&chosen_path, is_immutable).await?
     };
 
     let mime = mime_for_path(&file_path);
-    let cache_ctrl = if rel_path.trim_start_matches('/').starts_with("assets/") {
+    let cache_ctrl = if is_immutable {
         "public, max-age=31536000, immutable"
     } else {
         "public, max-age=3600"
@@ -95,6 +182,12 @@ async fn try_serve_static_file(base_dir: &Path, rel_path: &str, is_head: bool) -
         .insert(CONTENT_TYPE, HeaderValue::from_static(mime));
     res.headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static(cache_ctrl));
+    res.headers_mut()
+        .insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+    if let Some(enc) = chosen_encoding {
+        res.headers_mut()
+            .insert(CONTENT_ENCODING, HeaderValue::from_static(enc));
+    }
     Some(res)
 }
 
@@ -184,11 +277,22 @@ pub async fn spa_fallback_handler(State(state): State<AppState>, req: Request) -
         None => (trimmed, ""),
     };
 
+    let accept_encoding = req
+        .headers()
+        .get(ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
     // Dynamic `/{secure_path}` Admin Console Hosting
     if !expected_secure_path.is_empty() && constant_time_eq_str(first_seg, &expected_secure_path) {
         if !admin_sub_path.is_empty() {
-            if let Some(asset_res) =
-                try_serve_static_file(&state.static_dirs.admin_dist, admin_sub_path, is_head).await
+            if let Some(asset_res) = try_serve_static_file(
+                &state.static_dirs.admin_dist,
+                admin_sub_path,
+                accept_encoding.as_deref(),
+                is_head,
+            )
+            .await
             {
                 return asset_res;
             }
@@ -248,8 +352,13 @@ pub async fn spa_fallback_handler(State(state): State<AppState>, req: Request) -
 
     // User Portal Hosting (`/` and SPA client routes)
     if !trimmed.is_empty() {
-        if let Some(asset_res) =
-            try_serve_static_file(&state.static_dirs.user_dist, trimmed, is_head).await
+        if let Some(asset_res) = try_serve_static_file(
+            &state.static_dirs.user_dist,
+            trimmed,
+            accept_encoding.as_deref(),
+            is_head,
+        )
+        .await
         {
             return asset_res;
         }
@@ -462,6 +571,93 @@ mod tests {
             res.headers().get(CONTENT_TYPE).unwrap(),
             "application/json"
         );
+
+        let _ = tokio::fs::remove_dir_all(&base_tmp).await;
+    }
+
+    #[tokio::test]
+    async fn serves_precompressed_siblings_with_content_encoding_and_vary() {
+        let base_tmp = std::env::temp_dir().join(format!("xboard_spa_precomp_{}", Uuid::new_v4()));
+        let user_dir = base_tmp.join("user");
+        let admin_dir = base_tmp.join("admin");
+        tokio::fs::create_dir_all(user_dir.join("assets"))
+            .await
+            .unwrap();
+        tokio::fs::create_dir_all(&admin_dir).await.unwrap();
+
+        tokio::fs::write(user_dir.join("assets/bundle.js"), b"console.log('raw');")
+            .await
+            .unwrap();
+        tokio::fs::write(user_dir.join("assets/bundle.js.gz"), b"FAKE_GZ_BYTES")
+            .await
+            .unwrap();
+        tokio::fs::write(user_dir.join("assets/bundle.js.zst"), b"FAKE_ZST_BYTES")
+            .await
+            .unwrap();
+
+        let jwt = JwtManager::new("0123456789abcdef0123456789abcdef", 3600).unwrap();
+        let auth = AuthService::new(Arc::new(DummyAuthRepo), jwt);
+        let state = AppState::from_auth_only(auth).with_static_dirs(&user_dir, &admin_dir);
+        let app = build_router(state);
+
+        // 1. Client accepting gzip receives `.gz` directly without re-compression
+        let gz_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/bundle.js")
+                    .header(ACCEPT_ENCODING, "gzip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gz_res.status(), StatusCode::OK);
+        assert_eq!(gz_res.headers().get(CONTENT_ENCODING).unwrap(), "gzip");
+        assert_eq!(gz_res.headers().get(CONTENT_TYPE).unwrap(), "text/javascript; charset=utf-8");
+        assert!(
+            gz_res
+                .headers()
+                .get(VARY)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("Accept-Encoding")
+        );
+        let gz_body = to_bytes(gz_res.into_body(), 4096).await.unwrap();
+        assert_eq!(&gz_body[..], b"FAKE_GZ_BYTES");
+
+        // 2. Client accepting zstd + gzip prefers `.zst`
+        let zst_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/bundle.js")
+                    .header(ACCEPT_ENCODING, "gzip, zstd")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(zst_res.headers().get(CONTENT_ENCODING).unwrap(), "zstd");
+        let zst_body = to_bytes(zst_res.into_body(), 4096).await.unwrap();
+        assert_eq!(&zst_body[..], b"FAKE_ZST_BYTES");
+
+        // 3. Client rejecting gzip (`q=0`) receives raw JS
+        let raw_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/bundle.js")
+                    .header(ACCEPT_ENCODING, "gzip;q=0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(raw_res.headers().get(CONTENT_ENCODING).is_none());
+        let raw_body = to_bytes(raw_res.into_body(), 4096).await.unwrap();
+        assert_eq!(&raw_body[..], b"console.log('raw');");
 
         let _ = tokio::fs::remove_dir_all(&base_tmp).await;
     }

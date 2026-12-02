@@ -4,15 +4,21 @@ services:
     container_name: xboard-postgres
     restart: unless-stopped
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-xboard}
+      # Superuser is kept strictly inside the Postgres container for bootstrap/maintenance.
+      POSTGRES_USER: ${POSTGRES_ADMIN_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
       POSTGRES_DB: ${POSTGRES_DB:-xboard}
+      # Least-privilege non-superuser roles created by 01-init-roles.sh on first boot:
+      POSTGRES_MIGRATOR_USER: ${POSTGRES_MIGRATOR_USER:-xboard_migrator}
+      POSTGRES_MIGRATOR_PASSWORD: ${POSTGRES_MIGRATOR_PASSWORD:-${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}}
+      POSTGRES_APP_USER: ${POSTGRES_APP_USER:-xboard_app}
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:-${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}}
       TZ: ${TZ:-Asia/Shanghai}
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      - ./migrations:/docker-entrypoint-initdb.d:ro
+      - ./deploy/postgres/01-init-roles.sh:/docker-entrypoint-initdb.d/01-init-roles.sh:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-xboard} -d $${POSTGRES_DB:-xboard}"]
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_ADMIN_USER:-postgres} -d $${POSTGRES_DB:-xboard}"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -50,7 +56,10 @@ services:
     environment:
       APP_HOST: 0.0.0.0
       APP_PORT: 7001
-      DATABASE_URL: postgresql://${POSTGRES_USER:-xboard}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-xboard}
+      # Runtime API connects as the least-privilege non-superuser DML role (`xboard_app`).
+      DATABASE_URL: postgresql://${POSTGRES_APP_USER:-xboard_app}:${POSTGRES_APP_PASSWORD:-${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}}@postgres:5432/${POSTGRES_DB:-xboard}
+      # Non-superuser schema owner role used strictly for startup SQLx migrations, then closed.
+      MIGRATION_DATABASE_URL: postgresql://${POSTGRES_MIGRATOR_USER:-xboard_migrator}:${POSTGRES_MIGRATOR_PASSWORD:-${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}}@postgres:5432/${POSTGRES_DB:-xboard}
       DATABASE_MAX_CONNECTIONS: ${DATABASE_MAX_CONNECTIONS:-32}
       DATABASE_MIN_CONNECTIONS: ${DATABASE_MIN_CONNECTIONS:-4}
       # Optional: set REDIS_URL=redis://redis:6379/0 and start with `--profile redis`,
@@ -58,6 +67,13 @@ services:
       REDIS_URL: ${REDIS_URL:-}
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set to a random >=32-byte secret (e.g. openssl rand -hex 32)}
       JWT_TTL_SECONDS: ${JWT_TTL_SECONDS:-604800}
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+      MAX_CONCURRENT_REQUESTS: ${MAX_CONCURRENT_REQUESTS:-1024}
+      NODE_REPORT_MAX_CONCURRENCY: ${NODE_REPORT_MAX_CONCURRENCY:-16}
+      HEAVY_QUERY_MAX_CONCURRENCY: ${HEAVY_QUERY_MAX_CONCURRENCY:-8}
+      PASSWORD_HASH_MAX_CONCURRENCY: ${PASSWORD_HASH_MAX_CONCURRENCY:-}
+      TRAFFIC_DEDUP_RETENTION_HOURS: ${TRAFFIC_DEDUP_RETENTION_HOURS:-24}
       WEB_USER_DIST: /app/web-user/dist
       WEB_ADMIN_DIST: /app/web-admin/dist
       RUST_LOG: ${RUST_LOG:-info,xboard_core=info,xboard_api=info}
