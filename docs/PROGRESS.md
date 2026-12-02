@@ -274,9 +274,61 @@
 
 ## 十一、 Xray-core v26.11.9 全特性对齐（无内置内核，支持任意外部 Xray v26.11.9 节点后端）
 
-- [x] **UniProxy 节点下发对齐 ([server.rs](file:///d:/机场面板/Xboard/rust-xboard/crates/core/src/services/server.rs))**：`build_node_config_json` 补齐 `finalmask` 透传、VLESS 抗量子 `decryption` 空串规范化、Trojan Reality `server_name` 回退，以及 `reality_settings`（含 `mldsa65Seed`/`mldsa65Verify`/`spider_x`）、`xhttp` `networkSettings`（含 `mode`/`extra`）、`custom_outbounds`/`custom_routes` 完整透传
+- [x] **UniProxy 节点下发与服务端校验对齐 ([server.rs](../crates/core/src/services/server.rs)、[admin/mod.rs](../crates/core/src/services/admin/mod.rs))**：
+  - VLESS 服务端下发自动将客户端专用 `xtls-rprx-vision-udp443` 规范化为 `xtls-rprx-vision`（满足上游 Xray-core v26.11.9 入站流控校验）；`tls = 0` 时不泄露已保留的非活动 `tls_settings`；REALITY 缺失 `dest` 时按 `server_name:server_port` 自动补齐，并兼容 `mldsa65_seed` -> `mldsa65Seed`
+  - 节点保存接口新增严格 JSON 形状校验：`finalmask` 与 XHTTP `extra` 必须为 JSON 对象（拒绝数组/基础类型及 `extra.headers.Host`），`custom_outbounds` 与 `custom_routes` 必须为 JSON 数组
+  - 配套提供 `Xboard-Node v1.13` 补丁 [docs/patches/xboard-node-v1.13-xray-v26.patch](../docs/patches/xboard-node-v1.13-xray-v26.patch)，使节点端实际解析并应用顶层 `finalmask`、REALITY `mldsa65Seed` 及入站 `-udp443` 规范化
 - [x] **跨客户端订阅引擎对齐 (`crates/protocols`)**：
-  - `general`（Xray / v2rayN / v2rayNG / V2Box）：补齐 REALITY 后量子验证公钥 `pqv`（`mldsa65Verify`）、自定义 `spx`、VLESS `encryption`、XHTTP `mode`/`extra` 及 `finalmask`（`fm`）
-  - `clash_meta`（Mihomo）：补齐 `xhttp-opts`（自动映射 `noGRPCHeader`/`xPaddingBytes`/`scMaxEachPostBytes`/`downloadSettings`/`xmux` 等 kebab-case 字段）及 `reality-opts.support-x25519mlkem768`
-  - `shadowrocket` / `stash` / `loon`：补齐 `xtls-rprx-vision-udp443`、`encryption`、`pqv`、XHTTP `mode`/`extra` 与 `fm` 参数
-- [x] **管理端节点表单无损升级 ([NodeFormDrawer.tsx](file:///d:/机场面板/Xboard/rust-xboard/web-admin/src/components/nodes/NodeFormDrawer.tsx))**：补齐 VLESS `encryption`/`decryption`、`xtls-rprx-vision-udp443`、XHTTP `mode`/`extra` JSON、REALITY `mldsa65Seed`/`mldsa65Verify`/`spider_x`、`finalmask` JSON 与 `custom_outbounds`/`custom_routes` JSON 校验编辑，并在编辑保存时无损保留其他未知扩展字段
+  - `general`（Xray / v2rayN / v2rayNG / V2Box）：保留客户端 `xtls-rprx-vision-udp443`，补齐 `pqv`（`mldsa65Verify`）、自定义 `spx`、VLESS `encryption`、XHTTP `mode`/`extra` 及 `finalmask`（`fm`）
+  - `clash_meta`（Mihomo）& `stash`：将 `-udp443` 规范化为 `xtls-rprx-vision`；彻底解耦 `mldsa65Verify` 与 `reality-opts.support-x25519mlkem768`（仅显式开启 `support_x25519mlkem768` 时输出）；完整递归映射 `xhttp-opts` 扩展字段、`xmux` -> `reuse-settings`（含 `max-connections`/`max-concurrency`/`c-max-reuse-times`/`h-max-request-times`/`h-max-reusable-secs`/`h-keep-alive-period`）与 `downloadSettings` -> `download-settings`（Mihomo 输出 `servername`，Stash 输出 `sni`）
+  - `loon`：修正 XHTTP 参数为官方 `xhttp-mode=` 并映射 `xhttp-*` / `xhttp-xmux-*` / `xhttp-download-*` 扩展参数；新增 VLESS Encryption 拆分输出（`encryption-mode`、`encryption-rtt`、`encryption-public-keys`、可选 `encryption-padding`），保留官方支持的 `flow=xtls-rprx-vision-udp443`
+  - `shadowrocket` / `sing-box` / `quantumult_x`：放行 Shadowrocket Trojan XHTTP 订阅过滤器；`sing-box` 与 `quantumult_x` 规范化 `-udp443` -> `xtls-rprx-vision`（`sing-box` 仍按官方传输列表过滤 XHTTP）
+- [x] **管理端节点表单无损与校验修复 ([NodeFormDrawer.tsx](../web-admin/src/components/nodes/NodeFormDrawer.tsx))**：
+  - `finalmask` 与 XHTTP `extra` 严格校验为 JSON 对象（拒绝数组与 `extra.headers.Host`）；清空 WS / XHTTP / HTTPUpgrade / H2 的伪装域名（Host）时同步清理旧 `headers.Host`（保留其他自定义 Header），重新打开不再回弹
+  - 切换 VMess / VLESS / Trojan 的 TLS / REALITY 模式时保留非活动 `tls_settings` / `reality_settings` 与未知扩展字段；新增独立的 `support_x25519mlkem768` 开关及兼容性提示
+
+---
+
+## 十二、 数据完整性、并发一致性、迁移与查询性能全量加固（21 项审计修复）
+
+- [x] **数据库迁移与最小权限部署加固**：
+  - 修复 [20261201000002_security_and_constraints.sql](../migrations/20261201000002_security_and_constraints.sql) 重复 `callback_no` 去重追加后缀可能超过 `VARCHAR(255)` 的问题（改用 `LEFT(o.callback_no, GREATEST(0, 255 - LENGTH('-dup-' || o.id::text)))`）
+  - 新增 [20261201000004_hardening_and_indexes.sql](../migrations/20261201000004_hardening_and_indexes.sql)：将 `v2_order.user_id`、`v2_commission_log.user_id`、`v2_commission_log.invite_user_id` 外键改为 `ON DELETE RESTRICT`；新增 `uq_v2_user_telegram_id` 唯一索引、`idx_v2_user_plan_expired`、`idx_v2_order_plan_pending_user`、`idx_v2_order_paid_effective_at`、`idx_v2_commission_log_created_at` 复合/局部索引；新增 `v2_traffic_report_dedup` 流量上报幂等表与 `v2_async_job` / `v2_traffic_pending_check` 租约列
+  - 重构 [docker-compose.yml](../docker-compose.yml)、[deploy/postgres/01-init-roles.sh](../deploy/postgres/01-init-roles.sh) 与 [config.rs](../crates/core/src/config.rs)：移除 `./migrations:/docker-entrypoint-initdb.d` 重复挂载，分离非超管迁移角色 `xboard_migrator`（`MIGRATION_DATABASE_URL` 启后即关）与纯 DML 运行时角色 `xboard_app`（`DATABASE_URL`）
+- [x] **节点组隔离、流量上报幂等去重与 `u + d` 溢出防护**：
+  - [server.rs](../crates/core/src/services/server.rs)、[routes/server.rs](../crates/api/src/routes/server.rs) 与 [ws.rs](../crates/api/src/ws.rs)：彻底关闭空权限组跳过隔离的漏洞；所有流量、设备、在线数上报及 WS `report.devices` 均严格校验节点 `group_ids`，空组直接拒绝且不广播；`/UniProxy/push`、`/v2/server/push`、`/v2/server/report`、Tidalab 支持可选 `Idempotency-Key` / `X-Batch-Id` / `batch_id` 事务内幂等去重；仅对实际更新的合法用户入队 `v2_traffic_pending_check`
+  - 统一四张流量表（`v2_user`/`v2_stat_user`/`v2_server`/`v2_stat_server`）单向封顶上限 `4.5e18`（`u + d <= 9e18 < i64::MAX`），并将 [client.rs](../crates/core/src/services/client.rs)、[user.rs](../crates/core/src/services/user.rs)、[pg_store.rs](../crates/core/src/services/admin/pg_store.rs)、[statistical.rs](../crates/core/src/services/statistical.rs) 全部 `u + d` 与 `SUM(u + d)::BIGINT` 升级为 `::numeric` 与安全上限截断
+- [x] **交易、容量、优惠券与补单原子化**：
+  - 支付回调验签 [payment.rs](../crates/core/src/services/payment.rs) -> [guest.rs](../crates/api/src/routes/guest.rs) -> [order.rs](../crates/core/src/services/order.rs) 全程透传并核对 `payment_id`，且对 `callback_no` 查重与落库统一 `trim()`
+  - 限量套餐改为「下单预留（计入 `status IN (0, 1)` 待付/处理中订单，取消自动释放）+ 开通前按 `v2_plan -> v2_order -> v2_user` 全局锁序复核容量」；[plan.rs](../crates/core/src/services/plan.rs) 补齐新购 `sell = false` 校验；用户取消、超时批量取消与后台取消 3 条路径全部在同事务内归还限量优惠券 `limit_use`
+  - [admin_ops.rs](../crates/core/src/services/admin_ops.rs) 的 `AdminOpsService::open` 改用同事务 `reset_user_traffic_in_tx`，彻底消除先提交 `COMPLETED` 后忽略流量重置失败的问题
+- [x] **后台筛选、认证、风控、任务队列与统计运维**：
+  - [pg_store.rs](../crates/core/src/services/admin/pg_store.rs) 与 [admin/mod.rs](../crates/core/src/services/admin/mod.rs)：所有用户筛选统一包裹 `AND ((...))` 阻断 `OR` 越界与游标死循环；拒绝未知筛选字段和空 `filtered` 范围；按列类型严格绑定 `UUID` / `TIMESTAMPTZ` 数组；导出与群发改用键集游标分页消除 `LIMIT 10000` 截断
+  - [auth.rs](../crates/core/src/auth.rs) 对 Sanctum 令牌 `last_used_at` 改为 60s 节流更新；[passport.rs](../crates/core/src/services/passport.rs) 全部失败计数改用原子 `pg_kv_incr_with_ttl`、邮件冷却改用原子 `pg_kv_set_nx`；[telegram.rs](../crates/core/src/services/telegram.rs) 补齐 `/bind` 重复 `chat_id` 校验与 `WHERE telegram_id IS NULL` 保护
+  - [traffic_reset_admin.rs](../crates/core/src/services/traffic_reset_admin.rs) 定时与手动重置均在 `FOR UPDATE` 行锁内重验到期状态并读取最新流量写日志；[queue.rs](../crates/jobs/src/queue.rs) 增加 30s 周期僵尸租约回收与 `lease_token` 完成校验；[tasks.rs](../crates/jobs/src/tasks.rs) 流量超额改为先租约领取后确认删除，到期/流量提醒改为键集游标分页消除 2,000 行饥饿
+  - [ops_cli.rs](../crates/core/src/ops_cli.rs) 加固 `clear-user` 保护资金/客服/历史订单及佣金账号，并将 `migrate-from-v2b` 设置与实体合并到单一数据库事务提交；[statistical.rs](../crates/core/src/services/statistical.rs) 统一仪表盘与日报按 `COALESCE(paid_at, created_at)` 归属已支付收入并补齐外层 `WHERE` 时间边界
+
+---
+
+## 十三、 高并发吞吐、缓存合并与多实例扩展性优化（22 项）
+
+- [x] **全局共享限流、分类配额与密码哈希许可所有权**：
+  - [crates/api/src/lib.rs](../crates/api/src/lib.rs)、[config.rs](../crates/core/src/config.rs)、[docker-compose.yml](../docker-compose.yml)：将进程并发限流从按路由独立实例替换为 `tower::limit::GlobalConcurrencyLimitLayer`，并为节点接口（`NODE_REPORT_MAX_CONCURRENCY`，默认 16）和后台/订阅重查询（`HEAVY_QUERY_MAX_CONCURRENCY`，默认 8）配置独立共享配额，防止突发上报占满 32 连接 DB 池；同步透传 Compose 环境变量
+  - [password.rs](../crates/core/src/crypto/password.rs)：支持 `PASSWORD_HASH_MAX_CONCURRENCY` 按宿主机 CPU/内存配置并发，将 `OwnedSemaphorePermit` 移入 `spawn_blocking` 闭包内部持有，请求提前取消不再过早释放许可
+- [x] **节点热路径零装箱、ETag 预序列化缓存与机器鉴权减查**：
+  - [routes/server.rs](../crates/api/src/routes/server.rs) & [services/server.rs](../crates/core/src/services/server.rs)：V2 `/server/report`、`/UniProxy/push` 与 Tidalab 上报改为类型化 `process_traffic_typed` 直传（消除 `HashMap<String, Value>` 往返装箱），并将在线人数/推送时间与节点负载/时间合并为单次 `set_cache_json_batch` 写入
+  - 新增 [20261201000005_perf_and_multinode.sql](../migrations/20261201000005_perf_and_multinode.sql) 引入 `v2_server.config_version`、`v2_ws_node_outbox` 表及清理/优先队列索引；流量累加不再更新 `v2_server.updated_at`，[user.rs](../crates/core/src/services/user.rs) 节点列表 `cache_key` 改由 `config_version` + 有效倍率 + 在线态构成；`/UniProxy/config` 与 `/UniProxy/user` 启用 `moka` `try_get_with` 预序列化 `(bytes, sha1)` 缓存与 15s 心跳防抖，并通过 `NodeRegistry` 版本纪元在节点/路由/封禁/超额/重置变更时即时失效
+  - [auth.rs](../crates/core/src/auth.rs)：`verify_node_v2` 合并 `v2_server_machine` + `v2_server` 为单次 `LEFT JOIN` 查询（`find_machine_with_node`），并将 `last_seen_at` 更新节流至每机每 30s 最多一次
+  - 移除 `save_machine_status` 中 5% 随机在线 `DELETE`，统一由定时任务分批清理；`v2_traffic_report_dedup` 保留期改为可配置（`TRAFFIC_DEDUP_RETENTION_HOURS`，默认 24h）
+- [x] **WebSocket 写任务先行、字节背压、合并广播与多实例 Outbox**：
+  - [ws.rs](../crates/api/src/ws.rs) & [node_registry.rs](../crates/core/src/services/node_registry.rs)：在 `auth.success` 与 `push_full_sync_async` 之前先行启动 `writer_task`，为每条连接增加 4 MiB 待发送字节上限（`WS_MAX_PENDING_BYTES`），初始全量同步走异步背压发送避免多节点机器丢帧；断连清理先注销注册表再等待写任务退出
+  - `broadcast_device_sync_for_groups` 改为单条 SQL `fetch_available_user_ids_by_groups` 批量拉取全分组可用用户；WS `report.devices` 通过 120ms 窗口合并器（`schedule_device_sync_broadcast`）去重突发广播
+  - `NodeRegistry` 接入 PostgreSQL `v2_ws_node_outbox` + `LISTEN/NOTIFY`（5s 兜底轮询），`AsyncJob::NodeUserSync` 与 `check:traffic-exceeded` 跨副本投递 `sync.user.delta`
+- [x] **订阅单飞加载、预解析模板、快速 `HEAD` 与静态资源预压缩**：
+  - [services/client.rs](../crates/core/src/services/client.rs) & [routes/client.rs](../crates/api/src/routes/client.rs)：节点与模板缓存升级为 Moka `try_get_with` 单飞去重；`HEAD` 订阅请求走 `prepare_subscription_head` + `render_subscription_headers` 跳过套餐/节点/模板加载与正文渲染；Clash/Mihomo/Stash/Sing-box 及大节点数订阅在有界信号量保护下切入 `spawn_blocking`
+  - [crates/protocols](../crates/protocols/src/helpers.rs)：预解析并缓存 YAML/JSON 模板 AST 与编译正则，静态提升 UA 版本正则，代理组正则去重改为顺序保持 `HashSet`
+  - [mail.rs](../crates/core/src/services/mail.rs) 启用 `lettre` `pool` 特性并按 SMTP 配置复用连接池；[user.rs](../crates/core/src/services/user.rs) 用户仪表盘统计合并为单条 SQL；[spa.rs](../crates/api/src/spa.rs) & [Dockerfile](../Dockerfile) 支持构建期预压缩（`.zst`/`.br`/`.gz`）直出、`Vary: Accept-Encoding` 与 64 MiB 有界内存缓存
+- [x] **设备心跳防抖、小批量流量重置与异步任务队列隔离**：
+  - [device.rs](../crates/core/src/services/device.rs)：`v2_user_node_device` 冲突更新增加 60s 心跳防抖阈值（`WHERE last_seen_at < EXCLUDED.last_seen_at - 60s`）并仅失效实际变更用户缓存
+  - [traffic_reset_admin.rs](../crates/core/src/services/traffic_reset_admin.rs)：定时重置改为每 100 用户一组单事务（`ORDER BY id ASC FOR UPDATE` + `UNNEST` 批量清零与批量写日志），异常块自动降级单用户隔离
+  - [queue.rs](../crates/jobs/src/queue.rs) & [tasks.rs](../crates/jobs/src/tasks.rs)：PG 异步队列空闲轮询改为 500ms→5s 指数退避+抖动、外部通知（`send_email`/`send_telegram`）限额半数 Worker 且核心队列优先领取、失败重试改写 `available_at` 立即释放 Worker；`check:traffic-exceeded` 改为 40s 预算内连续多批 500 用户排空并观测最老积压时长

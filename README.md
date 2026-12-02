@@ -1,181 +1,382 @@
-# Xboard Rust
+<div align="center">
 
-使用 **Rust + PostgreSQL + React 19**（可选 Redis 缓存）完整重写的下一代代理面板与节点管理后端，默认只需 **PostgreSQL** 即可启动全部能力，节点与用户规模增长后可在后台一键热启用 Redis 缓存（无需重启、断开自动回退）。保持对 **V2bX / XrayR / Xboard-Node**（UniProxy HTTP + WebSocket）及主流客户端订阅格式的全面兼容。
+# ⚡ Xboard Rust
+
+**下一代高性能代理面板与节点编排后端 — 使用 Rust + PostgreSQL + React 19 完整重写**
+
+[![CI](https://github.com/huangming774/rust-xboard/actions/workflows/ci.yml/badge.svg)](https://github.com/huangming774/rust-xboard/actions/workflows/ci.yml)
+[![Docker GHCR](https://github.com/huangming774/rust-xboard/actions/workflows/docker.yml/badge.svg)](https://github.com/huangming774/rust-xboard/actions/workflows/docker.yml)
+[![Release](https://github.com/huangming774/rust-xboard/actions/workflows/release.yml/badge.svg)](https://github.com/huangming774/rust-xboard/actions/workflows/release.yml)
+[![Rust](https://img.shields.io/badge/Rust-Edition%202024-DEA584?logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16%20%2F%2017-4169E1?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
+[![React](https://img.shields.io/badge/React-19%20%2B%20Tailwind%20v4-61DAFB?logo=react&logoColor=black)](https://react.dev/)
+[![License](https://img.shields.io/badge/License-MIT-10B981.svg)](./Cargo.toml)
+
+<p>
+  <a href="#-核心亮点">核心亮点</a> •
+  <a href="#-系统架构">系统架构</a> •
+  <a href="#-协议与客户端兼容矩阵">协议矩阵</a> •
+  <a href="#-xray-core-v26119-全特性对齐">Xray v26.11.9</a> •
+  <a href="#-快速部署docker-compose">快速部署</a> •
+  <a href="#-高并发与安全工程设计">性能与安全</a> •
+  <a href="#-环境变量参考">环境变量</a> •
+  <a href="#-运维-cli-工具">运维 CLI</a> •
+  <a href="#-本地开发与测试">本地开发</a>
+</p>
+
+</div>
 
 ---
 
-## 核心特性
+> [!TIP]
+> **默认零 Redis 依赖，单库即启**：开箱仅需 **PostgreSQL** 即可运行完整面板、实时节点 WebSocket、分布式定时任务与持久化异步队列；当业务规模增长时，可随时挂载 Redis 并在后台**一键热启用 Redis 读缓存**（无需重启、断开自动熔断回退 PostgreSQL、恢复自动重连）。
 
-- **高性能单二进制、默认仅需 PostgreSQL**：基于 Rust Cargo Workspace（`Axum` + `Tokio` + `SQLx` + `utoipa`），内嵌定时任务调度器（PostgreSQL 分布式锁）、持久化异步队列、节点 WebSocket 长连接、进程内热点缓存与双端静态站点托管（SPA Fallback）。
-- **可选 Redis 读缓存热切换与自动回退**：小规模部署零 Redis 运维；规模扩大后按需接入 Redis 并在后台打开「启用 Redis 缓存」开关，面板先校验 `REDIS_URL` 连通性再无重启生效；Redis 临时断开时自动熔断回退 PostgreSQL，恢复后自动重连。
-- **零浮点精确账务与流量**：金额（余额、订单、佣金、手续费）统一使用 `i64`（单位：分），流量统一使用 `i64`（单位：字节），倍率与费率采用整数基点（`bps`），杜绝浮点精度漂移。
-- **100% 节点协议兼容**：完整实现 UniProxy V1/V2 HTTP（`config` / `user` / `push` / `alive` / `alivelist` / `status` + SHA-1 ETag `304 Not Modified`）与原生 Axum WebSocket 实时同步，覆盖 Shadowsocks（含 2022）、VMess、VLESS（Reality/WS/gRPC）、Trojan、Hysteria/Hysteria2、TUIC、AnyTLS、Socks、HTTP、Naive、Mieru。
-- **11 种客户端订阅引擎**：`crates/protocols` 无 IO 纯函数引擎，支持 Clash、ClashMeta (Mihomo)、Sing-Box、Surge、QuantumultX、Shadowrocket、Loon、Stash、Surfboard、Shadowsocks (SIP008) 与 General Base64，自动输出 `subscription-userinfo` 响应头及到期/流量提示节点。
-- **内置 7 种支付网关与 Telegram Bot**：EPay、AlipayF2F（强制 RSA2）、Stripe、BTCPay、Coinbase Commerce、CoinPayments、MGate；内置 Telegram Webhook 绑定/查流量/工单回复与管理员告警。
-- **现代化 React 19 双端前端**：用户端（`web-user`）与管理后台（`web-admin`）基于 `openapi.json` 自动生成 100% 类型安全 SDK（`openapi-typescript` + `openapi-fetch`），支持亮/暗色主题与中/英/繁/俄多语言。
-- **生产级安全加固**：`unsafe_code = "forbid"`、强熵 `JWT_SECRET` 校验与可吊销会话、双层 `governor` IP 限流、白名单 CORS 与安全响应头、可信代理 `X-Forwarded-For` 解析、全网关实付金额与终态核验、出站 SSRF 防护、Argon2id 并发隔离、CSV/LIKE/订阅模板注入防护。
+**Xboard Rust** 是面向生产环境打造的现代代理运营与节点管理平台。后端采用纯 Rust 单二进制架构（`Axum 0.8` + `Tokio` + `SQLx 0.9` + `utoipa`），前端内置基于 **React 19** 的用户端与管理端双 SPA 静态托管，完整兼容 **V2bX / XrayR / Xboard-Node**（UniProxy HTTP V1/V2 + 原生 WebSocket）及 **11 种主流代理协议与 11 种客户端订阅格式**，并原生对齐 **Xray-core v26.11.9** 最新协议特性。
 
 ---
 
-## 项目结构
+## ✨ 核心亮点
 
-```text
-rust-xboard/
-├── crates/
-│   ├── core/            # 领域模型、SQLx/Redis 存储、认证、安全、支付网关与全部业务服务
-│   ├── protocols/       # 11 种客户端订阅纯函数渲染引擎
-│   ├── jobs/            # 10 项周期定时任务（PostgreSQL 分布式锁）与持久化异步工作池
-│   └── api/             # Axum HTTP/WS 路由、中间件、OpenAPI 导出、静态托管与 CLI 二进制
-├── migrations/          # PostgreSQL SQLx 迁移脚本（JSONB / TIMESTAMPTZ / 约束与复合索引）
-├── rules/               # 内置客户端默认分流规则模板
-├── web-user/            # React 19 + Vite + Tailwind v4 + TanStack 用户端前端
-├── web-admin/           # React 19 + Vite + Tailwind v4 + TanStack + Recharts 管理后台
-├── docs/
-│   ├── REWRITE_SPEC.md  # 架构规范与核心约束
-│   └── PROGRESS.md      # 模块迁移与安全修复进度清单
-├── openapi.json         # 自动导出的 OpenAPI 3.0.3 接口契约
-├── Dockerfile           # 多阶段生产构建镜像（前端 + Rust Release + debian-slim）
-├── docker-compose.yml   # 一键编排（默认仅 postgres + xboard-rust；可选 --profile redis）
-└── .env.example         # 环境变量配置模板
+| 维度 | 能力说明 |
+| :--- | :--- |
+| **🚀 单二进制全栈一体** | 单一 `xboard-api` 二进制内嵌 HTTP API、原生 Axum WebSocket 节点中心、10 项定时任务调度器、持久化异步任务池与双端 SPA 预压缩静态托管（`.zst`/`.br`/`.gz` 直出 + 64 MiB 内存缓存）。 |
+| **🐘 PostgreSQL 优先 + Redis 热切换** | 验证码、一次性登录、分布式锁、设备心跳、异步任务队列与多实例 WS Outbox 均由 PostgreSQL 承接；可选开启 Redis L2 读缓存并支持 10s 跨副本状态同步与 15s 自动熔断回退。 |
+| **💰 零浮点精确账务与流量** | 全链路禁用 `f32`/`f64` 计费：余额、订单、佣金统一使用 `i64`（分），流量统一使用 `i64`（字节），倍率与费率采用 `i128` 整数基点（`bps`），数据库聚合使用 `::numeric` 防 `BIGINT` 溢出。 |
+| **🌐 完整节点协议 & Xray v26.11.9** | 全面兼容 UniProxy V1/V2 HTTP（含预序列化 SHA-1 ETag `304`）、Tidalab 兼容接口及原生多路复用 WebSocket；支持 VLESS Encryption（ML-KEM-768）、REALITY ML-DSA-65（`pqv`/`mldsa65Seed`）、XHTTP（`mode`/`extra`/`xmux`/`downloadSettings`）与 `finalmask`。 |
+| **📦 11 种纯函数订阅渲染引擎** | `crates/protocols` 零 IO 引擎覆盖 Clash、Mihomo、Sing-Box、Surge、QuantumultX、Shadowrocket、Loon、Stash、Surfboard、SIP008 与 General Base64；支持预解析模板 AST 缓存、`HEAD` 零正文快速响应头与大订阅 `spawn_blocking` 隔离渲染。 |
+| **💳 7 种支付网关 & Telegram Bot** | 内置 EPay、AlipayF2F（强制 RSA2，禁 SHA-1）、Stripe、BTCPay、Coinbase Commerce、CoinPayments、MGate；支持 Telegram Webhook 账户绑定、流量查询、工单回复及节点离线/业务告警。 |
+| **🎨 现代化 React 19 双端前端** | 基于 `openapi.json` 生成 100% 类型安全 SDK（`openapi-typescript` + `openapi-fetch`）；用户端内置 **8 种语言**（简/繁中、英、日、俄、法、西、阿拉伯语含自动 RTL 布局）与亮暗主题；后台支持动态 `secure_path` 挂载与无损节点表单编辑。 |
+| **🛡️ 生产级安全与多实例扩展** | `unsafe_code = "forbid"`、PostgreSQL 迁移/运行双角色最小权限隔离（`xboard_migrator` / `xboard_app`）、强熵 `JWT_SECRET` + 可吊销会话、双层 `governor` IP 限流、出站 SSRF 防护、限量套餐下单预留 + 开通复核、流量上报事务幂等去重与 `LISTEN/NOTIFY` 跨实例 WS 推送。 |
+
+---
+
+## 🏗️ 系统架构
+
+```mermaid
+flowchart TB
+    subgraph Clients["客户端与浏览器"]
+        Browser["用户端 SPA / 管理后台 SPA<br/>(React 19 · 8 语言 · 预压缩静态托管)"]
+        SubClient["订阅客户端<br/>(Mihomo / Sing-Box / Surge / Loon / Shadowrocket / v2rayN ...)"]
+        Nodes["代理节点 / 托管宿主机<br/>(Xray-core v26.11.9 / V2bX / XrayR / Xboard-Node)"]
+    end
+
+    subgraph API["xboard-api 单二进制进程 (Rust / Axum 0.8 / Tokio)"]
+        Middleware["请求入口层<br/>GlobalConcurrencyLimitLayer · 节点/重查询独立配额 · Governor IP 限流 · CORS/CSP"]
+        HTTP["REST API & SPA 托管<br/>Auth / Commerce / Admin(dynamic secure_path) / UniProxy V1&V2 / Precompressed SPA"]
+        SubEngine["订阅渲染管线<br/>Moka try_get_with 单飞缓存 · HEAD 零正文快路径 · 模板 AST 缓存 · spawn_blocking 隔离"]
+        WS["原生 WebSocket 注册中心<br/>写任务先行 · 4 MiB 字节背压 · 120ms 设备广播合并 · PG Outbox 监听器"]
+        Jobs["内置调度器与工作池 (xboard-jobs)<br/>10 项 Cron (PG 分布式锁) · 自适应退避轮询 · 外部通知半数隔离 · available_at 异步重试"]
+    end
+
+    subgraph Data["数据与外部服务"]
+        PG[("PostgreSQL 16 / 17 (必选核心)<br/>xboard_migrator 启后即关 · xboard_app 最小权限 DML<br/>v2_async_job · v2_ws_node_outbox · LISTEN/NOTIFY")]
+        Redis[("Redis 7 (可选热切换)<br/>L2 读缓存 · Auth Pub/Sub 失效 · 15s 自动熔断回退")]
+        Ext["外部集成<br/>7 种支付网关 · Telegram Bot API · Lettre 连接池 SMTP"]
+    end
+
+    Browser --> Middleware
+    SubClient --> Middleware
+    Nodes -->|"UniProxy HTTP / ETag 304"| Middleware
+    Nodes <-->|"WebSocket 实时双向同步"| WS
+
+    Middleware --> HTTP
+    Middleware --> SubEngine
+    HTTP --> PG
+    SubEngine --> PG
+    WS <-->|"v2_ws_node_outbox + LISTEN/NOTIFY"| PG
+    Jobs <--> PG
+    HTTP -.->|"可选 L2 缓存"| Redis
+    WS -.->|"可选 L2 缓存"| Redis
+    Jobs --> Ext
+    HTTP --> Ext
 ```
 
 ---
 
-## 快速开始（Docker Compose）
+## 🌐 协议与客户端兼容矩阵
 
-### 1. 配置环境变量
+### 1. 支持的 11 种节点协议
+
+| 协议 (`type`) | 传输 / 安全能力 | 亮点支持 |
+| :--- | :--- | :--- |
+| **VLESS** | TCP / WS / gRPC / HTTPUpgrade / **XHTTP** · TLS / **REALITY** | Xray v26.11.9 **VLESS Encryption（ML-KEM-768）**、**REALITY ML-DSA-65**、`finalmask`、入站 `-udp443` 自动规范化、ECH、uTLS、Multiplex |
+| **Trojan** | TCP / WS / gRPC / **XHTTP** · TLS / **REALITY** | 完整 `reality_settings`（含 `mldsa65Seed`）、`finalmask`、Shadowrocket/Mihomo/Loon 订阅映射 |
+| **Shadowsocks** | Plain / **SS2022** (`2022-blake3-*`) · obfs / v2ray-plugin | 精确复刻 `derive_server_key` 与 `{serverKey}:{userKey}` 密钥派生 |
+| **VMess** | TCP / WS / gRPC / H2 / HTTPUpgrade · TLS | 兼容 Legacy / AEAD、`tls_settings` 与 `multiplex` |
+| **Hysteria / Hysteria2** | UDP · TLS / Salamander Obfs | 端口跳跃（`20000-30000`）、上下行带宽声明、v1/v2 双版本兼容 |
+| **TUIC** | QUIC (v5) · TLS | 拥塞控制（`bbr`/`cubic`）、`zero_rtt_handshake`、ALPN |
+| **AnyTLS** | TLS · 动态填充方案 | 内置默认 `padding_scheme`、支持 ECH 与客户端版本过滤 |
+| **Socks / HTTP / Naive / Mieru** | TCP / UDP / TLS | 完整 UniProxy 配置下发与按客户端能力自动筛选 |
+
+### 2. 支持的 11 种客户端订阅格式
+
+| 客户端 / `flag` | Content-Type | 核心特性与 Xray v26.11.9 适配 |
+| :--- | :--- | :--- |
+| **Clash Meta (Mihomo)** (`meta` / `mihomo`) | `text/yaml` | 递归映射 `xhttp-opts`（`reuse-settings` / `download-settings`）、独立 `support-x25519mlkem768` 开关、`-udp443` 规范化、缓存 AST + `HashSet` 顺序去重 |
+| **Stash** (`stash`) | `text/yaml` | 完整映射 `xhttp-opts` / `xmux` / `download-settings`（`sni`）与客户端版本过滤 |
+| **Clash Classic** (`clash`) | `text/yaml` | 自动输出 `profile-web-page-url`、`content-disposition`、自定义模板覆写 |
+| **Sing-Box** (`sing-box` / `sfa` / `sfi`) | `application/json` | 自动识别内核版本（1.11 / 1.12 / 1.13+ 语法适配）、预解析 JSON 模板缓存、静态正则匹配 |
+| **General / Xray** (`v2rayn` / `v2rayng` / `v2box`) | `text/plain` (Base64) | 保留客户端 `flow=xtls-rprx-vision-udp443`、完整输出 `pqv`、`spx`、`encryption`、XHTTP `mode`/`extra` 及 `fm`（`finalmask`） |
+| **Loon** (`loon`) | `text/plain` | 官方 `xhttp-mode=` + `xhttp-xmux-*` + `xhttp-download-*` 映射；拆解 VLESS Encryption 为 `encryption-mode` / `encryption-rtt` / `encryption-public-keys` |
+| **Shadowrocket** (`shadowrocket`) | `text/plain` (Base64) | 放行 VLESS/Trojan XHTTP、状态信息行与流量到期虚拟节点 |
+| **Surge / Surfboard** (`surge` / `surfboard`) | `application/octet-stream` / `text/plain` | 托管订阅头（`#!MANAGED-CONFIG`）、`$subs_link`/`$subs_domain` 注入与安全域过滤 |
+| **Quantumult X** (`quantumult%20x`) | `text/plain` (Base64) | 自动规范化流控并过滤不支持的传输层 |
+| **Shadowsocks SIP008** (`shadowsocks`) | `application/json` | 标准 SIP008 JSON 在线配置格式 |
+
+> [!NOTE]
+> 所有 11 种订阅协议在收到 **`HEAD`** 请求时均走 `prepare_subscription_head` + `render_subscription_headers` 快路径：直接返回与 `GET` 完全一致的 `Content-Type`、`subscription-userinfo`、`profile-title`、`content-disposition` 等响应头，**零节点查询、零模板解析、零正文渲染**。
+
+### 3. 内置支付网关与通知渠道
+
+- **支付网关（7 种）**：`EPay`、`AlipayF2F`（强制 `RSA2`）、`Stripe`、`BTCPay`、`Coinbase Commerce`、`CoinPayments`、`MGate` — 全链路回调通道绑定校验（`payment_id`）+ 跨订单 `(payment_id, callback_no)` 防重放唯一索引 + 金额严格核对。
+- **消息通知**：内置 **Telegram Bot**（Webhook 跨副本去重、`/bind` 唯一绑定保护、查流量、工单回复、管理员订单/离线告警）与 **Lettre 连接池 SMTP**（按配置热替换复用连接，支持数据库自定义 HTML 模板）。
+
+---
+
+## 🔬 Xray-core v26.11.9 全特性对齐
+
+本面板保持**零内置代理内核**架构，可直接对接任意外部 **Xray-core v26.11.9** 节点程序：
+
+1. **服务端严格合规**：后台校验 `finalmask` 与 XHTTP `extra` 必须为合法 JSON 对象（拒绝数组与冲突的 `extra.headers.Host`），`custom_outbounds`/`custom_routes` 必须为 JSON 数组；下发 UniProxy 配置时自动将 VLESS 客户端流控 `xtls-rprx-vision-udp443` 规范化为服务端接受的 `xtls-rprx-vision`，且在 `tls = 0` 时屏蔽已保留的非活动 TLS/REALITY 字段。
+2. **后台无损编辑**：管理端 [NodeFormDrawer.tsx](web-admin/src/components/nodes/NodeFormDrawer.tsx) 在切换 TLS/REALITY 模式时完整保留非活动配置与未知扩展字段；清空伪装域名（Host）时同步清理旧 `headers.Host` 且保留其他自定义 Header。
+3. **现成节点端补丁**：由于上游现成 `Xboard-Node v1.13` 尚未透传顶层 `finalmask` 与 REALITY `mldsa65Seed`，仓库随附可直接应用的补丁文件 [docs/patches/xboard-node-v1.13-xray-v26.patch](docs/patches/xboard-node-v1.13-xray-v26.patch)：
 
 ```bash
+# 在 Xboard-Node v1.13 源码目录中应用补丁并升级 Xray-core v26.11.9 依赖
+git apply /path/to/rust-xboard/docs/patches/xboard-node-v1.13-xray-v26.patch
+```
+
+---
+
+## 🚀 快速部署（Docker Compose）
+
+### 第 1 步：准备环境变量
+
+```bash
+git clone https://github.com/huangming774/rust-xboard.git
+cd rust-xboard
 cp .env.example .env
 ```
 
-编辑 `.env`，**必须**为以下敏感变量填入高熵随机值（启动时会拒绝空值、弱口令或示例占位符）：
+编辑 `.env`，为数据库凭据与 JWT 密钥生成强随机值（程序启动时会拒绝空值、弱口令或示例占位符）：
 
 ```bash
-# 生成数据库密码与 JWT 密钥示例
-openssl rand -hex 24   # -> POSTGRES_PASSWORD
+# 分别生成 PostgreSQL 超管密码、迁移角色密码、应用角色密码与 >=32 字节 JWT 密钥
+openssl rand -hex 24   # -> POSTGRES_PASSWORD / POSTGRES_MIGRATOR_PASSWORD / POSTGRES_APP_PASSWORD
 openssl rand -hex 32   # -> JWT_SECRET
 ```
 
-如部署在 Nginx / Caddy / Cloudflare 等反向代理后，建议按需配置：
+> [!IMPORTANT]
+> **最小权限数据库隔离**：首次初始化 PostgreSQL 时，[deploy/postgres/01-init-roles.sh](deploy/postgres/01-init-roles.sh) 会自动创建两个非超管角色：
+> - `xboard_migrator`（`MIGRATION_DATABASE_URL`）：仅在启动执行 SQLx 迁移时连接，完成后立即关闭连接池。
+> - `xboard_app`（`DATABASE_URL`）：运行时 API 专用纯 DML 角色（无 DDL/DROP/超管权限）。
 
-- `TRUSTED_PROXIES`：可信反代 CIDR（逗号分隔，例如 `127.0.0.1/32,172.16.0.0/12`），未配置时将忽略 `X-Forwarded-For` 防止 IP 伪造。
-- `CORS_ALLOWED_ORIGINS`：允许跨域的前端源列表（逗号分隔，补充系统配置中的 `app_url`）。
+### 第 2 步：启动服务
 
-### 2. 启动服务
-
-默认模式（仅 PostgreSQL + 面板，无需 Redis，直接拉取 GHCR 预构建多架构镜像 `linux/amd64` / `linux/arm64`）：
+**方式 A — 默认纯 PostgreSQL 模式（推荐，零 Redis 运维，拉取 GHCR 多架构镜像 `amd64`/`arm64`）**：
 
 ```bash
 docker compose pull
 docker compose up -d
 ```
 
-如需从本地源码自行构建镜像：
+**方式 B — 从本地源码自行构建**：
 
 ```bash
 docker compose up -d --build
 ```
 
-当节点与用户规模增长需要启用可选 Redis 缓存时：在 `.env` 中设置 `REDIS_URL=redis://redis:6379/0`，然后执行：
+**方式 C — 规模增长后启用可选 Redis 读缓存**：
+
+1. 在 `.env` 中取消注释或填入 `REDIS_URL=redis://redis:6379/0`。
+2. 启动 Redis Profile：
+   ```bash
+   docker compose --profile redis up -d
+   ```
+3. 登录管理后台 → **系统设置** → 打开 **「启用 Redis 缓存」** 开关，无需重启即可跨实例热生效。
+
+### 第 3 步：初始化管理员与站点密钥
 
 ```bash
-docker compose --profile redis up -d
+docker compose exec xboard-rust xboard-cli install \
+  --email admin@example.com \
+  --password 'YourStrongPassword123!'
 ```
 
-最后登录管理后台 →「系统设置」打开 **「启用 Redis 缓存」** 开关即可（自动检测连通性并跨实例热生效，无需重启）。
+该命令将校验迁移状态、创建管理员账号并自动生成随机 `server_token` 与后台隐藏路径 `secure_path`。
 
-默认监听端口为 `7001`（可通过 `.env` 中 `APP_PORT` 修改），健康检查接口为 `GET /api/v1/health`。
+- 健康检查：`GET http://<host>:7001/api/v1/health`
+- 用户端入口：`http://<host>:7001/`
+- 管理端入口：`http://<host>:7001/<install 输出的 secure_path>`
 
-### 3. 初始化管理员与站点密钥
+### 反向代理注意事项（Nginx / Caddy）
 
-首次启动后执行安装命令（自动执行数据库迁移、创建管理员账号并生成随机 `server_token` 与后台安全路径 `secure_path`）：
+若前置 Nginx / Caddy / Cloudflare：
+1. 在 `.env` 中配置 `TRUSTED_PROXIES`（例如 `127.0.0.1/32,172.16.0.0/12`），未配置时后端会主动忽略 `X-Forwarded-For` 以防伪造客户端 IP。
+2. 为 `/ws` 与 `/api/v2/server/ws` 开启 `Upgrade` / `Connection` 透传，保障节点 WebSocket 实时长连接。
 
-```bash
-docker compose exec xboard-rust xboard-cli install --email admin@example.com --password 'YourStrongPassword123!'
+---
+
+## ⚙️ 高并发与安全工程设计
+
+<details>
+<summary><b>📊 点击展开：22 项高并发性能优化一览</b></summary>
+
+1. **进程级全局限流 + 分类配额**：使用 `tower::limit::GlobalConcurrencyLimitLayer` 共享进程总并发，并为节点上报（`NODE_REPORT_MAX_CONCURRENCY`）和后台/订阅重查询（`HEAVY_QUERY_MAX_CONCURRENCY`）分配独立配额，防止慢查询或节点风暴耗尽 PG 连接池。
+2. **节点热路径零装箱 + 批量写**：V2 `/server/report`、`/UniProxy/push`、Tidalab 流量直接走类型化 `process_traffic_typed`；在线数/推送时间与负载状态合并单次 `set_cache_json_batch`；流量更新不再改动 `v2_server.updated_at` 与 `config_version`。
+3. **节点拉取预序列化 ETag 缓存**：`/UniProxy/config` 与 `/UniProxy/user` 通过 `moka::try_get_with` 共享预序列化 `(bytes, sha1)` 快照与 15s 心跳防抖；节点/路由/封禁/重置/超额变更时通过 `NodeRegistry` 纪元即时失效。
+4. **机器鉴权单查 + 心跳节流**：`verify_node_v2` 以单条 `LEFT JOIN` + `to_jsonb` 获取机器与绑定节点，并将 `last_seen_at` 节流为每机每 30s 最多写一次。
+5. **WebSocket 写任务先行 + 4 MiB 字节背压 + 合并广播 + 多实例 Outbox**：连接建立时先启动 `writer_task` 再异步流式推送初始 `sync.config`/`sync.users`；每连接强制 4 MiB 待发字节上限；`report.devices` 经 120ms 窗口合并与单条批量 SQL 查询；`v2_ws_node_outbox` + PostgreSQL `LISTEN/NOTIFY` 实现跨副本实时推送 `sync.user.delta`。
+6. **订阅单飞去重 + 预解析模板 + 快速 `HEAD` + `spawn_blocking`**：节点列表与自定义模板改用 `try_get_with` 防缓存击穿；YAML/JSON 模板 AST 与正则全量缓存；代理组去重改为 `O(N)` 顺序保持 `HashSet`；`HEAD` 零查节点零渲染；大订阅在有界信号量下切入 `spawn_blocking`。
+7. **密码哈希许可闭包所有权**：`OwnedSemaphorePermit` 移入 `spawn_blocking` 闭包内，客户端提前断连不会过早释放 Argon2id/Bcrypt 并发额度。
+8. **设备心跳 60s 防抖与 100 用户小批量重置**：`v2_user_node_device` 仅对新连接/断开或超过 60s 的行刷新时间戳并失效缓存；定时流量重置改为 100 用户一组单事务 `ORDER BY id ASC FOR UPDATE` + `UNNEST` 批量更新与写日志。
+9. **PG 异步任务队列分级隔离与非阻塞重试**：空闲轮询 500ms→5s 指数退避+抖动；`send_email`/`send_telegram` 限制至多占用半数 Worker 且核心队列优先领取；失败重试写 `available_at` 立即释放 Worker；`check:traffic-exceeded` 在 40s 预算内连续多批 500 用户排空。
+10. **SMTP 连接池、3 合 1 仪表盘 SQL 与预压缩 SPA**：`lettre` 开启 `pool` 按配置复用连接；用户仪表盘统计合并为单条 SQL；Dockerfile 构建期预压缩前端静态资源，[spa.rs](crates/api/src/spa.rs) 优先直出 `.zst`/`.br`/`.gz` 并附带 `Vary: Accept-Encoding` 与 64 MiB 有界内存缓存。
+
+</details>
+
+<details>
+<summary><b>🔒 点击展开：安全与数据一致性核心防线</b></summary>
+
+- **零 `unsafe` 与凭据隔离**：全局 `unsafe_code = "forbid"`；强熵 `JWT_SECRET` 校验；可吊销会话（`personal_access_tokens`）与 60s Sanctum `last_used_at` 写节流。
+- **节点组 fail-closed 隔离与幂等记账**：空权限组节点无法拉取用户、上报流量、写入设备或触发广播；流量上报支持 `Idempotency-Key` / `X-Batch-Id` / `batch_id` 事务去重（`v2_traffic_report_dedup`）。
+- **订单/容量/优惠券原子一致**：限量套餐采用「下单预留（含待付款与处理中）+ 开通前按 `v2_plan -> v2_order -> v2_user` 锁序复核」；用户/超时/后台三条取消路径统一同事务归还优惠券 `limit_use`；后台补单与流量重置合入同一事务。
+- **防误删与防注入**：历史订单与佣金流水外键改为 `ON DELETE RESTRICT`；`clear-user` 自动保护资金账户、客服及有历史订单/佣金用户；后台用户筛选统一外层括号防 `OR` 游标绕过，拒绝未知字段并强类型绑定 `UUID`/`TIMESTAMPTZ`；全量防护 SSRF、开放重定向、CSV 公式注入、LIKE 通配符注入与订阅模板注入。
+
+</details>
+
+---
+
+## 📋 环境变量参考
+
+<details>
+<summary><b>点击展开完整 <code>.env</code> 配置项说明</b></summary>
+
+| 变量名 | 必填 | 默认值 | 说明 |
+| :--- | :---: | :--- | :--- |
+| `APP_HOST` / `APP_PORT` | 否 | `0.0.0.0` / `7001` | HTTP & WebSocket 监听地址与端口 |
+| `DATABASE_URL` | **是** | — | 运行时 PostgreSQL 连接串（推荐最小权限 DML 角色 `xboard_app`） |
+| `MIGRATION_DATABASE_URL` | 推荐 | 空（复用 `DATABASE_URL`） | 仅用于启动执行 SQLx 迁移的非超管 schema 拥有者连接串（`xboard_migrator`），迁移完立即关闭 |
+| `RUN_MIGRATIONS` | 否 | `true` | 是否在启动时自动运行 SQLx 迁移 |
+| `DATABASE_MAX_CONNECTIONS` / `MIN` | 否 | `32` / `4` | PostgreSQL 连接池上下限 |
+| `REDIS_URL` | 否 | 空 | 可选 Redis 读缓存地址；配合后台「启用 Redis 缓存」开关动态生效 |
+| `JWT_SECRET` | **是** | — | `>= 32` 字节高熵随机签名密钥（启动强校验） |
+| `JWT_TTL_SECONDS` | 否 | `604800` | JWT 有效期（秒，范围 `300..=2592000`） |
+| `TRUSTED_PROXIES` | 否 | 空 | 逗号分隔可信反代 CIDR（空则忽略 `X-Forwarded-For`） |
+| `CORS_ALLOWED_ORIGINS` | 否 | 空 | 逗号分隔额外允许的跨域前端源 |
+| `MAX_CONCURRENT_REQUESTS` | 否 | `1024` | 进程级全局最大并发请求数（`GlobalConcurrencyLimitLayer`） |
+| `NODE_REPORT_MAX_CONCURRENCY` | 否 | `16` (`pool/2`) | 节点上报与拉取路由共享并发上限 |
+| `HEAVY_QUERY_MAX_CONCURRENCY` | 否 | `8` (`pool/4`) | 后台与订阅重查询共享并发上限 |
+| `PASSWORD_HASH_MAX_CONCURRENCY` | 否 | CPU 核数 (`2..=16`) | Argon2id / Bcrypt `spawn_blocking` 并发信号量上限 |
+| `TRAFFIC_DEDUP_RETENTION_HOURS` | 否 | `24` | `v2_traffic_report_dedup` 幂等键保留小时数（`1..=168`） |
+| `WEB_USER_DIST` / `WEB_ADMIN_DIST` | 否 | `./web-user/dist` 等 | 双端前端静态产物目录路径 |
+| `RUST_LOG` | 否 | `info,xboard_core=info,xboard_api=info` | 结构化日志过滤级别 |
+
+</details>
+
+---
+
+## 🛠️ 运维 CLI 工具（`xboard-cli`）
+
+| 命令 | 用途说明 |
+| :--- | :--- |
+| `xboard-cli install --email <e> --password <p>` | 执行迁移、创建初始管理员、生成随机节点 `server_token` 与后台安全路径 `secure_path` |
+| `xboard-cli reset-password --email <e> --password <p>` | 命令行应急重置指定管理员或用户密码并吊销旧会话 |
+| `xboard-cli reset-user` | 批量轮换用户订阅 `token` 与 `uuid` |
+| `xboard-cli clear-user` | 安全清理长期无套餐、无流量、未登录的不活跃账号（自动跳过有余额/佣金、管理员/客服、有历史订单或佣金流水的账号） |
+| `xboard-cli check-server` | 手动触发一次节点离线巡检并发送 Telegram 告警 |
+| `xboard-cli migrate-from-v2b` | 从旧版 V2Board / Xboard 导出数据包单事务清洗迁移至 PostgreSQL |
+
+---
+
+## 📁 项目目录结构
+
+```text
+rust-xboard/
+├── crates/
+│   ├── core/            # 领域模型、SQLx/Redis 存储、最小权限认证、安全、7 支付网关、全部核心服务
+│   ├── protocols/       # 11 种客户端订阅零 IO 纯函数引擎（含模板 AST / 正则缓存与 HEAD 快路径）
+│   ├── jobs/            # 10 项定时任务（PG 分布式锁）与优先级隔离持久化异步工作池
+│   └── api/             # Axum HTTP/WS 路由、限流与并发中间件、预压缩 SPA 托管、OpenAPI 导出与 CLI
+├── migrations/          # SQLx 渐进式迁移（000001 初始化 ~ 000005 性能与多实例 WS Outbox）
+├── deploy/postgres/     # 01-init-roles.sh（最小权限双角色自动初始化脚本）
+├── rules/               # 编译期嵌入的客户端默认分流规则模板
+├── web-user/            # React 19 + Vite + Tailwind v4 + TanStack 用户端（8 语言含 RTL）
+├── web-admin/           # React 19 + Vite + Tailwind v4 + TanStack + Recharts 管理后台
+├── docs/
+│   ├── REWRITE_SPEC.md  # 架构设计规范与核心契约
+│   ├── PROGRESS.md      # 全阶段迭代、审计加固与性能优化明细
+│   └── patches/         # Xboard-Node v1.13 适配 Xray-core v26.11.9 补丁
+├── openapi.json         # 自动导出的 OpenAPI 3.0.3 规范
+├── Dockerfile           # 多阶段生产构建（前端构建+gzip 预压缩 + Rust Release + debian-slim）
+├── docker-compose.yml   # 一键编排（默认 postgres + xboard-rust，可选 --profile redis）
+└── .env.example         # 环境变量配置模板
 ```
 
 ---
 
-## CI/CD、Releases 与 Docker Packages（GitHub Actions）
+## 🔄 CI/CD、多架构镜像与发布（GitHub Actions）
 
-仓库内置三套 GitHub Actions 工作流（位于 `.github/workflows/`）：
-
-| 工作流 | 文件 | 触发方式 | 产物 |
-|---|---|---|---|
-| **CI** | `.github/workflows/ci.yml` | Push / PR (`main`)、手动触发 | Rust `clippy`（零警告）+ 全工作区测试 + `web-user` / `web-admin` 类型检查与构建 |
-| **Docker Package (GHCR)** | `.github/workflows/docker.yml` | Push (`main` / `v*` tag)、PR、手动触发 | 原生并行构建 `linux/amd64` + `linux/arm64` 多架构镜像并推送至 `ghcr.io/huangming774/rust-xboard` |
-| **Release** | `.github/workflows/release.yml` | Push `v*` tag、手动触发（指定版本号） | 发布 GitHub Release，附带 `linux-amd64` / `linux-arm64` 完整预编译压缩包与 `SHA256SUMS.txt` |
-
-发版示例（推送 `v*` 标签将同时自动发布 GitHub Release 与对应版本的 GHCR 多架构镜像）：
+| 工作流 | 文件路径 | 触发方式 | 产出内容 |
+| :--- | :--- | :--- | :--- |
+| **CI** | [.github/workflows/ci.yml](.github/workflows/ci.yml) | Push / PR (`main`)、手动触发 | `cargo clippy -- -D warnings` + 全工作区 101 项测试 + `web-user` & `web-admin` 类型检查与构建 |
+| **Docker Package** | [.github/workflows/docker.yml](.github/workflows/docker.yml) | Push (`main` / `v*` tag)、PR、手动触发 | 原生并行构建 `linux/amd64` + `linux/arm64` 多架构镜像并推送至 `ghcr.io/huangming774/rust-xboard` |
+| **Release** | [.github/workflows/release.yml](.github/workflows/release.yml) | Push `v*` tag、手动触发 | 自动发布 GitHub Release，附带双架构预编译压缩包与 `SHA256SUMS.txt` |
 
 ```bash
-git tag v0.1.0
-git push origin v0.1.0
+# 推送版本标签即可自动触发 Release 与对应版本的 GHCR 多架构镜像发布
+git tag v0.2.0
+git push origin v0.2.0
 ```
 
 ---
 
-## 本地开发与构建
+## 💻 本地开发与测试
 
 ### 环境要求
 
-- **Rust**：1.88+（Workspace 使用 Rust Edition 2024）
-- **Node.js**：22+ 与 **pnpm**
-- **PostgreSQL**：16+ / 17
-- **Redis**：7+（可选，用于多实例或高并发读缓存扩展）
+- **Rust**：`1.88+`（Cargo Workspace 使用 Edition 2024）
+- **Node.js**：`22+` 与 **pnpm** `12`
+- **PostgreSQL**：`16+` / `17`
+- **Redis**：`7+`（可选，用于高并发读缓存扩展）
 
-### 后端开发与测试
+### 后端校验与构建
 
 ```bash
-# 静态检查（零警告）
+# 1. 静态检查（零警告要求）
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 运行全部单元与集成/端到端测试
+# 2. 运行全工作区单元、集成、协议、支付与端到端测试（101 项）
 cargo test --workspace
 
-# 导出最新 OpenAPI 3.0.3 契约
+# 3. 重新导出最新 OpenAPI 3.0.3 契约
 cargo run -p xboard-api --bin export-openapi > openapi.json
 
-# 编译生产 Release 二进制
+# 4. 编译生产 Release 二进制
 cargo build --release
 ```
 
 ### 前端开发与构建
 
 ```bash
-# 用户端
-cd web-user
-pnpm install
-pnpm run gen:api     # 基于 ../openapi.json 生成 src/api/schema.d.ts
-pnpm run typecheck   # tsc --noEmit
-pnpm run build
+# 用户端 (web-user)
+cd web-user && pnpm install && pnpm run gen:api && pnpm run typecheck && pnpm run build
 
-# 管理后台
-cd ../web-admin
-pnpm install
-pnpm run gen:api
-pnpm run typecheck
-pnpm run build
+# 管理后台 (web-admin)
+cd ../web-admin && pnpm install && pnpm run gen:api && pnpm run typecheck && pnpm run build
 ```
 
 ---
 
-## 运维 CLI 命令（`xboard-cli`）
+## 📚 相关文档
 
-| 命令 | 说明 |
-|---|---|
-| `xboard-cli install` | 执行迁移、初始化管理员、生成随机节点密钥与后台安全路径 |
-| `xboard-cli reset-password` | 命令行应急重置指定管理员/用户密码 |
-| `xboard-cli reset-user` | 批量轮换用户订阅 `token` 与 `uuid` |
-| `xboard-cli clear-user` | 清理长期无套餐、无流量、未登录的无效账户 |
-| `xboard-cli check-server` | 执行一次节点离线巡检并发送告警 |
-| `xboard-cli migrate-from-v2b` | 从旧版 V2Board / Xboard 数据库清洗迁移至 PostgreSQL |
+- 📘 **架构设计规范**：[docs/REWRITE_SPEC.md](docs/REWRITE_SPEC.md)
+- 📗 **迭代、安全审计与性能优化清单**：[docs/PROGRESS.md](docs/PROGRESS.md)
+- 📙 **安全与性能审计报告**：[AUDIT_REPORT.md](AUDIT_REPORT.md)
+- 🧩 **Xboard-Node v1.13 → Xray v26.11.9 补丁**：[docs/patches/xboard-node-v1.13-xray-v26.patch](docs/patches/xboard-node-v1.13-xray-v26.patch)
 
 ---
 
-## 相关文档
-
-- 架构设计规范：[docs/REWRITE_SPEC.md](docs/REWRITE_SPEC.md)
-- 迁移与加固进度：[docs/PROGRESS.md](docs/PROGRESS.md)
-- 安全与性能审计记录：[AUDIT_REPORT.md](AUDIT_REPORT.md)
+<div align="center">
+<sub>Built with ❤️ in Rust, PostgreSQL & React 19 · Released under the MIT License</sub>
+</div>
