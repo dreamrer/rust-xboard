@@ -665,6 +665,8 @@ pub struct AdminOrderItemDto {
     pub period: String,
     pub trade_no: String,
     pub callback_no: Option<String>,
+    #[serde(default)]
+    pub manual_paid: bool,
     pub total_amount: i64,
     pub handling_amount: Option<i64>,
     pub discount_amount: Option<i64>,
@@ -1181,6 +1183,7 @@ pub struct AdminTicketMessageDto {
     pub ticket_id: i64,
     pub message: String,
     pub is_me: bool,
+    pub is_admin: bool,
     #[serde(with = "chrono::serde::ts_seconds")]
     pub created_at: DateTime<Utc>,
     #[serde(with = "chrono::serde::ts_seconds")]
@@ -1205,8 +1208,18 @@ pub struct AdminTicketItemDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct AdminTicketDetailDto {
-    #[serde(flatten)]
-    pub ticket: AdminTicketItemDto,
+    pub id: i64,
+    pub user_id: i64,
+    pub subject: String,
+    pub level: i16,
+    pub status: i16,
+    pub reply_status: i16,
+    pub last_reply_user_id: Option<i64>,
+    pub user: Option<AdminUserDto>,
+    #[serde(with = "chrono::serde::ts_seconds")]
+    pub created_at: DateTime<Utc>,
+    #[serde(with = "chrono::serde::ts_seconds")]
+    pub updated_at: DateTime<Utc>,
     pub messages: Vec<AdminTicketMessageDto>,
 }
 

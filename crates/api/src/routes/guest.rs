@@ -102,26 +102,94 @@ async fn handle_payment_notify(
                     payment_id,
                 )
                 .await?;
-            if matches!(
-                paid_outcome,
-                xboard_core::services::order::PaidOutcome::Opened { .. }
-            ) && let Some(ref dispatcher) = state.job_dispatcher
-            {
-                let _ = dispatcher.try_dispatch(xboard_jobs::queue::AsyncJob::OrderHandle {
-                    trade_no: verified.trade_no.clone(),
-                });
-                let amount_yuan =
-                    xboard_core::services::telegram::cents_to_yuan_string(verified.paid_amount_cents);
-                let _ = dispatcher.try_dispatch(xboard_jobs::queue::AsyncJob::SendTelegramAdmin {
-                    text: format!(
-                        "💰成功收款{amount_yuan}元\n———————————————\n支付接口：{method}\n本站订单：`{}`",
-                        verified.trade_no
-                    ),
-                    include_staff: true,
-                });
+            match paid_outcome {
+                xboard_core::services::order::PaidOutcome::Opened { .. } => {
+                    if let Some(ref dispatcher) = state.job_dispatcher {
+                        let _ = dispatcher.try_dispatch(xboard_jobs::queue::AsyncJob::OrderHandle {
+                            trade_no: verified.trade_no.clone(),
+                        });
+                        let amount_yuan = xboard_core::services::telegram::cents_to_yuan_string(
+                            verified.paid_amount_cents,
+                        );
+                        let _ = dispatcher.try_dispatch(
+                            xboard_jobs::queue::AsyncJob::SendTelegramAdmin {
+                                text: format!(
+                                    "💰成功收款{amount_yuan}元\n———————————————\n支付接口：{method}\n本站订单：`{}`",
+                                    verified.trade_no
+                                ),
+                                include_staff: true,
+                            },
+                        );
+                    }
+                    let reply = verified.custom_result.unwrap_or_else(|| "success".to_string());
+                    Ok(reply.into_response())
+                }
+                xboard_core::services::order::PaidOutcome::AlreadyProcessed {
+                    status:
+                        xboard_core::models::Order::STATUS_COMPLETED
+                        | xboard_core::models::Order::STATUS_DISCOUNTED,
+                } => {
+                    let reply = verified.custom_result.unwrap_or_else(|| "success".to_string());
+                    Ok(reply.into_response())
+                }
+                xboard_core::services::order::PaidOutcome::LatePaymentRecorded {
+                    order_id,
+                    trade_no,
+                    reconciliation_id,
+                    paid_amount_cents,
+                    reason,
+                } => {
+                    tracing::error!(
+                        order_id,
+                        trade_no = %trade_no,
+                        reconciliation_id,
+                        payment_id,
+                        callback_no = %verified.callback_no,
+                        paid_amount_cents,
+                        reason = %reason,
+                        "Verified payment callback arrived for non-payable order; recorded reconciliation/refund entry and withheld gateway success ack"
+                    );
+                    if let Some(ref dispatcher) = state.job_dispatcher {
+                        let amount_yuan =
+                            xboard_core::services::telegram::cents_to_yuan_string(paid_amount_cents);
+                        let _ = dispatcher.try_dispatch(
+                            xboard_jobs::queue::AsyncJob::SendTelegramAdmin {
+                                text: format!(
+                                    "⚠️异常收款待对账/退款（已登记 #{reconciliation_id}）\n———————————————\n原因：{reason}\n金额：{amount_yuan}元\n支付接口：{method}\n本站订单：`{trade_no}`\n回调单号：`{}`",
+                                    verified.callback_no
+                                ),
+                                include_staff: true,
+                            },
+                        );
+                    }
+                    Err(xboard_core::error::AppError::business(
+                        409,
+                        409,
+                        format!(
+                            "Order {trade_no} cannot be opened ({reason}); late payment recorded for reconciliation (#{reconciliation_id})"
+                        ),
+                    )
+                    .into())
+                }
+                xboard_core::services::order::PaidOutcome::AlreadyProcessed { status } => {
+                    tracing::error!(
+                        trade_no = %verified.trade_no,
+                        payment_id,
+                        callback_no = %verified.callback_no,
+                        status,
+                        "Verified payment callback arrived for order in non-paid terminal status; withholding gateway success ack"
+                    );
+                    Err(xboard_core::error::AppError::business(
+                        409,
+                        409,
+                        format!(
+                            "Order {} cannot be settled in status {status}",
+                            verified.trade_no
+                        ),
+                    )
+                    .into())
+                }
             }
-            let reply = verified.custom_result.unwrap_or_else(|| "success".to_string());
-            Ok(reply.into_response())
         }
     }
 }

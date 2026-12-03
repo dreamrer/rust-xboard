@@ -219,21 +219,28 @@ impl NodeRegistry {
     }
 
     /// Removes `node_id` only if it still belongs to `conn_id` (prevents race with newer reconnect).
-    pub fn unregister_node(&self, node_id: i64, conn_id: u64) {
-        self.nodes.remove_if(&node_id, |_, h| h.conn_id == conn_id);
+    /// Returns `true` iff `conn_id` actually owned the registration and removed it.
+    pub fn unregister_node(&self, node_id: i64, conn_id: u64) -> bool {
+        self.nodes
+            .remove_if(&node_id, |_, h| h.conn_id == conn_id)
+            .is_some()
     }
 
     /// Removes `machine_id` and its associated `node_ids` only if still bound to `conn_id`.
+    /// Returns only the `node_id`s that were still owned by `conn_id` and removed.
     pub fn unregister_machine(&self, machine_id: i64, conn_id: u64) -> Vec<i64> {
-        let removed_nodes = match self
+        let machine_nodes = match self
             .machines
             .remove_if(&machine_id, |_, m| m.conn_id == conn_id)
         {
             Some((_, handle)) => handle.node_ids,
             None => Vec::new(),
         };
-        for &nid in &removed_nodes {
-            self.unregister_node(nid, conn_id);
+        let mut removed_nodes = Vec::with_capacity(machine_nodes.len());
+        for nid in machine_nodes {
+            if self.unregister_node(nid, conn_id) {
+                removed_nodes.push(nid);
+            }
         }
         removed_nodes
     }
@@ -436,7 +443,9 @@ impl NodeRegistry {
     }
 
     /// Claims and delivers undelivered PostgreSQL outbox events targeting nodes currently
-    /// connected to THIS process. Returns the number of events claimed.
+    /// connected to THIS process. Marks `delivered_at = NOW()` ONLY for events actually
+    /// accepted into a live local WS send queue inside the same `FOR UPDATE SKIP LOCKED`
+    /// transaction, so failed sends stay undelivered and claimable by subsequent sessions.
     pub async fn drain_outbox_for_connected_nodes(&self) -> usize {
         let Some(ref db) = self.outbox_db else {
             return 0;
@@ -445,42 +454,82 @@ impl NodeRegistry {
         if connected_ids.is_empty() {
             return 0;
         }
-        let rows: Vec<(i64, i64, String, sqlx::types::Json<Value>)> = match sqlx::query_as(
-            r#"
-            UPDATE v2_ws_node_outbox
-            SET delivered_at = NOW()
-            WHERE id IN (
-                SELECT id
-                FROM v2_ws_node_outbox
-                WHERE delivered_at IS NULL
-                  AND node_id = ANY($1)
-                  AND created_at > NOW() - INTERVAL '5 minutes'
-                ORDER BY id ASC
-                LIMIT 200
-                FOR UPDATE SKIP LOCKED
-            )
-            RETURNING id, node_id, event, payload
-            "#,
-        )
-        .bind(&connected_ids)
-        .fetch_all(db)
-        .await
-        {
-            Ok(r) => r,
+        let mut tx = match db.begin().await {
+            Ok(tx) => tx,
             Err(err) => {
-                tracing::warn!(error = %err, "Failed to drain v2_ws_node_outbox");
+                tracing::warn!(error = %err, "Failed to begin WS outbox drain transaction");
                 return 0;
             }
         };
 
-        let count = rows.len();
-        for (_id, node_id, event, payload) in rows {
-            if event == "sync.user.delta" {
-                self.bump_users_cache_epoch();
+        let rows: Vec<(i64, i64, String, sqlx::types::Json<Value>)> = match sqlx::query_as(
+            r#"
+            SELECT id, node_id, event, payload
+            FROM v2_ws_node_outbox
+            WHERE delivered_at IS NULL
+              AND node_id = ANY($1)
+              AND created_at > NOW() - INTERVAL '5 minutes'
+            ORDER BY id ASC
+            LIMIT 200
+            FOR UPDATE SKIP LOCKED
+            "#,
+        )
+        .bind(&connected_ids)
+        .fetch_all(&mut *tx)
+        .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to lock v2_ws_node_outbox rows");
+                let _ = tx.rollback().await;
+                return 0;
             }
-            let _ = self.send_to_node(node_id, &event, payload.0);
+        };
+
+        if rows.is_empty() {
+            let _ = tx.rollback().await;
+            return 0;
         }
-        count
+
+        let mut delivered_ids = Vec::with_capacity(rows.len());
+        let mut bumped_users_epoch = false;
+        for (id, node_id, event, payload) in rows {
+            if self.send_to_node(node_id, &event, payload.0) {
+                if event == "sync.user.delta" && !bumped_users_epoch {
+                    self.bump_users_cache_epoch();
+                    bumped_users_epoch = true;
+                }
+                delivered_ids.push(id);
+            }
+        }
+
+        if delivered_ids.is_empty() {
+            let _ = tx.rollback().await;
+            return 0;
+        }
+
+        if let Err(err) = sqlx::query(
+            r#"
+            UPDATE v2_ws_node_outbox
+            SET delivered_at = NOW()
+            WHERE id = ANY($1)
+            "#,
+        )
+        .bind(&delivered_ids)
+        .execute(&mut *tx)
+        .await
+        {
+            tracing::warn!(error = %err, "Failed to mark delivered v2_ws_node_outbox rows");
+            let _ = tx.rollback().await;
+            return 0;
+        }
+
+        if let Err(err) = tx.commit().await {
+            tracing::warn!(error = %err, "Failed to commit WS outbox drain transaction");
+            return 0;
+        }
+
+        delivered_ids.len()
     }
 
     /// Spawns a background PostgreSQL `LISTEN/NOTIFY` + 5s fallback poll task that forwards
@@ -655,9 +704,41 @@ mod tests {
                 .await;
             assert!(ok, "frame {seq} should backpressure smoothly instead of dropping");
         }
-        registry.unregister_node(7, 1);
+        assert!(registry.unregister_node(7, 1));
         let received = consumer.await.unwrap();
         assert_eq!(received, 300);
         assert_eq!(pending.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn unregister_node_and_machine_report_actual_ownership_on_reconnect_race() {
+        let registry = NodeRegistry::new();
+        let (tx1, _rx1) = mpsc::channel::<String>(8);
+        let (tx2, _rx2) = mpsc::channel::<String>(8);
+
+        registry.register_node(11, 1, tx1);
+        // Newer reconnect takes ownership of node 11 before conn_id=1 disconnects
+        registry.register_node(11, 2, tx2);
+
+        assert!(
+            !registry.unregister_node(11, 1),
+            "stale conn_id=1 must report false and leave newer conn_id=2 registered"
+        );
+        assert!(registry.is_node_online(11));
+        assert!(
+            registry.unregister_node(11, 2),
+            "owning conn_id=2 must report true on disconnect"
+        );
+        assert!(!registry.is_node_online(11));
+
+        // Machine unregister returns only node_ids still owned by that machine conn_id
+        let (mtx1, _mrx1) = mpsc::channel::<String>(8);
+        let (ntx2, _nrx2) = mpsc::channel::<String>(8);
+        registry.register_machine(9, vec![21, 22], 10, mtx1);
+        registry.register_node(22, 11, ntx2);
+        let removed = registry.unregister_machine(9, 10);
+        assert_eq!(removed, vec![21]);
+        assert!(!registry.is_node_online(21));
+        assert!(registry.is_node_online(22));
     }
 }

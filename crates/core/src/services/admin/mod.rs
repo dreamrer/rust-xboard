@@ -1408,6 +1408,7 @@ impl AdminService {
             period: to_legacy_period(&order.period).to_string(),
             trade_no: order.trade_no,
             callback_no: order.callback_no,
+            manual_paid: order.manual_paid,
             total_amount: order.total_amount,
             handling_amount: order.handling_amount,
             discount_amount: order.discount_amount,
@@ -1462,7 +1463,7 @@ impl AdminService {
     }
 
     pub async fn mark_order_paid(&self, trade_no: &str) -> AppResult<bool> {
-        self.ops.paid(trade_no, "manual_operation").await
+        self.ops.paid_manual(trade_no).await
     }
 
     pub async fn cancel_order(&self, trade_no: &str) -> AppResult<bool> {
@@ -1473,6 +1474,16 @@ impl AdminService {
         &self,
         req: &OrderUpdateCommissionRequest,
     ) -> AppResult<bool> {
+        if !matches!(
+            req.commission_status,
+            crate::services::admin_ops::COMMISSION_STATUS_PENDING
+                | crate::services::admin_ops::COMMISSION_STATUS_ISSUING
+                | crate::services::admin_ops::COMMISSION_STATUS_INVALID
+        ) {
+            return Err(AppError::validation(
+                "非法的目标佣金状态（仅支持 0=待确认、1=发放中、3=已驳回）",
+            ));
+        }
         let updated = self
             .store
             .update_order_commission_status(&req.trade_no, req.commission_status)
@@ -2607,23 +2618,22 @@ impl AdminService {
                     ticket_id: m.ticket_id,
                     message: m.message,
                     is_me: m.user_id == owner_id,
+                    is_admin: m.user_id != owner_id,
                     created_at: m.created_at,
                     updated_at: m.updated_at,
                 })
                 .collect();
             let detail = AdminTicketDetailDto {
-                ticket: AdminTicketItemDto {
-                    id: rec.ticket.id,
-                    user_id: rec.ticket.user_id,
-                    subject: rec.ticket.subject,
-                    level: rec.ticket.level,
-                    status: rec.ticket.status,
-                    reply_status: rec.ticket.reply_status,
-                    last_reply_user_id: rec.ticket.last_reply_user_id,
-                    user: user_dto,
-                    created_at: rec.ticket.created_at,
-                    updated_at: rec.ticket.updated_at,
-                },
+                id: rec.ticket.id,
+                user_id: rec.ticket.user_id,
+                subject: rec.ticket.subject,
+                level: rec.ticket.level,
+                status: rec.ticket.status,
+                reply_status: rec.ticket.reply_status,
+                last_reply_user_id: rec.ticket.last_reply_user_id,
+                user: user_dto,
+                created_at: rec.ticket.created_at,
+                updated_at: rec.ticket.updated_at,
                 messages,
             };
             return Ok(json!(detail));

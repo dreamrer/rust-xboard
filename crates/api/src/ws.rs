@@ -334,21 +334,26 @@ async fn handle_node_socket(mut socket: WebSocket, state: AppState, initial_quer
     // Cleanup on disconnect (`NodeWorker::onClose`): unregister first so registry releases its `tx`
     // clone before dropping local `tx` and awaiting `writer_task`.
     ping_task.abort();
-    let removed_machine_nodes = match &identity {
-        WsSessionIdentity::SingleNode { node_id } => {
-            srv_svc.registry().unregister_node(*node_id, conn_id);
-            Vec::new()
-        }
-        WsSessionIdentity::Machine { machine_id, .. } => {
-            srv_svc.registry().unregister_machine(*machine_id, conn_id)
-        }
+    let (single_node_owned, removed_machine_nodes) = match &identity {
+        WsSessionIdentity::SingleNode { node_id } => (
+            srv_svc.registry().unregister_node(*node_id, conn_id),
+            Vec::new(),
+        ),
+        WsSessionIdentity::Machine { machine_id, .. } => (
+            false,
+            srv_svc.registry().unregister_machine(*machine_id, conn_id),
+        ),
     };
     drop(tx);
     let _ = writer_task.await;
 
     match identity {
         WsSessionIdentity::SingleNode { node_id } => {
-            if let Ok(affected) = srv_svc.devices().clear_all_node_devices(node_id).await
+            // Only clear devices when this closing `conn_id` actually owned the registration AND
+            // no newer session has re-registered `node_id` while `writer_task` was draining.
+            if single_node_owned
+                && !srv_svc.registry().is_node_online(node_id)
+                && let Ok(affected) = srv_svc.devices().clear_all_node_devices(node_id).await
                 && !affected.is_empty()
             {
                 let srv_clone = srv_svc.clone();
@@ -358,12 +363,13 @@ async fn handle_node_socket(mut socket: WebSocket, state: AppState, initial_quer
                         .await;
                 });
             }
-            debug!(node_id, "Node WebSocket disconnected");
+            debug!(node_id, owned_disconnect = single_node_owned, "Node WebSocket disconnected");
         }
         WsSessionIdentity::Machine { machine_id, .. } => {
             let mut affected_nodes = Vec::new();
             for nid in removed_machine_nodes {
-                if let Ok(affected) = srv_svc.devices().clear_all_node_devices(nid).await
+                if !srv_svc.registry().is_node_online(nid)
+                    && let Ok(affected) = srv_svc.devices().clear_all_node_devices(nid).await
                     && !affected.is_empty()
                 {
                     affected_nodes.push(nid);

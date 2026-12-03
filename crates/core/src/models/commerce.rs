@@ -18,6 +18,9 @@ pub struct Order {
     pub period: String,
     pub trade_no: String,
     pub callback_no: Option<String>,
+    #[sqlx(default)]
+    #[serde(default)]
+    pub manual_paid: bool,
     pub total_amount: i64,
     pub handling_amount: Option<i64>,
     pub discount_amount: Option<i64>,

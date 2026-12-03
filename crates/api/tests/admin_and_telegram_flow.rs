@@ -820,6 +820,7 @@ impl AdminOpsStore for InMemoryAdminHarness {
             period: spec.period.clone(),
             trade_no: spec.trade_no.clone(),
             callback_no: None,
+            manual_paid: false,
             total_amount: spec.total_amount,
             handling_amount: None,
             discount_amount: None,
@@ -841,16 +842,38 @@ impl AdminOpsStore for InMemoryAdminHarness {
     fn mark_order_processing_tx(
         &self,
         trade_no: &str,
-        callback_no: &str,
+        callback_no: Option<&str>,
+        manual_paid: bool,
         paid_at: DateTime<Utc>,
     ) -> BoxFuture<'_, AppResult<Option<Order>>> {
+        let cb = callback_no
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let mut orders = self.orders.lock().unwrap();
-        let updated = orders.iter_mut().find(|o| o.trade_no == trade_no).map(|o| {
-            o.status = Order::STATUS_PROCESSING;
-            o.callback_no = Some(callback_no.to_string());
-            o.paid_at = Some(paid_at);
-            o.clone()
-        });
+        let Some(idx) = orders.iter().position(|o| o.trade_no == trade_no) else {
+            return Box::pin(async { Ok(None) });
+        };
+        let target_id = orders[idx].id;
+        let target_pid = orders[idx].payment_id;
+        if let Some(ref cb_no) = cb
+            && orders.iter().any(|o| {
+                o.id != target_id
+                    && o.payment_id.is_some()
+                    && o.payment_id == target_pid
+                    && o.callback_no.as_deref() == Some(cb_no.as_str())
+            })
+        {
+            return Box::pin(async {
+                Err(AppError::business(409, 409, "Duplicate payment callback_no"))
+            });
+        }
+        let o = &mut orders[idx];
+        o.status = Order::STATUS_PROCESSING;
+        o.callback_no = cb;
+        o.manual_paid = manual_paid;
+        o.paid_at = Some(paid_at);
+        let updated = Some(o.clone());
         Box::pin(async move { Ok(updated) })
     }
     fn open_order_tx(
@@ -2984,6 +3007,7 @@ async fn performance_reliability_batching_and_mail_counting_regressions() {
         period: "month_price".into(),
         trade_no: trade_no.into(),
         callback_no: None,
+        manual_paid: false,
         total_amount: 10_000,
         handling_amount: None,
         discount_amount: None,
@@ -3260,4 +3284,69 @@ async fn performance_reliability_batching_and_mail_counting_regressions() {
         None,
         "chat_id already bound to user 1 must not be bound to user 2"
     );
+}
+
+#[tokio::test]
+async fn admin_manual_mark_paid_separates_flag_from_gateway_callback_no_across_same_payment_channel()
+{
+    let (app, h, admin_jwt, _member_jwt) = build_test_app();
+    let now = Utc::now();
+
+    // Seed two pending orders bound to the SAME payment channel (`payment_id = Some(9)`)
+    let make_pending = |id: i64, trade_no: &str| Order {
+        id,
+        invite_user_id: None,
+        user_id: 2,
+        plan_id: 1,
+        coupon_id: None,
+        payment_id: Some(9),
+        order_type: Order::TYPE_NEW_PURCHASE,
+        period: "month_price".into(),
+        trade_no: trade_no.into(),
+        callback_no: None,
+        manual_paid: false,
+        total_amount: 1990,
+        handling_amount: None,
+        discount_amount: None,
+        surplus_amount: None,
+        surplus_credit: None,
+        balance_amount: None,
+        surplus_order_ids: None,
+        status: Order::STATUS_PENDING,
+        commission_status: 0,
+        commission_balance: 0,
+        actual_commission_balance: None,
+        paid_at: None,
+        created_at: now,
+        updated_at: now,
+    };
+    h.orders.lock().unwrap().extend([
+        make_pending(9001, "MANUAL-SAME-CH-1"),
+        make_pending(9002, "MANUAL-SAME-CH-2"),
+    ]);
+
+    // Both manual settlements on the SAME payment channel must succeed without colliding on callback_no
+    for trade_no in ["MANUAL-SAME-CH-1", "MANUAL-SAME-CH-2"] {
+        let (status, body) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/secret-admin-x9/order/paid",
+            Some(&admin_jwt),
+            Some(json!({ "trade_no": trade_no })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "manual paid failed for {trade_no}: {body}");
+        assert_eq!(body["data"], true);
+    }
+
+    let orders = h.orders.lock().unwrap();
+    for trade_no in ["MANUAL-SAME-CH-1", "MANUAL-SAME-CH-2"] {
+        let ord = orders.iter().find(|o| o.trade_no == trade_no).unwrap();
+        assert_eq!(ord.status, Order::STATUS_COMPLETED);
+        assert!(ord.manual_paid, "{trade_no} must set manual_paid = true");
+        assert_eq!(
+            ord.callback_no, None,
+            "{trade_no} must keep gateway callback_no as NULL"
+        );
+    }
 }

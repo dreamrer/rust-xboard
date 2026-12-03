@@ -101,6 +101,7 @@ impl JobRunner {
             3,
         )
         .await;
+        self.tasks.set_dispatcher(dispatcher.clone());
         self.dispatcher = Some(dispatcher);
         self.worker_pool = Some(pool);
 
@@ -129,6 +130,14 @@ impl JobRunner {
     }
 }
 
+/// Slot lock TTL for every-minute (`timestamp / 60`) cron jobs: strictly exceeds the 60s slot
+/// window so a delayed sibling replica firing in the final seconds of the same minute cannot re-acquire.
+pub const MINUTE_SLOT_LOCK_TTL_SECS: u64 = 120;
+/// Slot lock TTL for every-5-minute (`timestamp / 300`) cron jobs: strictly exceeds the 300s slot window.
+pub const FIVE_MINUTE_SLOT_LOCK_TTL_SECS: u64 = 360;
+/// Slot lock TTL for daily (`%Y-%m-%d`) cron jobs: covers the entire 24-hour UTC date slot.
+pub const DAILY_SLOT_LOCK_TTL_SECS: u64 = 86_400;
+
 /// Builds a `tokio_cron_scheduler::JobScheduler` containing all 10 Xboard periodic jobs
 /// plus the 1-minute scheduler heartbeat.
 pub async fn build_cron_scheduler(tasks: Arc<ScheduledTasks>) -> anyhow::Result<JobScheduler> {
@@ -156,10 +165,11 @@ pub async fn build_cron_scheduler(tasks: Arc<ScheduledTasks>) -> anyhow::Result<
                 Box::pin(async move {
                     let now = Utc::now();
                     let slot = format!("slot:job:check_order:{}", now.timestamp() / 60);
-                    if let Err(err) = run_once_per_slot(t.lock(), &slot, 55, || async {
-                        t.run_check_order(now).await
-                    })
-                    .await
+                    if let Err(err) =
+                        run_once_per_slot(t.lock(), &slot, MINUTE_SLOT_LOCK_TTL_SECS, || async {
+                            t.run_check_order(now).await
+                        })
+                        .await
                     {
                         error!(error = %err, "check:order failed");
                     }
@@ -177,10 +187,11 @@ pub async fn build_cron_scheduler(tasks: Arc<ScheduledTasks>) -> anyhow::Result<
                 Box::pin(async move {
                     let now = Utc::now();
                     let slot = format!("slot:job:check_commission:{}", now.timestamp() / 60);
-                    if let Err(err) = run_once_per_slot(t.lock(), &slot, 55, || async {
-                        t.run_check_commission(now).await
-                    })
-                    .await
+                    if let Err(err) =
+                        run_once_per_slot(t.lock(), &slot, MINUTE_SLOT_LOCK_TTL_SECS, || async {
+                            t.run_check_commission(now).await
+                        })
+                        .await
                     {
                         error!(error = %err, "check:commission failed");
                     }
@@ -198,10 +209,11 @@ pub async fn build_cron_scheduler(tasks: Arc<ScheduledTasks>) -> anyhow::Result<
                 Box::pin(async move {
                     let now = Utc::now();
                     let slot = format!("slot:job:check_ticket:{}", now.timestamp() / 60);
-                    if let Err(err) = run_once_per_slot(t.lock(), &slot, 55, || async {
-                        t.run_check_ticket(now).await
-                    })
-                    .await
+                    if let Err(err) =
+                        run_once_per_slot(t.lock(), &slot, MINUTE_SLOT_LOCK_TTL_SECS, || async {
+                            t.run_check_ticket(now).await
+                        })
+                        .await
                     {
                         error!(error = %err, "check:ticket failed");
                     }
@@ -219,10 +231,11 @@ pub async fn build_cron_scheduler(tasks: Arc<ScheduledTasks>) -> anyhow::Result<
                 Box::pin(async move {
                     let now = Utc::now();
                     let slot = format!("slot:job:check_traffic_exceeded:{}", now.timestamp() / 60);
-                    if let Err(err) = run_once_per_slot(t.lock(), &slot, 55, || async {
-                        t.run_check_traffic_exceeded().await
-                    })
-                    .await
+                    if let Err(err) =
+                        run_once_per_slot(t.lock(), &slot, MINUTE_SLOT_LOCK_TTL_SECS, || async {
+                            t.run_check_traffic_exceeded().await
+                        })
+                        .await
                     {
                         error!(error = %err, "check:traffic-exceeded failed");
                     }
@@ -240,10 +253,11 @@ pub async fn build_cron_scheduler(tasks: Arc<ScheduledTasks>) -> anyhow::Result<
                 Box::pin(async move {
                     let now = Utc::now();
                     let slot = format!("slot:job:reset_traffic:{}", now.timestamp() / 60);
-                    if let Err(err) = run_once_per_slot(t.lock(), &slot, 55, || async {
-                        t.run_reset_traffic(now).await
-                    })
-                    .await
+                    if let Err(err) =
+                        run_once_per_slot(t.lock(), &slot, MINUTE_SLOT_LOCK_TTL_SECS, || async {
+                            t.run_reset_traffic(now).await
+                        })
+                        .await
                     {
                         error!(error = %err, "reset:traffic failed");
                     }
@@ -261,9 +275,12 @@ pub async fn build_cron_scheduler(tasks: Arc<ScheduledTasks>) -> anyhow::Result<
                 Box::pin(async move {
                     let now = Utc::now();
                     let slot = format!("slot:job:cleanup_online_status:{}", now.timestamp() / 300);
-                    if let Err(err) = run_once_per_slot(t.lock(), &slot, 280, || async {
-                        t.run_cleanup_online_status(now).await
-                    })
+                    if let Err(err) = run_once_per_slot(
+                        t.lock(),
+                        &slot,
+                        FIVE_MINUTE_SLOT_LOCK_TTL_SECS,
+                        || async { t.run_cleanup_online_status(now).await },
+                    )
                     .await
                     {
                         error!(error = %err, "cleanup:online-status failed");
@@ -282,10 +299,11 @@ pub async fn build_cron_scheduler(tasks: Arc<ScheduledTasks>) -> anyhow::Result<
                 Box::pin(async move {
                     let now = Utc::now();
                     let slot = format!("slot:job:daily_statistics:{}", now.format("%Y-%m-%d"));
-                    if let Err(err) = run_once_per_slot(t.lock(), &slot, 3600, || async {
-                        t.run_daily_statistics(now).await
-                    })
-                    .await
+                    if let Err(err) =
+                        run_once_per_slot(t.lock(), &slot, DAILY_SLOT_LOCK_TTL_SECS, || async {
+                            t.run_daily_statistics(now).await
+                        })
+                        .await
                     {
                         error!(error = %err, "xboard:statistics failed");
                     }
@@ -303,10 +321,11 @@ pub async fn build_cron_scheduler(tasks: Arc<ScheduledTasks>) -> anyhow::Result<
                 Box::pin(async move {
                     let now = Utc::now();
                     let slot = format!("slot:job:send_remind:{}", now.format("%Y-%m-%d"));
-                    if let Err(err) = run_once_per_slot(t.lock(), &slot, 3600, || async {
-                        t.run_send_remind(now).await
-                    })
-                    .await
+                    if let Err(err) =
+                        run_once_per_slot(t.lock(), &slot, DAILY_SLOT_LOCK_TTL_SECS, || async {
+                            t.run_send_remind(now).await
+                        })
+                        .await
                     {
                         error!(error = %err, "send:remindMail failed");
                     }
@@ -324,10 +343,11 @@ pub async fn build_cron_scheduler(tasks: Arc<ScheduledTasks>) -> anyhow::Result<
                 Box::pin(async move {
                     let now = Utc::now();
                     let slot = format!("slot:job:reset_log:{}", now.format("%Y-%m-%d"));
-                    if let Err(err) = run_once_per_slot(t.lock(), &slot, 3600, || async {
-                        t.run_reset_log(now).await
-                    })
-                    .await
+                    if let Err(err) =
+                        run_once_per_slot(t.lock(), &slot, DAILY_SLOT_LOCK_TTL_SECS, || async {
+                            t.run_reset_log(now).await
+                        })
+                        .await
                     {
                         error!(error = %err, "reset:log failed");
                     }
@@ -345,9 +365,12 @@ pub async fn build_cron_scheduler(tasks: Arc<ScheduledTasks>) -> anyhow::Result<
                 Box::pin(async move {
                     let now = Utc::now();
                     let slot = format!("slot:job:check_server:{}", now.timestamp() / 300);
-                    if let Err(err) = run_once_per_slot(t.lock(), &slot, 280, || async {
-                        t.run_check_server(now).await
-                    })
+                    if let Err(err) = run_once_per_slot(
+                        t.lock(),
+                        &slot,
+                        FIVE_MINUTE_SLOT_LOCK_TTL_SECS,
+                        || async { t.run_check_server(now).await },
+                    )
                     .await
                     {
                         error!(error = %err, "check:server failed");
@@ -644,7 +667,8 @@ mod tests {
         fn mark_order_processing_tx(
             &self,
             _trade_no: &str,
-            _callback_no: &str,
+            _callback_no: Option<&str>,
+            _manual_paid: bool,
             _paid_at: DateTime<Utc>,
         ) -> BoxFuture<'_, AppResult<Option<Order>>> {
             Box::pin(async { Ok(None) })
@@ -950,6 +974,11 @@ mod tests {
             Box::pin(async move { Ok(inserted) })
         }
 
+        fn clear_traffic_reminded(&self, user_id: i64) -> BoxFuture<'_, AppResult<()>> {
+            self.reminded_set.lock().unwrap().remove(&user_id);
+            Box::pin(async { Ok(()) })
+        }
+
         fn check_and_mark_expire_reminded(
             &self,
             user_id: i64,
@@ -957,6 +986,11 @@ mod tests {
         ) -> BoxFuture<'_, AppResult<bool>> {
             let inserted = self.reminded_expire_set.lock().unwrap().insert(user_id);
             Box::pin(async move { Ok(inserted) })
+        }
+
+        fn clear_expire_reminded(&self, user_id: i64) -> BoxFuture<'_, AppResult<()>> {
+            self.reminded_expire_set.lock().unwrap().remove(&user_id);
+            Box::pin(async { Ok(()) })
         }
 
         fn cleanup_historical_logs(
@@ -1574,5 +1608,114 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(recovered, Some(99));
+
+        // 4. Verify scheduler slot lock TTLs strictly cover their entire slot windows so a delayed
+        //    sibling replica firing near the end of a slot cannot re-acquire the expired lock.
+        const {
+            assert!(
+                crate::MINUTE_SLOT_LOCK_TTL_SECS > 60,
+                "minute slot lock TTL must exceed the 60s minute window"
+            );
+            assert!(
+                crate::FIVE_MINUTE_SLOT_LOCK_TTL_SECS > 300,
+                "5-minute slot lock TTL must exceed the 300s 5-minute window"
+            );
+            assert!(
+                crate::DAILY_SLOT_LOCK_TTL_SECS >= 86_400,
+                "daily slot lock TTL must cover the full 24h day window"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn scheduled_reminders_enqueue_with_business_dedup_and_retry_transient_smtp_failures() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use xboard_core::services::mail::{MailService, MailTransport};
+
+        struct FlakyMailTransport {
+            attempts_per_recipient: Mutex<HashMap<String, usize>>,
+            delivered: Mutex<Vec<String>>,
+            total_attempts: AtomicUsize,
+        }
+
+        impl MailTransport for FlakyMailTransport {
+            fn send_html<'a>(
+                &'a self,
+                to_email: &'a str,
+                _subject: &'a str,
+                _html_body: &'a str,
+            ) -> BoxFuture<'a, Result<(), String>> {
+                self.total_attempts.fetch_add(1, Ordering::SeqCst);
+                let mut counts = self.attempts_per_recipient.lock().unwrap();
+                let n = counts.entry(to_email.to_string()).or_insert(0);
+                *n += 1;
+                let attempt = *n;
+                if attempt == 1 {
+                    return Box::pin(async { Err("451 transient SMTP failure".to_string()) });
+                }
+                self.delivered.lock().unwrap().push(to_email.to_string());
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let (tasks, _lock, maint, _mail_tx, _tg_tx, _stat, _registry, metrics, mut deps) =
+            build_harness();
+        let flaky = Arc::new(FlakyMailTransport {
+            attempts_per_recipient: Mutex::new(HashMap::new()),
+            delivered: Mutex::new(Vec::new()),
+            total_attempts: AtomicUsize::new(0),
+        });
+        deps.mail = MailService::new(Arc::new(MockMailStore), flaky.clone());
+
+        let now = Utc::now();
+        maint.expiring_users.lock().unwrap().push(RemindUser {
+            id: 701,
+            email: "expiring@example.com".into(),
+            telegram_id: None,
+            u: 10,
+            d: 10,
+            transfer_enable: 1000,
+            expired_at: Some(now + chrono::Duration::hours(6)),
+        });
+        maint.traffic_users.lock().unwrap().push(RemindUser {
+            id: 702,
+            email: "traffic@example.com".into(),
+            telegram_id: None,
+            u: 900,
+            d: 0,
+            transfer_enable: 1000,
+            expired_at: Some(now + chrono::Duration::days(10)),
+        });
+
+        let (dispatcher, pool) = JobDispatcher::spawn(deps, Arc::clone(&metrics), 32, 2, 3);
+        tasks.set_dispatcher(dispatcher.clone());
+
+        // First run enqueues both reminders via business dedup keys
+        let first = tasks.run_send_remind(now).await.unwrap().unwrap();
+        assert_eq!(first.expire_emails_sent, 1);
+        assert_eq!(first.traffic_emails_sent, 1);
+
+        // Second run on the same day is deduplicated by business key without duplicate enqueues
+        let second = tasks.run_send_remind(now).await.unwrap().unwrap();
+        assert_eq!(second.expire_emails_sent, 0);
+        assert_eq!(second.traffic_emails_sent, 0);
+
+        drop(dispatcher);
+        // Drop tasks' dispatcher reference by draining pool cleanly
+        pool.drain(std::time::Duration::from_secs(5)).await;
+
+        let delivered = flaky.delivered.lock().unwrap().clone();
+        assert_eq!(
+            delivered.len(),
+            2,
+            "both reminders must succeed after worker retries transient SMTP 451 failure"
+        );
+        assert!(delivered.contains(&"expiring@example.com".to_string()));
+        assert!(delivered.contains(&"traffic@example.com".to_string()));
+        assert_eq!(
+            flaky.total_attempts.load(Ordering::SeqCst),
+            4,
+            "each recipient should fail attempt #1 and succeed on retry attempt #2"
+        );
     }
 }

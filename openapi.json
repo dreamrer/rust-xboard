@@ -8916,6 +8916,9 @@
             "format": "int64",
             "nullable": true
           },
+          "manual_paid": {
+            "type": "boolean"
+          },
           "paid_at": {
             "type": "string",
             "format": "date-time",
@@ -11156,6 +11159,9 @@
                 "format": "int64",
                 "nullable": true
               },
+              "manual_paid": {
+                "type": "boolean"
+              },
               "paid_at": {
                 "type": "integer",
                 "format": "int64",
@@ -11471,6 +11477,9 @@
                       "type": "integer",
                       "format": "int64",
                       "nullable": true
+                    },
+                    "manual_paid": {
+                      "type": "boolean"
                     },
                     "paid_at": {
                       "type": "string",
@@ -13914,6 +13923,9 @@
                   "type": "integer",
                   "format": "int64",
                   "nullable": true
+                },
+                "manual_paid": {
+                  "type": "boolean"
                 },
                 "paid_at": {
                   "type": "integer",
@@ -16989,6 +17001,9 @@
             "type": "integer",
             "format": "int64",
             "nullable": true
+          },
+          "manual_paid": {
+            "type": "boolean"
           },
           "paid_at": {
             "type": "integer",

@@ -3183,6 +3183,7 @@ export interface components {
             id: number;
             /** Format: int64 */
             invite_user_id?: number | null;
+            manual_paid?: boolean;
             /** Format: date-time */
             paid_at?: string | null;
             /** Format: int64 */
@@ -3912,6 +3913,7 @@ export interface components {
                 id: number;
                 /** Format: int64 */
                 invite_user_id?: number | null;
+                manual_paid?: boolean;
                 /** Format: int64 */
                 paid_at?: number | null;
                 payment?: components["schemas"]["OrderPaymentBriefDto"] | null;
@@ -4014,6 +4016,7 @@ export interface components {
                     id: number;
                     /** Format: int64 */
                     invite_user_id?: number | null;
+                    manual_paid?: boolean;
                     /** Format: date-time */
                     paid_at?: string | null;
                     /** Format: int64 */
@@ -4834,6 +4837,7 @@ export interface components {
                 id: number;
                 /** Format: int64 */
                 invite_user_id?: number | null;
+                manual_paid?: boolean;
                 /** Format: int64 */
                 paid_at?: number | null;
                 payment?: components["schemas"]["OrderPaymentBriefDto"] | null;
@@ -5815,6 +5819,7 @@ export interface components {
             id: number;
             /** Format: int64 */
             invite_user_id?: number | null;
+            manual_paid?: boolean;
             /** Format: int64 */
             paid_at?: number | null;
             payment?: components["schemas"]["OrderPaymentBriefDto"] | null;

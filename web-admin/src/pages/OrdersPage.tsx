@@ -239,7 +239,7 @@ export function OrdersPage() {
               <span className="text-success font-medium">
                 {formatCents(row.original.commission_balance)}
               </span>
-              {row.original.commission_status === 0 && (
+              {row.original.status === 3 && row.original.commission_status === 0 && (
                 <button
                   type="button"
                   onClick={() =>

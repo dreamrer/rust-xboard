@@ -688,6 +688,8 @@ impl OpsCliStore for PgRedisOpsCliStore {
                 .await?;
             }
 
+            // Pass 1: insert/upsert all servers with `parent_id = NULL` so children appearing
+            // before their parent in legacy dumps never fail the self-referencing FK.
             for srv in &bundle.servers {
                 let rate_bps = srv
                     .rate_bps
@@ -709,12 +711,13 @@ impl OpsCliStore for PgRedisOpsCliStore {
                         show, enabled, sort, created_at, updated_at
                     )
                     VALUES (
-                        $1, $2, $3, $4, '[]'::jsonb, $5, $6,
-                        $7, $8, $9, $10, $11,
-                        $12, TRUE, $13, $14, NOW()
+                        $1, $2, NULL, $3, '[]'::jsonb, $4, $5,
+                        $6, $7, $8, $9, $10,
+                        $11, TRUE, $12, $13, NOW()
                     )
                     ON CONFLICT (id) DO UPDATE SET
                         type = EXCLUDED.type,
+                        parent_id = NULL,
                         group_ids = EXCLUDED.group_ids,
                         name = EXCLUDED.name,
                         rate_bps = EXCLUDED.rate_bps,
@@ -728,7 +731,6 @@ impl OpsCliStore for PgRedisOpsCliStore {
                 )
                 .bind(srv.id)
                 .bind(srv.server_type.trim().to_ascii_lowercase())
-                .bind(srv.parent_id)
                 .bind(sqlx::types::Json(group_ids))
                 .bind(&srv.name)
                 .bind(rate_bps)
@@ -743,6 +745,26 @@ impl OpsCliStore for PgRedisOpsCliStore {
                 .execute(&mut *tx)
                 .await?;
                 summary.servers_imported += 1;
+            }
+            // Pass 2: link valid non-self parent references once all servers exist in `v2_server`.
+            for srv in &bundle.servers {
+                let Some(parent_id) = srv.parent_id.filter(|&pid| pid > 0 && pid != srv.id) else {
+                    continue;
+                };
+                sqlx::query(
+                    r#"
+                    UPDATE v2_server AS child
+                    SET parent_id = parent.id,
+                        updated_at = NOW()
+                    FROM v2_server AS parent
+                    WHERE child.id = $1
+                      AND parent.id = $2
+                    "#,
+                )
+                .bind(srv.id)
+                .bind(parent_id)
+                .execute(&mut *tx)
+                .await?;
             }
             if !bundle.servers.is_empty() {
                 sqlx::query(
@@ -1108,9 +1130,18 @@ mod tests {
     fn migration_files_and_compose_enforce_security_and_length_invariants() {
         let m2 = include_str!("../../../migrations/20261201000002_security_and_constraints.sql");
         assert!(
-            m2.contains("LEFT(o.callback_no, GREATEST(0, 255 - LENGTH('-dup-' || o.id::text)))"),
-            "callback_no deduplication migration must truncate prefix to <= 255 chars"
+            m2.contains("LEFT(rec.code, GREATEST(0, 64 - LENGTH(suffix))) || suffix")
+                && m2.contains("SELECT 1 FROM v2_coupon WHERE code = candidate AND id <> rec.id"),
+            "coupon deduplication migration must probe collision-free codes within VARCHAR(64)"
         );
+        assert!(
+            m2.contains("LEFT(rec.callback_no, GREATEST(0, 255 - LENGTH(suffix))) || suffix")
+                && m2.contains("callback_no = candidate"),
+            "callback_no deduplication migration must probe collision-free values within VARCHAR(255)"
+        );
+
+        let m8 = include_str!("../../../migrations/20261201000008_manual_paid_flag.sql");
+        assert!(m8.contains("ADD COLUMN IF NOT EXISTS manual_paid BOOLEAN NOT NULL DEFAULT FALSE"));
 
         let m4 = include_str!("../../../migrations/20261201000004_hardening_and_indexes.sql");
         assert!(m4.contains("fk_v2_order_user_id_restrict"));

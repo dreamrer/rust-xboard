@@ -29,6 +29,74 @@ pub const COMMISSION_STATUS_ISSUING: i16 = 1;
 pub const COMMISSION_STATUS_VALID: i16 = 2;
 pub const COMMISSION_STATUS_INVALID: i16 = 3;
 
+/// Validates legal admin state transitions for `v2_order.commission_status`.
+///
+/// Rules:
+/// - Only targets `0` (pending), `1` (issuing/approved), and `3` (invalid/rejected) are allowed
+///   via admin action; `2` (valid/settled) is reserved exclusively for the settlement transaction.
+/// - Once an order has reached `2` (valid/settled), has non-zero `actual_commission_balance`, or
+///   already has any `v2_commission_log` row, its commission state is terminal and immutable.
+/// - Approving (`0 -> 1`) is restricted to `COMPLETED` orders with an inviter and positive
+///   `commission_balance`.
+pub fn validate_admin_commission_transition(
+    order: &Order,
+    target_status: i16,
+    has_existing_commission_log: bool,
+) -> AppResult<()> {
+    if !matches!(
+        target_status,
+        COMMISSION_STATUS_PENDING | COMMISSION_STATUS_ISSUING | COMMISSION_STATUS_INVALID
+    ) {
+        return Err(AppError::validation(
+            "非法的目标佣金状态（仅支持 0=待确认、1=发放中、3=已驳回）",
+        ));
+    }
+
+    if order.commission_status == COMMISSION_STATUS_VALID
+        || has_existing_commission_log
+        || order.actual_commission_balance.unwrap_or(0) > 0
+    {
+        return Err(AppError::business(
+            409,
+            409,
+            "该订单佣金已发放，不可重复修改状态",
+        ));
+    }
+
+    match (order.commission_status, target_status) {
+        (COMMISSION_STATUS_PENDING, COMMISSION_STATUS_ISSUING) => {
+            if order.status != Order::STATUS_COMPLETED {
+                return Err(AppError::business(
+                    400,
+                    400,
+                    "仅已完成订单可批准佣金发放",
+                ));
+            }
+            if order.invite_user_id.is_none() || order.commission_balance <= 0 {
+                return Err(AppError::business(
+                    400,
+                    400,
+                    "该订单无有效邀请返佣金额，无法批准发放",
+                ));
+            }
+            Ok(())
+        }
+        (COMMISSION_STATUS_PENDING, COMMISSION_STATUS_INVALID)
+        | (COMMISSION_STATUS_ISSUING, COMMISSION_STATUS_INVALID) => Ok(()),
+        (COMMISSION_STATUS_INVALID, COMMISSION_STATUS_PENDING) => {
+            if order.status != Order::STATUS_COMPLETED {
+                return Err(AppError::business(
+                    400,
+                    400,
+                    "仅已完成订单可恢复待确认佣金状态",
+                ));
+            }
+            Ok(())
+        }
+        _ => Err(AppError::business(409, 409, "非法的佣金状态流转")),
+    }
+}
+
 pub const TICKET_STATUS_OPEN: i16 = 0;
 pub const TICKET_STATUS_CLOSED: i16 = 1;
 pub const TICKET_REPLY_WAITING: i16 = 0;
@@ -163,7 +231,8 @@ pub trait AdminOpsStore: Send + Sync {
     fn mark_order_processing_tx(
         &self,
         trade_no: &str,
-        callback_no: &str,
+        callback_no: Option<&str>,
+        manual_paid: bool,
         paid_at: DateTime<Utc>,
     ) -> BoxFuture<'_, AppResult<Option<Order>>>;
 
@@ -345,11 +414,15 @@ impl AdminOpsStore for PgRedisAdminOpsStore {
     fn mark_order_processing_tx(
         &self,
         trade_no: &str,
-        callback_no: &str,
+        callback_no: Option<&str>,
+        manual_paid: bool,
         paid_at: DateTime<Utc>,
     ) -> BoxFuture<'_, AppResult<Option<Order>>> {
         let tno = trade_no.to_string();
-        let cb = callback_no.trim().to_string();
+        let cb: Option<String> = callback_no
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         Box::pin(async move {
             let mut tx = self.db.begin().await?;
             let order: Option<Order> =
@@ -364,17 +437,47 @@ impl AdminOpsStore for PgRedisAdminOpsStore {
                 tx.rollback().await?;
                 return Ok(None);
             }
+            if let Some(ref cb_no) = cb {
+                let duplicate_cb: bool = sqlx::query_scalar(
+                    r#"
+                    SELECT EXISTS(
+                        SELECT 1 FROM v2_order
+                        WHERE id != $1
+                          AND payment_id IS NOT DISTINCT FROM $2
+                          AND callback_no = $3
+                    )
+                    "#,
+                )
+                .bind(order.id)
+                .bind(order.payment_id)
+                .bind(cb_no)
+                .fetch_one(&mut *tx)
+                .await?;
+                if duplicate_cb {
+                    tx.rollback().await?;
+                    return Err(AppError::business(
+                        409,
+                        409,
+                        "Duplicate payment callback_no",
+                    ));
+                }
+            }
             let updated: Order = sqlx::query_as(
                 r#"
                 UPDATE v2_order
-                SET status = $1, paid_at = $2, callback_no = $3, updated_at = NOW()
-                WHERE id = $4
+                SET status = $1,
+                    paid_at = $2,
+                    callback_no = $3,
+                    manual_paid = $4,
+                    updated_at = NOW()
+                WHERE id = $5
                 RETURNING *
                 "#,
             )
             .bind(Order::STATUS_PROCESSING)
             .bind(paid_at)
-            .bind(&cb)
+            .bind(cb.as_deref())
+            .bind(manual_paid)
             .bind(order.id)
             .fetch_one(&mut *tx)
             .await?;
@@ -730,8 +833,9 @@ impl AdminOpsStore for PgRedisAdminOpsStore {
     fn list_issuing_commission_orders(&self, limit: i64) -> BoxFuture<'_, AppResult<Vec<Order>>> {
         Box::pin(async move {
             let rows: Vec<Order> = sqlx::query_as(
-                "SELECT * FROM v2_order WHERE commission_status = $1 AND invite_user_id IS NOT NULL ORDER BY id ASC LIMIT $2",
+                "SELECT * FROM v2_order WHERE status = $1 AND commission_status = $2 AND invite_user_id IS NOT NULL ORDER BY id ASC LIMIT $3",
             )
+            .bind(Order::STATUS_COMPLETED)
             .bind(COMMISSION_STATUS_ISSUING)
             .bind(limit)
             .fetch_all(&self.db)
@@ -750,9 +854,16 @@ impl AdminOpsStore for PgRedisAdminOpsStore {
         Box::pin(async move {
             let mut tx = self.db.begin().await?;
             let order: Option<Order> = sqlx::query_as(
-                "SELECT * FROM v2_order WHERE id = $1 AND commission_status = $2 FOR UPDATE",
+                r#"
+                SELECT * FROM v2_order
+                WHERE id = $1
+                  AND status = $2
+                  AND commission_status = $3
+                FOR UPDATE
+                "#,
             )
             .bind(order_id)
+            .bind(Order::STATUS_COMPLETED)
             .bind(COMMISSION_STATUS_ISSUING)
             .fetch_optional(&mut *tx)
             .await?;
@@ -762,11 +873,58 @@ impl AdminOpsStore for PgRedisAdminOpsStore {
                 return Ok(0);
             };
 
+            // Independent order-level idempotency check: if any commission log or settled balance
+            // already exists for this trade_no, finalize status to VALID without double-crediting.
+            let already_logged: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM v2_commission_log WHERE trade_no = $1)",
+            )
+            .bind(&order.trade_no)
+            .fetch_one(&mut *tx)
+            .await?;
+            if already_logged || order.actual_commission_balance.unwrap_or(0) > 0 {
+                sqlx::query(
+                    "UPDATE v2_order SET commission_status = $1, updated_at = NOW() WHERE id = $2 AND commission_status = $3",
+                )
+                .bind(COMMISSION_STATUS_VALID)
+                .bind(order.id)
+                .bind(COMMISSION_STATUS_ISSUING)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                return Ok(0);
+            }
+
             let mut total_paid: i64 = 0;
             for entry in &entries {
                 if entry.amount_cents <= 0 {
                     continue;
                 }
+
+                // Atomic per-(trade_no, invite_user_id) idempotency guard backed by
+                // `uq_v2_commission_log_trade_inviter`: insert ledger row FIRST and only credit
+                // the inviter if this row was newly inserted.
+                let inserted_log_id: Option<i64> = sqlx::query_scalar(
+                    r#"
+                    INSERT INTO v2_commission_log (
+                        invite_user_id, user_id, trade_no, order_amount, get_amount, created_at, updated_at
+                    )
+                    VALUES ($1, $2, $3, $4, $5, NOW(), NOW())
+                    ON CONFLICT (trade_no, invite_user_id) WHERE NOT is_legacy_duplicate DO NOTHING
+                    RETURNING id
+                    "#,
+                )
+                .bind(entry.inviter_id)
+                .bind(order.user_id)
+                .bind(&order.trade_no)
+                .bind(order.total_amount)
+                .bind(entry.amount_cents)
+                .fetch_optional(&mut *tx)
+                .await?;
+
+                if inserted_log_id.is_none() {
+                    continue;
+                }
+
                 if credit_to_balance {
                     sqlx::query(
                         "UPDATE v2_user SET balance = balance + $1, updated_at = NOW() WHERE id = $2",
@@ -785,22 +943,6 @@ impl AdminOpsStore for PgRedisAdminOpsStore {
                     .await?;
                 }
 
-                sqlx::query(
-                    r#"
-                    INSERT INTO v2_commission_log (
-                        invite_user_id, user_id, trade_no, order_amount, get_amount, created_at, updated_at
-                    )
-                    VALUES ($1, $2, $3, $4, $5, NOW(), NOW())
-                    "#,
-                )
-                .bind(entry.inviter_id)
-                .bind(order.user_id)
-                .bind(&order.trade_no)
-                .bind(order.total_amount)
-                .bind(entry.amount_cents)
-                .execute(&mut *tx)
-                .await?;
-
                 total_paid = total_paid.saturating_add(entry.amount_cents);
             }
 
@@ -810,12 +952,13 @@ impl AdminOpsStore for PgRedisAdminOpsStore {
                 SET commission_status = $1,
                     actual_commission_balance = COALESCE(actual_commission_balance, 0) + $2,
                     updated_at = NOW()
-                WHERE id = $3
+                WHERE id = $3 AND commission_status = $4
                 "#,
             )
             .bind(COMMISSION_STATUS_VALID)
             .bind(total_paid)
             .bind(order.id)
+            .bind(COMMISSION_STATUS_ISSUING)
             .execute(&mut *tx)
             .await?;
 
@@ -969,6 +1112,23 @@ impl AdminOpsService {
     }
 
     pub async fn paid(&self, trade_no: &str, callback_no: &str) -> AppResult<bool> {
+        let cb = Some(callback_no.trim()).filter(|s| !s.is_empty());
+        self.mark_order_paid_internal(trade_no, cb, false).await
+    }
+
+    /// Marks an order paid via explicit admin manual settlement, recording `manual_paid = true`
+    /// while keeping third-party gateway `callback_no` as `NULL` so multiple manual settlements
+    /// on the same payment channel never collide on `uq_v2_order_payment_callback`.
+    pub async fn paid_manual(&self, trade_no: &str) -> AppResult<bool> {
+        self.mark_order_paid_internal(trade_no, None, true).await
+    }
+
+    async fn mark_order_paid_internal(
+        &self,
+        trade_no: &str,
+        callback_no: Option<&str>,
+        manual_paid: bool,
+    ) -> AppResult<bool> {
         let Some(order) = self.store.find_order_by_trade_no(trade_no).await? else {
             return Err(AppError::business(404, 400202, "订单不存在"));
         };
@@ -978,7 +1138,7 @@ impl AdminOpsService {
 
         let transitioned = self
             .store
-            .mark_order_processing_tx(trade_no, callback_no, Utc::now())
+            .mark_order_processing_tx(trade_no, callback_no, manual_paid, Utc::now())
             .await?;
         if transitioned.is_some() {
             self.open(trade_no).await?;
@@ -1252,8 +1412,10 @@ impl AdminOpsService {
                 .await
             {
                 Ok(paid) => {
-                    report.settled_orders += 1;
-                    report.total_payout_cents = report.total_payout_cents.saturating_add(paid);
+                    if paid > 0 {
+                        report.settled_orders += 1;
+                        report.total_payout_cents = report.total_payout_cents.saturating_add(paid);
+                    }
                 }
                 Err(err) => {
                     report.errors += 1;

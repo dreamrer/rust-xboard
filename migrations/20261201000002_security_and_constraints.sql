@@ -8,33 +8,90 @@ ALTER TABLE v2_ticket_message
     ADD COLUMN IF NOT EXISTS is_admin BOOLEAN NOT NULL DEFAULT FALSE;
 
 -- 2. Deduplicate any legacy duplicate coupon codes before adding UNIQUE index (Audit M1)
-UPDATE v2_coupon c
-SET code = LEFT(c.code, 48) || '-dup-' || c.id::text
-WHERE EXISTS (
-    SELECT 1
-    FROM v2_coupon newer
-    WHERE newer.code = c.code
-      AND newer.id > c.id
-);
+-- Loop per duplicate row and probe suffixes until guaranteed collision-free within VARCHAR(64).
+DO $$
+DECLARE
+    rec RECORD;
+    seq INT;
+    suffix TEXT;
+    candidate VARCHAR(64);
+BEGIN
+    FOR rec IN
+        SELECT c.id, c.code
+        FROM v2_coupon c
+        WHERE EXISTS (
+            SELECT 1
+            FROM v2_coupon newer
+            WHERE newer.code = c.code
+              AND newer.id > c.id
+        )
+        ORDER BY c.id ASC
+    LOOP
+        seq := 0;
+        LOOP
+            IF seq = 0 THEN
+                suffix := '-dup-' || rec.id::text;
+            ELSE
+                suffix := '-dup-' || rec.id::text || '-' || seq::text;
+            END IF;
+            candidate := LEFT(rec.code, GREATEST(0, 64 - LENGTH(suffix))) || suffix;
+            EXIT WHEN NOT EXISTS (
+                SELECT 1 FROM v2_coupon WHERE code = candidate AND id <> rec.id
+            );
+            seq := seq + 1;
+        END LOOP;
+        UPDATE v2_coupon SET code = candidate WHERE id = rec.id;
+    END LOOP;
+END $$;
 
 DROP INDEX IF EXISTS idx_v2_coupon_code;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_v2_coupon_code
     ON v2_coupon (code);
 
 -- 3. Cross-order payment callback replay prevention index (Audit M2)
--- Truncate prefix so appending '-dup-' || id::text never exceeds VARCHAR(255).
-UPDATE v2_order o
-SET callback_no = LEFT(o.callback_no, GREATEST(0, 255 - LENGTH('-dup-' || o.id::text))) || '-dup-' || o.id::text
-WHERE o.payment_id IS NOT NULL
-  AND o.callback_no IS NOT NULL
-  AND o.callback_no <> ''
-  AND EXISTS (
-      SELECT 1
-      FROM v2_order earlier
-      WHERE earlier.payment_id = o.payment_id
-        AND earlier.callback_no = o.callback_no
-        AND earlier.id < o.id
-  );
+-- Loop per duplicate row and probe suffixes until guaranteed collision-free within VARCHAR(255).
+DO $$
+DECLARE
+    rec RECORD;
+    seq INT;
+    suffix TEXT;
+    candidate VARCHAR(255);
+BEGIN
+    FOR rec IN
+        SELECT o.id, o.payment_id, o.callback_no
+        FROM v2_order o
+        WHERE o.payment_id IS NOT NULL
+          AND o.callback_no IS NOT NULL
+          AND o.callback_no <> ''
+          AND EXISTS (
+              SELECT 1
+              FROM v2_order earlier
+              WHERE earlier.payment_id = o.payment_id
+                AND earlier.callback_no = o.callback_no
+                AND earlier.id < o.id
+          )
+        ORDER BY o.id ASC
+    LOOP
+        seq := 0;
+        LOOP
+            IF seq = 0 THEN
+                suffix := '-dup-' || rec.id::text;
+            ELSE
+                suffix := '-dup-' || rec.id::text || '-' || seq::text;
+            END IF;
+            candidate := LEFT(rec.callback_no, GREATEST(0, 255 - LENGTH(suffix))) || suffix;
+            EXIT WHEN NOT EXISTS (
+                SELECT 1
+                FROM v2_order
+                WHERE payment_id = rec.payment_id
+                  AND callback_no = candidate
+                  AND id <> rec.id
+            );
+            seq := seq + 1;
+        END LOOP;
+        UPDATE v2_order SET callback_no = candidate WHERE id = rec.id;
+    END LOOP;
+END $$;
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_v2_order_payment_callback
     ON v2_order (payment_id, callback_no)
@@ -46,7 +103,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_v2_order_payment_callback
 DO $$
 BEGIN
     IF NOT EXISTS (
-        SELECT 1 FROM pg_constraint WHERE conname = 'fk_v2_order_plan_id'
+        SELECT 1
+        FROM pg_constraint
+        WHERE conname = 'fk_v2_order_plan_id'
+          AND conrelid = 'v2_order'::regclass
     ) THEN
         ALTER TABLE v2_order
             ADD CONSTRAINT fk_v2_order_plan_id
@@ -65,7 +125,12 @@ END $$;
 -- 5. Non-negative domain CHECK constraints on balances, traffic & order amounts (Audit B7)
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_v2_user_non_negative_balances_and_traffic') THEN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_constraint
+        WHERE conname = 'chk_v2_user_non_negative_balances_and_traffic'
+          AND conrelid = 'v2_user'::regclass
+    ) THEN
         ALTER TABLE v2_user
             ADD CONSTRAINT chk_v2_user_non_negative_balances_and_traffic
             CHECK (
@@ -84,7 +149,12 @@ BEGIN
         ALTER TABLE v2_user VALIDATE CONSTRAINT chk_v2_user_non_negative_balances_and_traffic;
     END IF;
 
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_v2_order_non_negative_amounts') THEN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_constraint
+        WHERE conname = 'chk_v2_order_non_negative_amounts'
+          AND conrelid = 'v2_order'::regclass
+    ) THEN
         ALTER TABLE v2_order
             ADD CONSTRAINT chk_v2_order_non_negative_amounts
             CHECK (

@@ -333,9 +333,13 @@ impl PaymentService {
     /// Strictly enforces:
     /// 1. Payment row exists by `uuid`
     /// 2. `method` matches configured `payment.payment` (prevents driver spoofing)
-    /// 3. `payment.enable == true`
+    /// 3. Cryptographic signature verification passes against `payment.config`
     ///
-    /// Preserves the verified `payment.id` so downstream order settlement validates channel identity.
+    /// Intentionally does NOT reject disabled (`enable == false`) channels here: disabling a
+    /// channel stops new checkouts (`list_enabled_methods` / `require_enabled_payment`), while
+    /// in-flight checkouts already initiated on that channel must still be able to settle.
+    /// Downstream `OrderService::mark_paid_and_open_verified` strictly verifies that `payment.id`
+    /// matches a recorded checkout attempt snapshot for the target order.
     pub async fn verify_notify(
         &self,
         method: &str,
@@ -350,9 +354,6 @@ impl PaymentService {
 
         if !payment.payment.eq_ignore_ascii_case(method.trim()) {
             return Err(AppError::business(400, 400, "payment method mismatch"));
-        }
-        if !payment.enable {
-            return Err(AppError::business(400, 400, "gate is not enable"));
         }
 
         let gw = self

@@ -30,7 +30,15 @@ use crate::services::admin::store::{
     OrderDetailRecord, OrderWithPlan, PlanWithStats, TicketDetailRecord, TicketWithUser,
     UserWithRelations,
 };
+use crate::services::admin_ops::validate_admin_commission_transition;
 use crate::services::cache_keys;
+
+fn is_pg_foreign_key_violation(err: &sqlx::Error) -> bool {
+    matches!(
+        err,
+        sqlx::Error::Database(db_err) if db_err.code().as_deref() == Some("23503")
+    )
+}
 
 /// Production PostgreSQL + optional Redis cache implementation of `AdminStore`.
 pub struct PgRedisAdminStore {
@@ -89,6 +97,7 @@ fn resolve_order_filter_column(field_id: &str) -> Option<(&'static str, FilterCo
         "period" => Some(("o.period", FilterColType::Text)),
         "trade_no" => Some(("o.trade_no", FilterColType::Text)),
         "callback_no" => Some(("o.callback_no", FilterColType::Text)),
+        "manual_paid" => Some(("o.manual_paid", FilterColType::Bool)),
         "total_amount" => Some(("o.total_amount", FilterColType::Numeric)),
         "status" => Some(("o.status", FilterColType::Numeric)),
         "commission_status" => Some(("o.commission_status", FilterColType::Numeric)),
@@ -1790,13 +1799,45 @@ impl AdminStore for PgRedisAdminStore {
     ) -> BoxFuture<'_, AppResult<bool>> {
         let tno = trade_no.to_string();
         Box::pin(async move {
+            let mut tx = self.db.begin().await?;
+            let Some(order): Option<Order> =
+                sqlx::query_as("SELECT * FROM v2_order WHERE trade_no = $1 FOR UPDATE")
+                    .bind(&tno)
+                    .fetch_optional(&mut *tx)
+                    .await?
+            else {
+                tx.rollback().await?;
+                return Ok(false);
+            };
+
+            let has_commission_log: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM v2_commission_log WHERE trade_no = $1)",
+            )
+            .bind(&order.trade_no)
+            .fetch_one(&mut *tx)
+            .await?;
+
+            if let Err(err) =
+                validate_admin_commission_transition(&order, commission_status, has_commission_log)
+            {
+                tx.rollback().await?;
+                return Err(err);
+            }
+
             let res = sqlx::query(
-                "UPDATE v2_order SET commission_status = $1, updated_at = NOW() WHERE trade_no = $2",
+                r#"
+                UPDATE v2_order
+                SET commission_status = $1, updated_at = NOW()
+                WHERE id = $2 AND commission_status = $3
+                "#,
             )
             .bind(commission_status)
-            .bind(&tno)
-            .execute(&self.db)
+            .bind(order.id)
+            .bind(order.commission_status)
+            .execute(&mut *tx)
             .await?;
+
+            tx.commit().await?;
             Ok(res.rows_affected() > 0)
         })
     }
@@ -2652,19 +2693,53 @@ impl AdminStore for PgRedisAdminStore {
 
     fn delete_gift_template(&self, id: i64) -> BoxFuture<'_, AppResult<bool>> {
         Box::pin(async move {
+            let mut tx = self.db.begin().await?;
+            let exists: Option<i64> =
+                sqlx::query_scalar("SELECT id FROM v2_gift_card_template WHERE id = $1 FOR UPDATE")
+                    .bind(id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if exists.is_none() {
+                tx.rollback().await?;
+                return Ok(false);
+            }
             let has_codes: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM v2_gift_card_code WHERE template_id = $1)",
             )
             .bind(id)
-            .fetch_one(&self.db)
+            .fetch_one(&mut *tx)
             .await?;
             if has_codes {
+                tx.rollback().await?;
                 return Err(AppError::business(400, 400, "该模板下存在兑换码，无法删除"));
             }
-            let res = sqlx::query("DELETE FROM v2_gift_card_template WHERE id = $1")
+            let has_usages: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM v2_gift_card_usage WHERE template_id = $1)",
+            )
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if has_usages {
+                tx.rollback().await?;
+                return Err(AppError::business(400, 400, "该模板存在使用记录，无法删除"));
+            }
+            let res = match sqlx::query("DELETE FROM v2_gift_card_template WHERE id = $1")
                 .bind(id)
-                .execute(&self.db)
-                .await?;
+                .execute(&mut *tx)
+                .await
+            {
+                Ok(res) => res,
+                Err(err) if is_pg_foreign_key_violation(&err) => {
+                    tx.rollback().await?;
+                    return Err(AppError::business(
+                        400,
+                        400,
+                        "该模板存在关联兑换码或使用记录，无法删除",
+                    ));
+                }
+                Err(err) => return Err(err.into()),
+            };
+            tx.commit().await?;
             Ok(res.rows_affected() > 0)
         })
     }
@@ -2839,30 +2914,55 @@ impl AdminStore for PgRedisAdminStore {
 
     fn delete_gift_code(&self, id: i64) -> BoxFuture<'_, AppResult<bool>> {
         Box::pin(async move {
+            let mut tx = self.db.begin().await?;
+            // Acquire the same row-level lock order (`v2_gift_card_code FOR UPDATE`) as
+            // `PgGiftCardStore::redeem_tx` so concurrent redemption and deletion serialize cleanly.
             let Some(code): Option<GiftCardCode> =
-                sqlx::query_as("SELECT * FROM v2_gift_card_code WHERE id = $1")
+                sqlx::query_as("SELECT * FROM v2_gift_card_code WHERE id = $1 FOR UPDATE")
                     .bind(id)
-                    .fetch_optional(&self.db)
+                    .fetch_optional(&mut *tx)
                     .await?
             else {
+                tx.rollback().await?;
                 return Err(AppError::NotFound("礼品卡不存在".to_string()));
             };
-            if code.status == 1 {
+            if code.status == 1 || code.usage_count > 0 || code.used_at.is_some() {
+                tx.rollback().await?;
                 return Err(AppError::business(400, 400, "该礼品卡已被使用，无法删除"));
             }
             let has_usages: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM v2_gift_card_usage WHERE code_id = $1)",
             )
             .bind(id)
-            .fetch_one(&self.db)
+            .fetch_one(&mut *tx)
             .await?;
             if has_usages {
+                tx.rollback().await?;
                 return Err(AppError::business(400, 400, "该礼品卡存在使用记录，无法删除"));
             }
-            sqlx::query("DELETE FROM v2_gift_card_code WHERE id = $1")
-                .bind(id)
-                .execute(&self.db)
-                .await?;
+            let res = match sqlx::query(
+                "DELETE FROM v2_gift_card_code WHERE id = $1 AND status <> 1 AND usage_count = 0",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            {
+                Ok(res) => res,
+                Err(err) if is_pg_foreign_key_violation(&err) => {
+                    tx.rollback().await?;
+                    return Err(AppError::business(
+                        400,
+                        400,
+                        "该礼品卡存在使用记录，无法删除",
+                    ));
+                }
+                Err(err) => return Err(err.into()),
+            };
+            if res.rows_affected() == 0 {
+                tx.rollback().await?;
+                return Err(AppError::business(400, 400, "该礼品卡已被使用，无法删除"));
+            }
+            tx.commit().await?;
             Ok(true)
         })
     }
@@ -3231,10 +3331,53 @@ impl AdminStore for PgRedisAdminStore {
 
     fn drop_payment(&self, id: i64) -> BoxFuture<'_, AppResult<bool>> {
         Box::pin(async move {
-            let res = sqlx::query("DELETE FROM v2_payment WHERE id = $1")
+            let mut tx = self.db.begin().await?;
+            let exists: Option<i64> =
+                sqlx::query_scalar("SELECT id FROM v2_payment WHERE id = $1 FOR UPDATE")
+                    .bind(id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if exists.is_none() {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+
+            let in_use: bool = sqlx::query_scalar(
+                r#"
+                SELECT EXISTS(SELECT 1 FROM v2_order WHERE payment_id = $1)
+                    OR EXISTS(SELECT 1 FROM v2_order_payment_attempt WHERE payment_id = $1)
+                    OR EXISTS(SELECT 1 FROM v2_payment_reconciliation WHERE payment_id = $1)
+                "#,
+            )
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if in_use {
+                tx.rollback().await?;
+                return Err(AppError::business(
+                    400,
+                    400,
+                    "该支付渠道存在关联订单或支付记录，无法删除；如需停止新交易请将其禁用",
+                ));
+            }
+
+            let res = match sqlx::query("DELETE FROM v2_payment WHERE id = $1")
                 .bind(id)
-                .execute(&self.db)
-                .await?;
+                .execute(&mut *tx)
+                .await
+            {
+                Ok(res) => res,
+                Err(err) if is_pg_foreign_key_violation(&err) => {
+                    tx.rollback().await?;
+                    return Err(AppError::business(
+                        400,
+                        400,
+                        "该支付渠道存在关联订单或支付记录，无法删除；如需停止新交易请将其禁用",
+                    ));
+                }
+                Err(err) => return Err(err.into()),
+            };
+            tx.commit().await?;
             Ok(res.rows_affected() > 0)
         })
     }

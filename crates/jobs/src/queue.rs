@@ -111,7 +111,7 @@ impl JobExecutorDeps {
                         let _ = orders
                             .mark_paid_and_open(
                                 trade_no,
-                                ord.callback_no.as_deref().unwrap_or("job_open"),
+                                ord.callback_no.as_deref().unwrap_or(""),
                             )
                             .await?;
                     } else if ord.status == xboard_core::models::Order::STATUS_PENDING {
@@ -200,7 +200,10 @@ impl JobExecutorDeps {
 
 #[derive(Clone)]
 enum DispatcherBackend {
-    InMemory(mpsc::Sender<AsyncJob>),
+    InMemory {
+        tx: mpsc::Sender<AsyncJob>,
+        dedup_keys: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    },
     Postgres {
         db: PgPool,
         notify: Arc<Notify>,
@@ -429,7 +432,10 @@ impl JobDispatcher {
         metrics.mark_workers_started();
         (
             Self {
-                backend: DispatcherBackend::InMemory(tx),
+                backend: DispatcherBackend::InMemory {
+                    tx,
+                    dedup_keys: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+                },
                 metrics,
             },
             JobWorkerPool {
@@ -526,17 +532,27 @@ impl JobDispatcher {
                                 lease_token = $1,
                                 attempts = attempts + 1,
                                 updated_at = NOW()
-                            WHERE id = (
-                                SELECT id
-                                FROM v2_async_job
-                                WHERE status = 0
-                                  AND available_at <= NOW()
-                                  AND ($2::boolean OR queue_name NOT IN ('send_email', 'send_telegram'))
-                                ORDER BY
-                                    CASE WHEN queue_name IN ('send_email', 'send_telegram') THEN 1 ELSE 0 END ASC,
-                                    id ASC
-                                LIMIT 1
-                                FOR UPDATE SKIP LOCKED
+                            WHERE id = COALESCE(
+                                (
+                                    SELECT id
+                                    FROM v2_async_job
+                                    WHERE status = 0
+                                      AND queue_name NOT IN ('send_email', 'send_telegram')
+                                      AND available_at <= NOW()
+                                    ORDER BY available_at ASC, id ASC
+                                    LIMIT 1
+                                    FOR UPDATE SKIP LOCKED
+                                ),
+                                CASE WHEN $2::boolean THEN (
+                                    SELECT id
+                                    FROM v2_async_job
+                                    WHERE status = 0
+                                      AND queue_name IN ('send_email', 'send_telegram')
+                                      AND available_at <= NOW()
+                                    ORDER BY available_at ASC, id ASC
+                                    LIMIT 1
+                                    FOR UPDATE SKIP LOCKED
+                                ) END
                             )
                             RETURNING id, queue_name, payload, attempts
                             "#,
@@ -878,36 +894,96 @@ impl JobDispatcher {
         )
     }
 
-    /// Enqueues `job` asynchronously (persisting to Redis list in production, or bounded channel in tests).
+    /// Enqueues `job` asynchronously (persisting to PostgreSQL `v2_async_job` in production,
+    /// Redis list when configured, or bounded channel in tests).
     pub async fn dispatch(&self, job: AsyncJob) -> AppResult<()> {
+        let _ = self.dispatch_internal(job, None).await?;
+        Ok(())
+    }
+
+    /// Idempotently enqueues `job` deduplicated by business `dedup_key` (at-most-once per key).
+    /// Returns `Ok(true)` if newly enqueued, or `Ok(false)` if a job with `dedup_key` already exists.
+    /// Transient execution errors (e.g. SMTP 4xx/5xx) are automatically retried by the durable worker pool.
+    pub async fn dispatch_unique(&self, job: AsyncJob, dedup_key: &str) -> AppResult<bool> {
+        let trimmed = dedup_key.trim();
+        let norm: Option<String> = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.chars().take(160).collect())
+        };
+        self.dispatch_internal(job, norm.as_deref()).await
+    }
+
+    async fn dispatch_internal(&self, job: AsyncJob, dedup_key: Option<&str>) -> AppResult<bool> {
         let queue = job.queue_name();
-        self.metrics.record_enqueued(queue);
         match &self.backend {
-            DispatcherBackend::InMemory(tx) => tx.send(job).await.map_err(|_| {
-                self.metrics
-                    .record_failed(queue, "JobDispatcher", "worker channel closed", true);
-                AppError::Internal(anyhow::anyhow!("Job worker channel is closed"))
-            }),
+            DispatcherBackend::InMemory { tx, dedup_keys } => {
+                if let Some(key) = dedup_key {
+                    let inserted = dedup_keys
+                        .lock()
+                        .map(|mut set| set.insert(key.to_string()))
+                        .unwrap_or(false);
+                    if !inserted {
+                        return Ok(false);
+                    }
+                }
+                self.metrics.record_enqueued(queue);
+                match tx.send(job).await {
+                    Ok(()) => Ok(true),
+                    Err(_) => {
+                        if let Some(key) = dedup_key
+                            && let Ok(mut set) = dedup_keys.lock()
+                        {
+                            set.remove(key);
+                        }
+                        self.metrics
+                            .record_failed(queue, "JobDispatcher", "worker channel closed", true);
+                        Err(AppError::Internal(anyhow::anyhow!(
+                            "Job worker channel is closed"
+                        )))
+                    }
+                }
+            }
             DispatcherBackend::Postgres { db, notify } => {
                 let job_name = job.job_name();
                 let payload = serde_json::to_value(&job).map_err(|err| {
                     AppError::Internal(anyhow::anyhow!("Failed to serialize AsyncJob: {err}"))
                 })?;
-                let res = sqlx::query(
-                    r#"
-                    INSERT INTO v2_async_job (queue_name, job_name, payload, status, created_at, updated_at)
-                    VALUES ($1, $2, $3, 0, NOW(), NOW())
-                    "#,
-                )
-                .bind(queue)
-                .bind(job_name)
-                .bind(sqlx::types::Json(payload))
-                .execute(db)
-                .await;
+                let res = if let Some(key) = dedup_key {
+                    sqlx::query(
+                        r#"
+                        INSERT INTO v2_async_job (queue_name, job_name, payload, status, dedup_key, created_at, updated_at)
+                        VALUES ($1, $2, $3, 0, $4, NOW(), NOW())
+                        ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING
+                        "#,
+                    )
+                    .bind(queue)
+                    .bind(job_name)
+                    .bind(sqlx::types::Json(payload))
+                    .bind(key)
+                    .execute(db)
+                    .await
+                } else {
+                    sqlx::query(
+                        r#"
+                        INSERT INTO v2_async_job (queue_name, job_name, payload, status, created_at, updated_at)
+                        VALUES ($1, $2, $3, 0, NOW(), NOW())
+                        "#,
+                    )
+                    .bind(queue)
+                    .bind(job_name)
+                    .bind(sqlx::types::Json(payload))
+                    .execute(db)
+                    .await
+                };
                 match res {
-                    Ok(_) => {
+                    Ok(done) => {
+                        if done.rows_affected() == 0 {
+                            return Ok(false);
+                        }
+                        self.metrics.record_enqueued(queue);
                         notify.notify_one();
-                        Ok(())
+                        Ok(true)
                     }
                     Err(err) => {
                         self.metrics
@@ -923,6 +999,25 @@ impl JobDispatcher {
                     AppError::Internal(anyhow::anyhow!("Failed to serialize AsyncJob: {err}"))
                 })?;
                 let mut conn = redis.connection();
+                let redis_dedup_key = dedup_key.map(|k| format!("xboard:job:dedup:{k}"));
+                if let Some(ref rkey) = redis_dedup_key {
+                    let acquired: Option<String> = redis::cmd("SET")
+                        .arg(rkey)
+                        .arg("1")
+                        .arg("NX")
+                        .arg("EX")
+                        .arg(86_400_u64)
+                        .query_async(&mut conn)
+                        .await
+                        .map_err(|err| {
+                            AppError::Internal(anyhow::anyhow!(
+                                "Failed to acquire Redis job dedup key: {err}"
+                            ))
+                        })?;
+                    if acquired.as_deref() != Some("OK") {
+                        return Ok(false);
+                    }
+                }
                 let res: Result<i64, _> = redis::cmd("LPUSH")
                     .arg(REDIS_QUEUE_PENDING_KEY)
                     .arg(&raw)
@@ -930,10 +1025,15 @@ impl JobDispatcher {
                     .await;
                 match res {
                     Ok(_) => {
+                        self.metrics.record_enqueued(queue);
                         notify.notify_one();
-                        Ok(())
+                        Ok(true)
                     }
                     Err(err) => {
+                        if let Some(ref rkey) = redis_dedup_key {
+                            let _: Result<i64, _> =
+                                redis::cmd("DEL").arg(rkey).query_async(&mut conn).await;
+                        }
                         self.metrics
                             .record_failed(queue, "JobDispatcher", &err.to_string(), true);
                         Err(AppError::Internal(anyhow::anyhow!(
@@ -949,7 +1049,7 @@ impl JobDispatcher {
     pub fn try_dispatch(&self, job: AsyncJob) -> AppResult<()> {
         let queue = job.queue_name();
         match &self.backend {
-            DispatcherBackend::InMemory(tx) => {
+            DispatcherBackend::InMemory { tx, .. } => {
                 self.metrics.record_enqueued(queue);
                 tx.try_send(job).map_err(|err| {
                     self.metrics

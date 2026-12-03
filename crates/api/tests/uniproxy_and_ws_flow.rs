@@ -1168,3 +1168,354 @@ async fn xboard_node_body_auth_inline_alive_and_ipv6_reality_dest_compat() {
         serde_json::from_slice(&to_bytes(v2_res.into_body(), 65536).await.unwrap()).unwrap();
     assert_eq!(v2_json["tls_settings"]["dest"], "[2001:db8::1]:8443");
 }
+
+#[tokio::test]
+async fn form_encoded_node_bodies_online_count_and_duplicate_uid_aggregation_work() {
+    let (app, backend) = setup_node_router();
+
+    // 1. `POST /api/v1/server/UniProxy/push` with inline auth metadata AND duplicate UID string aliases
+    //    (`"101"`, `" 101 "`, `"0101"`): auth fields MUST NOT count toward online users, and all three
+    //    aliases must aggregate cleanly into a single user's traffic total (rate_bps = 15_000 -> 1.5x).
+    let push_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/server/UniProxy/push")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"token":"secret-node-token-2026","node_id":1,"node_type":"vless","101":[1000,2000]," 101 ":[400,600],"0101":[600,400]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(push_res.status(), StatusCode::OK);
+    // Online user count must be 1 (only distinct valid UID 101; token/node_id/node_type excluded)
+    assert_eq!(
+        backend
+            .kv_cache
+            .get("SERVER_VLESS_ONLINE_USER_1")
+            .map(|v| v.clone()),
+        Some(json!(1)),
+        "inline auth fields and duplicate UID aliases must not inflate online user count"
+    );
+    {
+        let users = backend.users.lock().await;
+        let u101 = users.iter().find(|u| u.0.id == 101).unwrap();
+        // Raw total u = 1000 + 400 + 600 = 2000 -> 1.5x = 3000; d = 2000 + 600 + 400 = 3000 -> 1.5x = 4500
+        assert_eq!(u101.1, 3_000);
+        assert_eq!(u101.2, 4_500);
+    }
+
+    // 2. Legacy `application/x-www-form-urlencoded` body on `/api/v1/server/UniProxy/status`,
+    //    `/api/v2/server/status`, `/api/v2/server/report`, `/api/v2/server/push`, `/api/v2/server/alive`,
+    //    `/api/v2/server/machine/nodes`, and `/api/v2/server/machine/status`.
+    let v1_status_form = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/server/UniProxy/status")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "token=secret-node-token-2026&node_id=1&node_type=vless&cpu=22.5&mem[total]=1024&mem[used]=512&swap[total]=256&swap[used]=64&disk[total]=4096&disk[used]=1024",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v1_status_form.status(), StatusCode::OK);
+
+    let v2_status_form = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v2/server/status")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "token=secret-node-token-2026&node_id=1&cpu=33.0&mem[total]=2048&mem[used]=1024&swap[total]=0&swap[used]=0&disk[total]=8192&disk[used]=2048",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v2_status_form.status(), StatusCode::OK);
+
+    let v2_report_form = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v2/server/report")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "token=secret-node-token-2026&node_id=1&batch_id=form-batch-1&traffic[101][0]=200&traffic[101][1]=400&alive[101][0]=198.51.100.77",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v2_report_form.status(), StatusCode::OK);
+    {
+        let users = backend.users.lock().await;
+        let u101 = users.iter().find(|u| u.0.id == 101).unwrap();
+        // Additional 200*1.5=300 up, 400*1.5=600 down
+        assert_eq!(u101.1, 3_300);
+        assert_eq!(u101.2, 5_100);
+    }
+
+    let v2_push_form = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v2/server/push")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "token=secret-node-token-2026&node_id=1&101[0]=100&101[1]=200",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v2_push_form.status(), StatusCode::OK);
+    assert_eq!(
+        backend
+            .kv_cache
+            .get("SERVER_VLESS_ONLINE_USER_1")
+            .map(|v| v.clone()),
+        Some(json!(1))
+    );
+
+    let v2_machine_nodes_form = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v2/server/machine/nodes")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from("machine_id=3&token=machine-3-secret-token"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v2_machine_nodes_form.status(), StatusCode::OK);
+
+    let v2_machine_status_form = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v2/server/machine/status")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "machine_id=3&token=machine-3-secret-token&cpu=18.5&mem[total]=4096&mem[used]=1024",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v2_machine_status_form.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn stale_single_node_ws_disconnect_does_not_clear_new_sessions_devices() {
+    let (app, _) = setup_node_router();
+    let app_http = app.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let url_node1 = format!("ws://{addr}/ws?token=secret-node-token-2026&node_id=1");
+    // 1. Connect stale session #1 and consume initial handshake frames
+    let (mut ws_old, _) = connect_async(&url_node1).await.unwrap();
+    for _ in 0..3 {
+        let _ = ws_old.next().await.unwrap().unwrap();
+    }
+
+    // 2. Connect newer replacement session #2 for the SAME node_id=1 before #1 closes
+    let (mut ws_new, _) = connect_async(&url_node1).await.unwrap();
+    for _ in 0..3 {
+        let _ = ws_new.next().await.unwrap().unwrap();
+    }
+
+    // 3. Newer session #2 reports an active device for user 101
+    ws_new
+        .send(TungsteniteMsg::Text(
+            r#"{"event":"report.devices","data":{"101":["203.0.113.55:443"]}}"#.into(),
+        ))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 4. Close stale session #1 and wait for its server-side cleanup task to complete
+    let _ = ws_old.close(None).await;
+    drop(ws_old);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // 5. Device reported by active session #2 MUST still be present in `/alivelist`!
+    let res1 = app_http
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/server/UniProxy/alivelist?token=secret-node-token-2026&node_id=1&node_type=vless")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res1.status(), StatusCode::OK);
+    let alive_after_old_close: Value =
+        serde_json::from_slice(&to_bytes(res1.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(
+        alive_after_old_close["alive"]["101"], 1,
+        "closing stale single-node WS session must not wipe devices reported by the newer session"
+    );
+
+    // 6. Now close the active owning session #2 -> its devices MUST be cleared cleanly
+    let _ = ws_new.close(None).await;
+    drop(ws_new);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let res2 = app_http
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/server/UniProxy/alivelist?token=secret-node-token-2026&node_id=1&node_type=vless")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res2.status(), StatusCode::OK);
+    let alive_after_new_close: Value =
+        serde_json::from_slice(&to_bytes(res2.into_body(), 65536).await.unwrap()).unwrap();
+    assert!(
+        alive_after_new_close["alive"].get("101").is_none(),
+        "closing the owning WS session must clear its reported devices"
+    );
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn v2_report_validates_before_charging_excludes_x_request_id_and_ignores_legacy_online() {
+    let (app, backend) = setup_node_router();
+
+    // 1. P1: `/api/v2/server/report` with valid `traffic` BUT invalid `status` (`cpu = 150.0`)
+    //    must return 422 AND charge ZERO bytes even if retried twice!
+    let invalid_body = r#"{
+        "traffic": { "101": [100, 200] },
+        "status": {
+            "cpu": 150.0,
+            "mem": { "total": 1000, "used": 500 },
+            "swap": { "total": 0, "used": 0 },
+            "disk": { "total": 1000, "used": 500 }
+        }
+    }"#;
+    for attempt in 1..=2 {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/server/report?token=secret-node-token-2026&node_id=1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(invalid_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "attempt {attempt} with cpu=150 must fail with 422"
+        );
+    }
+    {
+        let users = backend.users.lock().await;
+        let u101 = users.iter().find(|u| u.0.id == 101).unwrap();
+        assert_eq!(
+            (u101.1, u101.2),
+            (0, 0),
+            "422 validation failure in /v2/server/report must never charge traffic"
+        );
+    }
+
+    // 2. P1: `X-Request-ID` is strictly for request tracing and MUST NOT be used as a traffic
+    //    deduplication key, whereas client-supplied `batch_id` / `Idempotency-Key` MUST deduplicate.
+    for _ in 0..2 {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/server/report?token=secret-node-token-2026&node_id=1")
+                    .header("content-type", "application/json")
+                    .header("x-request-id", "trace-id-shared-123")
+                    .body(Body::from(r#"{"traffic":{"101":[100,0]}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+    {
+        let users = backend.users.lock().await;
+        let u101 = users.iter().find(|u| u.0.id == 101).unwrap();
+        // Both requests applied (100 * 1.5 = 150 each -> 300 total); dedup map untouched by X-Request-ID
+        assert_eq!(u101.1, 300);
+        assert!(
+            backend.traffic_dedup.is_empty(),
+            "X-Request-ID must not populate traffic deduplication storage"
+        );
+    }
+
+    // Now send with explicit `batch_id` twice -> must charge ONLY ONCE (+150 -> 450)
+    for _ in 0..2 {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/server/report?token=secret-node-token-2026&node_id=1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"batch_id":"stable-client-batch-1","traffic":{"101":[100,0]}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+    {
+        let users = backend.users.lock().await;
+        let u101 = users.iter().find(|u| u.0.id == 101).unwrap();
+        assert_eq!(u101.1, 450);
+    }
+
+    // 3. P2: Legacy `online` field returns 200 OK without writing dead `USER_ONLINE_CONN_*` keys
+    let online_only = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v2/server/report?token=secret-node-token-2026&node_id=1")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"online":{"101":4}}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(online_only.status(), StatusCode::OK);
+    assert!(
+        backend
+            .kv_cache
+            .iter()
+            .all(|entry| !entry.key().starts_with("USER_ONLINE_CONN_")),
+        "deprecated `online` field must not write dead USER_ONLINE_CONN_* keys"
+    );
+}

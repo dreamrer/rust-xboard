@@ -3,6 +3,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Utc};
+use moka::future::Cache;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -387,75 +388,93 @@ impl StatisticalStore for PgStatisticalStore {
             let two_months_start = subtract_months_start_utc(cur_month_start, 2);
             let online_cutoff = now - Duration::seconds(600);
 
-            let (today_income, yesterday_income, current_month_income, last_month_income, two_months_ago_income): (i64, i64, i64, i64, i64) =
-                sqlx::query_as(
-                    r#"
-                    SELECT
-                        COALESCE(SUM(total_amount) FILTER (WHERE COALESCE(paid_at, created_at) >= $1 AND COALESCE(paid_at, created_at) < $2), 0)::BIGINT,
-                        COALESCE(SUM(total_amount) FILTER (WHERE COALESCE(paid_at, created_at) >= $3 AND COALESCE(paid_at, created_at) < $1), 0)::BIGINT,
-                        COALESCE(SUM(total_amount) FILTER (WHERE COALESCE(paid_at, created_at) >= $4 AND COALESCE(paid_at, created_at) < $2), 0)::BIGINT,
-                        COALESCE(SUM(total_amount) FILTER (WHERE COALESCE(paid_at, created_at) >= $5 AND COALESCE(paid_at, created_at) < $4), 0)::BIGINT,
-                        COALESCE(SUM(total_amount) FILTER (WHERE COALESCE(paid_at, created_at) >= $6 AND COALESCE(paid_at, created_at) < $5), 0)::BIGINT
-                    FROM v2_order
-                    WHERE status NOT IN (0, 2)
-                      AND COALESCE(paid_at, created_at) >= $6
-                      AND COALESCE(paid_at, created_at) < $2
-                    "#,
-                )
-                .bind(today_start)
-                .bind(now)
-                .bind(yesterday_start)
-                .bind(cur_month_start)
-                .bind(last_month_start)
-                .bind(two_months_start)
-                .fetch_one(&self.db)
-                .await?;
+            // Batch 1 (3 independent read queries executed concurrently to cut wall-clock latency)
+            let order_income_fut = sqlx::query_as::<_, (i64, i64, i64, i64, i64)>(
+                r#"
+                SELECT
+                    COALESCE(SUM(total_amount) FILTER (WHERE COALESCE(paid_at, created_at) >= $1 AND COALESCE(paid_at, created_at) < $2), 0)::BIGINT,
+                    COALESCE(SUM(total_amount) FILTER (WHERE COALESCE(paid_at, created_at) >= $3 AND COALESCE(paid_at, created_at) < $1), 0)::BIGINT,
+                    COALESCE(SUM(total_amount) FILTER (WHERE COALESCE(paid_at, created_at) >= $4 AND COALESCE(paid_at, created_at) < $2), 0)::BIGINT,
+                    COALESCE(SUM(total_amount) FILTER (WHERE COALESCE(paid_at, created_at) >= $5 AND COALESCE(paid_at, created_at) < $4), 0)::BIGINT,
+                    COALESCE(SUM(total_amount) FILTER (WHERE COALESCE(paid_at, created_at) >= $6 AND COALESCE(paid_at, created_at) < $5), 0)::BIGINT
+                FROM v2_order
+                WHERE status NOT IN (0, 2)
+                  AND COALESCE(paid_at, created_at) >= $6
+                  AND COALESCE(paid_at, created_at) < $2
+                "#,
+            )
+            .bind(today_start)
+            .bind(now)
+            .bind(yesterday_start)
+            .bind(cur_month_start)
+            .bind(last_month_start)
+            .bind(two_months_start)
+            .fetch_one(&self.db);
 
-            let (current_month_commission_payout, last_month_commission_payout, two_months_ago_commission_payout): (i64, i64, i64) =
-                sqlx::query_as(
-                    r#"
-                    SELECT
-                        COALESCE(SUM(get_amount) FILTER (WHERE created_at >= $1 AND created_at < $2), 0)::BIGINT,
-                        COALESCE(SUM(get_amount) FILTER (WHERE created_at >= $3 AND created_at < $1), 0)::BIGINT,
-                        COALESCE(SUM(get_amount) FILTER (WHERE created_at >= $4 AND created_at < $3), 0)::BIGINT
-                    FROM v2_commission_log
-                    WHERE created_at >= $4
-                      AND created_at < $2
-                    "#,
-                )
-                .bind(cur_month_start)
-                .bind(now)
-                .bind(last_month_start)
-                .bind(two_months_start)
-                .fetch_one(&self.db)
-                .await?;
+            let commission_payout_fut = sqlx::query_as::<_, (i64, i64, i64)>(
+                r#"
+                SELECT
+                    COALESCE(SUM(get_amount) FILTER (WHERE created_at >= $1 AND created_at < $2), 0)::BIGINT,
+                    COALESCE(SUM(get_amount) FILTER (WHERE created_at >= $3 AND created_at < $1), 0)::BIGINT,
+                    COALESCE(SUM(get_amount) FILTER (WHERE created_at >= $4 AND created_at < $3), 0)::BIGINT
+                FROM v2_commission_log
+                WHERE created_at >= $4
+                  AND created_at < $2
+                "#,
+            )
+            .bind(cur_month_start)
+            .bind(now)
+            .bind(last_month_start)
+            .bind(two_months_start)
+            .fetch_one(&self.db);
 
-            let (current_month_new_users, last_month_new_users, total_users, active_users, online_users, online_devices): (i64, i64, i64, i64, i64, i64) =
-                sqlx::query_as(
-                    r#"
-                    SELECT
-                        COUNT(*) FILTER (WHERE created_at >= $1 AND created_at < $2)::BIGINT,
-                        COUNT(*) FILTER (WHERE created_at >= $3 AND created_at < $1)::BIGINT,
-                        COUNT(*)::BIGINT,
-                        COUNT(*) FILTER (WHERE expired_at IS NULL OR expired_at >= $2)::BIGINT,
-                        COUNT(*) FILTER (WHERE t >= $4)::BIGINT,
-                        COALESCE(SUM(online_count) FILTER (WHERE t >= $4), 0)::BIGINT
-                    FROM v2_user
-                    "#,
-                )
-                .bind(cur_month_start)
-                .bind(now)
-                .bind(last_month_start)
-                .bind(online_cutoff)
-                .fetch_one(&self.db)
-                .await?;
+            let user_summary_fut = sqlx::query_as::<_, (i64, i64, i64, i64, i64, i64)>(
+                r#"
+                SELECT
+                    COUNT(*) FILTER (WHERE created_at >= $1 AND created_at < $2)::BIGINT,
+                    COUNT(*) FILTER (WHERE created_at >= $3 AND created_at < $1)::BIGINT,
+                    COUNT(*)::BIGINT,
+                    COUNT(*) FILTER (WHERE expired_at IS NULL OR expired_at >= $2)::BIGINT,
+                    COUNT(*) FILTER (WHERE t >= $4)::BIGINT,
+                    COALESCE(SUM(online_count) FILTER (WHERE t >= $4), 0)::BIGINT
+                FROM v2_user
+                "#,
+            )
+            .bind(cur_month_start)
+            .bind(now)
+            .bind(last_month_start)
+            .bind(online_cutoff)
+            .fetch_one(&self.db);
 
-            let ticket_pending_total: i64 =
-                sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM v2_ticket WHERE status = 0")
-                    .fetch_one(&self.db)
-                    .await?;
+            let (
+                (
+                    today_income,
+                    yesterday_income,
+                    current_month_income,
+                    last_month_income,
+                    two_months_ago_income,
+                ),
+                (
+                    current_month_commission_payout,
+                    last_month_commission_payout,
+                    two_months_ago_commission_payout,
+                ),
+                (
+                    current_month_new_users,
+                    last_month_new_users,
+                    total_users,
+                    active_users,
+                    online_users,
+                    online_devices,
+                ),
+            ) = tokio::try_join!(order_income_fut, commission_payout_fut, user_summary_fut)?;
 
-            let commission_pending_total: i64 = sqlx::query_scalar(
+            // Batch 2 (remaining 3 independent read queries executed concurrently)
+            let ticket_pending_fut =
+                sqlx::query_scalar::<_, i64>("SELECT COUNT(*)::BIGINT FROM v2_ticket WHERE status = 0")
+                    .fetch_one(&self.db);
+
+            let commission_pending_fut = sqlx::query_scalar::<_, i64>(
                 r#"
                 SELECT COUNT(*)::BIGINT
                 FROM v2_order
@@ -465,27 +484,34 @@ impl StatisticalStore for PgStatisticalStore {
                   AND commission_balance > 0
                 "#,
             )
-            .fetch_one(&self.db)
-            .await?;
+            .fetch_one(&self.db);
 
-            let (today_u, today_d, month_u, month_d, total_u, total_d): (i64, i64, i64, i64, i64, i64) =
-                sqlx::query_as(
-                    r#"
-                    SELECT
-                        COALESCE(SUM(u) FILTER (WHERE record_at >= $1 AND record_at < $2), 0)::BIGINT,
-                        COALESCE(SUM(d) FILTER (WHERE record_at >= $1 AND record_at < $2), 0)::BIGINT,
-                        COALESCE(SUM(u) FILTER (WHERE record_at >= $3 AND record_at < $2), 0)::BIGINT,
-                        COALESCE(SUM(d) FILTER (WHERE record_at >= $3 AND record_at < $2), 0)::BIGINT,
-                        COALESCE(SUM(u), 0)::BIGINT,
-                        COALESCE(SUM(d), 0)::BIGINT
-                    FROM v2_stat_server
-                    "#,
-                )
-                .bind(today_start)
-                .bind(now)
-                .bind(cur_month_start)
-                .fetch_one(&self.db)
-                .await?;
+            let server_traffic_fut = sqlx::query_as::<_, (i64, i64, i64, i64, i64, i64)>(
+                r#"
+                SELECT
+                    COALESCE(SUM(u) FILTER (WHERE record_at >= $1 AND record_at < $2), 0)::BIGINT,
+                    COALESCE(SUM(d) FILTER (WHERE record_at >= $1 AND record_at < $2), 0)::BIGINT,
+                    COALESCE(SUM(u) FILTER (WHERE record_at >= $3 AND record_at < $2), 0)::BIGINT,
+                    COALESCE(SUM(d) FILTER (WHERE record_at >= $3 AND record_at < $2), 0)::BIGINT,
+                    COALESCE(SUM(u), 0)::BIGINT,
+                    COALESCE(SUM(d), 0)::BIGINT
+                FROM v2_stat_server
+                "#,
+            )
+            .bind(today_start)
+            .bind(now)
+            .bind(cur_month_start)
+            .fetch_one(&self.db);
+
+            let (
+                ticket_pending_total,
+                commission_pending_total,
+                (today_u, today_d, month_u, month_d, total_u, total_d),
+            ) = tokio::try_join!(
+                ticket_pending_fut,
+                commission_pending_fut,
+                server_traffic_fut
+            )?;
 
             Ok(DashboardAggregateSnapshot {
                 today_income,
@@ -952,17 +978,39 @@ impl StatisticalStore for PgStatisticalStore {
 // StatisticalService
 // =============================================================================
 
+/// Short TTL shared across `/stat/getOverride` and `/stat/getStats` with Moka singleflight
+/// coalescing so concurrent dashboard loads trigger at most one aggregate snapshot refresh.
+pub const DASHBOARD_SNAPSHOT_CACHE_TTL_SECS: u64 = 20;
+
 #[derive(Clone)]
 pub struct StatisticalService {
     store: Arc<dyn StatisticalStore>,
     node_registry: NodeRegistry,
+    dashboard_cache: Cache<(), Arc<DashboardAggregateSnapshot>>,
 }
 
 impl StatisticalService {
     pub fn new(store: Arc<dyn StatisticalStore>, node_registry: NodeRegistry) -> Self {
+        Self::with_dashboard_cache_ttl(
+            store,
+            node_registry,
+            std::time::Duration::from_secs(DASHBOARD_SNAPSHOT_CACHE_TTL_SECS),
+        )
+    }
+
+    pub fn with_dashboard_cache_ttl(
+        store: Arc<dyn StatisticalStore>,
+        node_registry: NodeRegistry,
+        ttl: std::time::Duration,
+    ) -> Self {
+        let dashboard_cache = Cache::builder()
+            .max_capacity(1)
+            .time_to_live(ttl)
+            .build();
         Self {
             store,
             node_registry,
+            dashboard_cache,
         }
     }
 
@@ -970,10 +1018,28 @@ impl StatisticalService {
         Self::new(Arc::new(PgStatisticalStore::new(db)), node_registry)
     }
 
+    /// Manually invalidates the shared short-TTL dashboard aggregate snapshot cache.
+    pub fn invalidate_dashboard_cache(&self) {
+        self.dashboard_cache.invalidate_all();
+    }
+
+    async fn load_cached_dashboard_snapshot(&self) -> AppResult<Arc<DashboardAggregateSnapshot>> {
+        let store = Arc::clone(&self.store);
+        self.dashboard_cache
+            .try_get_with((), async move {
+                let snap = store.load_dashboard_snapshot(Utc::now()).await?;
+                Ok::<Arc<DashboardAggregateSnapshot>, AppError>(Arc::new(snap))
+            })
+            .await
+            .map_err(|arc_err| match Arc::try_unwrap(arc_err) {
+                Ok(err) => err,
+                Err(shared) => AppError::Internal(anyhow::anyhow!("{shared}")),
+            })
+    }
+
     /// `GET /stat/getOverride`
     pub async fn get_override(&self) -> AppResult<StatOverrideResponse> {
-        let now = Utc::now();
-        let snap = self.store.load_dashboard_snapshot(now).await?;
+        let snap = self.load_cached_dashboard_snapshot().await?;
         let online_nodes =
             i64::try_from(self.node_registry.connected_node_ids().len()).unwrap_or(0);
 
@@ -989,16 +1055,15 @@ impl StatisticalService {
             online_nodes,
             online_devices: snap.online_devices,
             online_users: snap.online_users,
-            today_traffic: snap.today_traffic,
-            month_traffic: snap.month_traffic,
-            total_traffic: snap.total_traffic,
+            today_traffic: snap.today_traffic.clone(),
+            month_traffic: snap.month_traffic.clone(),
+            total_traffic: snap.total_traffic.clone(),
         })
     }
 
     /// `GET /stat/getStats`
     pub async fn get_stats(&self) -> AppResult<StatDashboardResponse> {
-        let now = Utc::now();
-        let snap = self.store.load_dashboard_snapshot(now).await?;
+        let snap = self.load_cached_dashboard_snapshot().await?;
         let online_nodes =
             i64::try_from(self.node_registry.connected_node_ids().len()).unwrap_or(0);
 
@@ -1033,9 +1098,9 @@ impl StatisticalService {
             online_devices: snap.online_devices,
             ticket_pending_total: snap.ticket_pending_total,
             online_nodes,
-            today_traffic: snap.today_traffic,
-            month_traffic: snap.month_traffic,
-            total_traffic: snap.total_traffic,
+            today_traffic: snap.today_traffic.clone(),
+            month_traffic: snap.month_traffic.clone(),
+            total_traffic: snap.total_traffic.clone(),
         })
     }
 
@@ -1346,5 +1411,129 @@ mod tests {
         assert_eq!(growth_rate_percent_1dp(103, 100), 3.0);
         assert_eq!(ratio_rounded_2dp(1000, 3), 333.33);
         assert_eq!(percentage_rounded_2dp(125, 1000), 12.5);
+    }
+
+    #[tokio::test]
+    async fn dashboard_snapshot_cache_shares_and_coalesces_get_override_and_get_stats() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingStatStore {
+            loads: AtomicUsize,
+        }
+
+        impl StatisticalStore for CountingStatStore {
+            fn load_dashboard_snapshot(
+                &self,
+                _now: DateTime<Utc>,
+            ) -> BoxFuture<'_, AppResult<DashboardAggregateSnapshot>> {
+                self.loads.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                    Ok(DashboardAggregateSnapshot {
+                        today_income: 5000,
+                        current_month_income: 12000,
+                        total_users: 42,
+                        ..Default::default()
+                    })
+                })
+            }
+            fn list_daily_stats(
+                &self,
+                _start_at: Option<DateTime<Utc>>,
+                _end_at: Option<DateTime<Utc>>,
+            ) -> BoxFuture<'_, AppResult<Vec<Stat>>> {
+                Box::pin(async { Ok(vec![]) })
+            }
+            fn list_server_rank(
+                &self,
+                _start_at: DateTime<Utc>,
+                _end_at: DateTime<Utc>,
+                _limit: i64,
+            ) -> BoxFuture<'_, AppResult<Vec<ServerRankItemDto>>> {
+                Box::pin(async { Ok(vec![]) })
+            }
+            fn paginate_stat_user(
+                &self,
+                _user_id: i64,
+                _page: i64,
+                _page_size: i64,
+            ) -> BoxFuture<'_, AppResult<(Vec<StatUser>, i64)>> {
+                Box::pin(async { Ok((vec![], 0)) })
+            }
+            fn list_user_consumption_rank(
+                &self,
+                _start_at: DateTime<Utc>,
+                _end_at: DateTime<Utc>,
+                _limit: i64,
+            ) -> BoxFuture<'_, AppResult<Vec<Value>>> {
+                Box::pin(async { Ok(vec![]) })
+            }
+            fn list_invite_rank(
+                &self,
+                _start_at: DateTime<Utc>,
+                _end_at: DateTime<Utc>,
+                _limit: i64,
+            ) -> BoxFuture<'_, AppResult<Vec<Value>>> {
+                Box::pin(async { Ok(vec![]) })
+            }
+            fn load_traffic_rank(
+                &self,
+                _is_node: bool,
+                _start_at: DateTime<Utc>,
+                _end_at: DateTime<Utc>,
+                _prev_start_at: DateTime<Utc>,
+                _prev_end_at: DateTime<Utc>,
+                _limit: i64,
+            ) -> BoxFuture<'_, AppResult<Vec<(i64, String, i64, i64)>>> {
+                Box::pin(async { Ok(vec![]) })
+            }
+            fn aggregate_daily_stat(
+                &self,
+                start_at: DateTime<Utc>,
+                _end_at: DateTime<Utc>,
+            ) -> BoxFuture<'_, AppResult<DailyStatAggregate>> {
+                Box::pin(async move {
+                    Ok(DailyStatAggregate {
+                        record_at: start_at,
+                        ..Default::default()
+                    })
+                })
+            }
+            fn upsert_daily_stat(&self, _stat: &DailyStatAggregate) -> BoxFuture<'_, AppResult<()>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let store = Arc::new(CountingStatStore {
+            loads: AtomicUsize::new(0),
+        });
+        let svc = StatisticalService::new(store.clone(), NodeRegistry::new());
+
+        // Fire concurrent calls to BOTH `get_override` and `get_stats` -> singleflight must run ONCE
+        let (o1, s1, o2, s2) = tokio::try_join!(
+            svc.get_override(),
+            svc.get_stats(),
+            svc.get_override(),
+            svc.get_stats(),
+        )
+        .unwrap();
+        assert_eq!(o1.day_income, 5000);
+        assert_eq!(s1.total_users, 42);
+        assert_eq!(o2.month_income, 12000);
+        assert_eq!(s2.today_income, 5000);
+        assert_eq!(
+            store.loads.load(Ordering::SeqCst),
+            1,
+            "concurrent get_override + get_stats must share one singleflight snapshot load"
+        );
+
+        // Subsequent call within 20s TTL hits cache with zero extra store load
+        let _ = svc.get_stats().await.unwrap();
+        assert_eq!(store.loads.load(Ordering::SeqCst), 1);
+
+        // Explicit invalidation triggers a fresh load
+        svc.invalidate_dashboard_cache();
+        let _ = svc.get_override().await.unwrap();
+        assert_eq!(store.loads.load(Ordering::SeqCst), 2);
     }
 }

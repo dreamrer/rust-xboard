@@ -104,6 +104,21 @@ pub struct NodeMergedReport {
     pub metrics: Option<Map<String, Value>>,
 }
 
+/// Validates a `NodeStatusReport` upfront before any traffic or state mutation commits.
+pub fn validate_node_status_report(status: &NodeStatusReport) -> AppResult<()> {
+    if !status.cpu.is_finite()
+        || !(0.0..=100.0).contains(&status.cpu)
+        || status.mem.total < 0
+        || status.mem.used < 0
+        || status.swap.total < 0
+        || status.swap.used < 0
+        || status.disk.total < 0
+        || status.disk.used < 0
+    {
+        return Err(AppError::validation("Invalid server status values"));
+    }
+    Ok(())
+}
 /// Safe per-direction ceiling (`4.5e18` bytes ≈ 4,500 PB) so `u + d <= 9e18 < i64::MAX`
 /// and accumulated traffic columns never overflow PostgreSQL `BIGINT` arithmetic.
 pub const MAX_ACCUMULATED_TRAFFIC_BYTES: i64 = 4_500_000_000_000_000_000;
@@ -355,13 +370,18 @@ fn build_uniproxy_reality_settings(val: Option<&Value>, dest_format: RealityDest
     match dest_format {
         RealityDestFormat::SplitHostAndPort => {
             // `V2bX` concatenates `dest + ":" + server_port` (defaulting `dest` to `server_name`).
-            // Keep `dest` host-only with IPv6 `[...]` brackets preserved, and omit redundant `dest`
-            // when it matches `server_name`.
+            // Keep `dest` host-only with IPv6 `[...]` brackets preserved. Only omit `dest` when
+            // `server_name` matches the target host AND is NOT a bare IPv6 literal (otherwise
+            // `V2bX` would fall back to `server_name + ":" + server_port` without `[...]` brackets).
+            let server_name_is_bare_ipv6 = server_name
+                .as_deref()
+                .is_some_and(|sn| sn.parse::<std::net::Ipv6Addr>().is_ok());
             match resolved_dest_host {
                 Some(ref host)
-                    if server_name.as_deref().is_some_and(|sn| {
-                        strip_ipv6_brackets(sn).eq_ignore_ascii_case(strip_ipv6_brackets(host))
-                    }) =>
+                    if !server_name_is_bare_ipv6
+                        && server_name.as_deref().is_some_and(|sn| {
+                            strip_ipv6_brackets(sn).eq_ignore_ascii_case(strip_ipv6_brackets(host))
+                        }) =>
                 {
                     out.remove("dest");
                 }
@@ -369,7 +389,13 @@ fn build_uniproxy_reality_settings(val: Option<&Value>, dest_format: RealityDest
                     out.insert("dest".to_string(), Value::String(host));
                 }
                 None => {
-                    out.remove("dest");
+                    if server_name_is_bare_ipv6
+                        && let Some(sn) = server_name.as_deref()
+                    {
+                        out.insert("dest".to_string(), Value::String(format_reality_host(sn)));
+                    } else {
+                        out.remove("dest");
+                    }
                 }
             }
         }
@@ -1286,13 +1312,37 @@ impl ServerNodeStore for PgRedisServerNodeStore {
                 return Ok(false);
             }
 
-            let mut uids = Vec::with_capacity(deltas.len());
-            let mut u_list = Vec::with_capacity(deltas.len());
-            let mut d_list = Vec::with_capacity(deltas.len());
+            // Defense-in-depth: aggregate duplicate `user_id` rows into sorted unique keys so
+            // PostgreSQL `UPDATE ... FROM UNNEST` never drops deltas and `INSERT ... ON CONFLICT DO UPDATE`
+            // never aborts the batch with SQLSTATE `21000`.
+            let mut merged_by_uid: BTreeMap<i64, (i64, i64, i64, i64)> = BTreeMap::new();
             for item in deltas {
-                uids.push(item.user_id);
-                u_list.push(item.charged_u);
-                d_list.push(item.charged_d);
+                let entry = merged_by_uid.entry(item.user_id).or_insert((0, 0, 0, 0));
+                entry.0 = entry
+                    .0
+                    .saturating_add(item.raw_u)
+                    .min(MAX_ACCUMULATED_TRAFFIC_BYTES);
+                entry.1 = entry
+                    .1
+                    .saturating_add(item.raw_d)
+                    .min(MAX_ACCUMULATED_TRAFFIC_BYTES);
+                entry.2 = entry
+                    .2
+                    .saturating_add(item.charged_u)
+                    .min(MAX_ACCUMULATED_TRAFFIC_BYTES);
+                entry.3 = entry
+                    .3
+                    .saturating_add(item.charged_d)
+                    .min(MAX_ACCUMULATED_TRAFFIC_BYTES);
+            }
+
+            let mut uids = Vec::with_capacity(merged_by_uid.len());
+            let mut u_list = Vec::with_capacity(merged_by_uid.len());
+            let mut d_list = Vec::with_capacity(merged_by_uid.len());
+            for (&uid, &(_raw_u, _raw_d, charged_u, charged_d)) in &merged_by_uid {
+                uids.push(uid);
+                u_list.push(charged_u);
+                d_list.push(charged_d);
             }
 
             let norm_batch_id = normalize_traffic_batch_id(batch_id);
@@ -1346,14 +1396,12 @@ impl ServerNodeStore for PgRedisServerNodeStore {
             }
 
             // Compute raw server totals strictly from authorized users actually updated.
-            let updated_set: std::collections::HashSet<i64> =
-                updated_uids.iter().copied().collect();
             let mut auth_raw_u: i64 = 0;
             let mut auth_raw_d: i64 = 0;
-            for item in deltas {
-                if updated_set.contains(&item.user_id) {
-                    auth_raw_u = auth_raw_u.saturating_add(item.raw_u);
-                    auth_raw_d = auth_raw_d.saturating_add(item.raw_d);
+            for &uid in &updated_uids {
+                if let Some(&(raw_u, raw_d, _, _)) = merged_by_uid.get(&uid) {
+                    auth_raw_u = auth_raw_u.saturating_add(raw_u);
+                    auth_raw_d = auth_raw_d.saturating_add(raw_d);
                 }
             }
 
@@ -1533,11 +1581,24 @@ impl ServerNodeStore for PgRedisServerNodeStore {
     }
 }
 
+/// Byte-weighted capacity ceiling for serialized `/UniProxy/user` group snapshots (64 MiB).
+pub const GROUP_USERS_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Byte-weighted capacity ceiling for serialized `/UniProxy/config` node snapshots (16 MiB).
+pub const CONFIG_PAYLOAD_CACHE_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Pre-serialized JSON payload paired with its lowercase SHA-1 hex ETag digest.
+/// Implements `AsRef<[u8]>` so HTTP handlers can construct zero-copy `Bytes::from_owner(Arc<Self>)`
+/// responses without cloning the underlying JSON buffer.
 #[derive(Debug, Clone)]
 pub struct CachedJsonPayload {
     pub bytes: Vec<u8>,
     pub sha1_hex: String,
+}
+
+impl AsRef<[u8]> for CachedJsonPayload {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 type NodeConfigCacheKey = (u64, i64, i64, i64, i64, i64, u8);
@@ -1573,11 +1634,17 @@ impl ServerNodeService {
         store: Arc<dyn ServerNodeStore>,
     ) -> Self {
         let config_payload_cache = Cache::builder()
-            .max_capacity(2_048)
+            .max_capacity(CONFIG_PAYLOAD_CACHE_MAX_BYTES)
+            .weigher(|_k: &NodeConfigCacheKey, v: &Arc<CachedJsonPayload>| -> u32 {
+                u32::try_from(v.bytes.len().max(1)).unwrap_or(u32::MAX)
+            })
             .time_to_live(Duration::from_secs(15))
             .build();
         let group_users_payload_cache = Cache::builder()
-            .max_capacity(1_024)
+            .max_capacity(GROUP_USERS_CACHE_MAX_BYTES)
+            .weigher(|_k: &GroupUsersCacheKey, v: &Arc<CachedJsonPayload>| -> u32 {
+                u32::try_from(v.bytes.len().max(1)).unwrap_or(u32::MAX)
+            })
             .time_to_live(Duration::from_secs(5))
             .build();
         let touch_debounce_cache = Cache::builder()
@@ -1802,17 +1869,28 @@ impl ServerNodeService {
         // M5: Cap single-interval raw upload/download report at 10 TiB per user to reject corrupted/spoofed deltas
         const MAX_REPORT_BYTES_PER_INTERVAL: i64 = 10 * 1_099_511_627_776;
 
-        let mut deltas = Vec::with_capacity(reported_count);
-        let mut raw_total_u: i64 = 0;
-        let mut raw_total_d: i64 = 0;
-
+        // Aggregate by `user_id` before persisting so string-key aliases (`"10"`, `" 10 "`, `"010"`)
+        // or repeated entries merge cleanly into one unique row per user (preventing PG `21000`).
+        let mut aggregated: BTreeMap<i64, (i64, i64)> = BTreeMap::new();
         for (uid, u_raw, d_raw) in entries {
             if u_raw < 0 || d_raw < 0 || (u_raw == 0 && d_raw == 0) {
                 continue;
             }
-            let u_clamped = u_raw.min(MAX_REPORT_BYTES_PER_INTERVAL);
-            let d_clamped = d_raw.min(MAX_REPORT_BYTES_PER_INTERVAL);
+            let entry = aggregated.entry(uid).or_insert((0, 0));
+            entry.0 = entry
+                .0
+                .saturating_add(u_raw.min(MAX_REPORT_BYTES_PER_INTERVAL))
+                .min(MAX_REPORT_BYTES_PER_INTERVAL);
+            entry.1 = entry
+                .1
+                .saturating_add(d_raw.min(MAX_REPORT_BYTES_PER_INTERVAL))
+                .min(MAX_REPORT_BYTES_PER_INTERVAL);
+        }
 
+        let mut deltas = Vec::with_capacity(aggregated.len());
+        let mut raw_total_u: i64 = 0;
+        let mut raw_total_d: i64 = 0;
+        for (uid, (u_clamped, d_clamped)) in aggregated {
             raw_total_u = raw_total_u.saturating_add(u_clamped);
             raw_total_d = raw_total_d.saturating_add(d_clamped);
             deltas.push(UserTrafficDelta {
@@ -1869,15 +1947,35 @@ impl ServerNodeService {
         raw_traffic: &HashMap<String, Value>,
         batch_id: Option<&str>,
     ) -> AppResult<bool> {
-        let typed = raw_traffic.iter().filter_map(|(uid_str, val)| {
-            let uid = uid_str.trim().parse::<i64>().ok()?;
-            let arr = val.as_array()?;
-            if arr.len() != 2 {
-                return None;
+        let mut typed = Vec::with_capacity(raw_traffic.len());
+        let mut distinct_uids = std::collections::HashSet::with_capacity(raw_traffic.len());
+        for (uid_str, val) in raw_traffic {
+            if matches!(
+                uid_str.as_str(),
+                "token" | "node_id" | "node_type" | "machine_id"
+            ) {
+                continue;
             }
-            Some((uid, arr[0].as_i64()?, arr[1].as_i64()?))
-        });
-        self.process_traffic_typed(node, typed, raw_traffic.len(), batch_id)
+            let Ok(uid) = uid_str.trim().parse::<i64>() else {
+                continue;
+            };
+            let Some(arr) = val.as_array() else {
+                continue;
+            };
+            if arr.len() != 2 {
+                continue;
+            }
+            let (Some(u), Some(d)) = (arr[0].as_i64(), arr[1].as_i64()) else {
+                continue;
+            };
+            if u < 0 || d < 0 {
+                continue;
+            }
+            distinct_uids.insert(uid);
+            typed.push((uid, u, d));
+        }
+        let reported_count = distinct_uids.len();
+        self.process_traffic_typed(node, typed, reported_count, batch_id)
             .await
     }
 
@@ -2179,16 +2277,7 @@ impl ServerNodeService {
 
     /// Processes `POST /UniProxy/status`.
     pub async fn process_status(&self, node: &Server, status: &NodeStatusReport) -> AppResult<()> {
-        if !(0.0..=100.0).contains(&status.cpu)
-            || status.mem.total < 0
-            || status.mem.used < 0
-            || status.swap.total < 0
-            || status.swap.used < 0
-            || status.disk.total < 0
-            || status.disk.used < 0
-        {
-            return Err(AppError::validation("Invalid server status values"));
-        }
+        validate_node_status_report(status)?;
 
         let push_interval = self.settings.get_i64("server_push_interval", 60).await?;
         let ttl = u64::try_from((push_interval.saturating_mul(3)).max(300)).unwrap_or(300);
@@ -2219,55 +2308,17 @@ impl ServerNodeService {
         self.store.set_cache_json_batch(&status_entries).await
     }
 
-    /// Processes per-user connection counts (`ServerService::processOnline`) using a Redis pipeline,
-    /// strictly scoped to users belonging to `node.group_ids`.
+    /// Deprecated compatibility no-op for legacy `online` per-user connection-count maps.
+    /// Device concurrency (`v2_user.online_count` and `/alivelist`) is tracked strictly from
+    /// unique IP sets reported via `alive` (`DeviceStateService`); nothing consumes
+    /// `USER_ONLINE_CONN_*`, so skipping the group query and cache writes avoids wasted I/O
+    /// while remaining wire-compatible with older `Xboard-Node` payloads.
     pub async fn process_online(
         &self,
-        node: &Server,
-        online: &BTreeMap<String, i64>,
+        _node: &Server,
+        _online: &BTreeMap<String, i64>,
     ) -> AppResult<()> {
-        if online.is_empty() {
-            return Ok(());
-        }
-        let node_groups = extract_server_group_ids(node);
-        if node_groups.is_empty() {
-            return Ok(());
-        }
-        let candidate_uids: Vec<i64> = online
-            .keys()
-            .filter_map(|k| k.trim().parse::<i64>().ok())
-            .filter(|&id| id > 0)
-            .collect();
-        let allowed_set: std::collections::HashSet<i64> = self
-            .store
-            .filter_user_ids_in_groups(&node_groups, &candidate_uids)
-            .await?
-            .into_iter()
-            .collect();
-        if allowed_set.is_empty() {
-            return Ok(());
-        }
-        let push_interval = self.settings.get_i64("server_push_interval", 60).await?;
-        let ttl = u64::try_from((push_interval.saturating_mul(3)).max(300)).unwrap_or(300);
-
-        let entries: Vec<(String, Value, u64)> = online
-            .iter()
-            .filter_map(|(uid_str, conn_cnt)| {
-                let uid = uid_str.trim().parse::<i64>().ok()?;
-                if !allowed_set.contains(&uid) {
-                    return None;
-                }
-                Some((
-                    format!("USER_ONLINE_CONN_{}_{}_{}", node.server_type, node.id, uid),
-                    json!((*conn_cnt).max(0)),
-                    ttl,
-                ))
-            })
-            .collect();
-        if entries.is_empty() {
-            return Ok(());
-        }
-        self.store.set_cache_json_batch(&entries).await
+        Ok(())
     }
 
     /// Processes runtime metrics from WS `node.status` or V2 `/server/report` (`ServerService::updateMetrics`).
@@ -2861,5 +2912,44 @@ mod tests {
             )["tls_settings"]["dest"],
             "[2001:db8::2]:9443"
         );
+
+        // 4. Bare IPv6 `server_name` in `SplitHostAndPort` MUST NOT drop brackets via `dest` omission
+        //    (both when `dest` matches `server_name` and when `dest` is absent).
+        let bare_ipv6_sni_matching_dest = make_sample_node(
+            "vless",
+            json!({
+                "tls": 2,
+                "reality_settings": {
+                    "server_name": "2001:db8::1",
+                    "dest": "[2001:db8::1]:8443",
+                    "server_port": 443
+                }
+            }),
+        );
+        let sni_match_v2bx = build_node_config_json_with_format(
+            &bare_ipv6_sni_matching_dest,
+            &[],
+            RealityDestFormat::SplitHostAndPort,
+        );
+        assert_eq!(sni_match_v2bx["tls_settings"]["dest"], "[2001:db8::1]");
+        assert_eq!(sni_match_v2bx["tls_settings"]["server_port"], "8443");
+
+        let bare_ipv6_sni_no_dest = make_sample_node(
+            "vless",
+            json!({
+                "tls": 2,
+                "reality_settings": {
+                    "server_name": "2001:db8::3",
+                    "server_port": 8443
+                }
+            }),
+        );
+        let sni_only_v2bx = build_node_config_json_with_format(
+            &bare_ipv6_sni_no_dest,
+            &[],
+            RealityDestFormat::SplitHostAndPort,
+        );
+        assert_eq!(sni_only_v2bx["tls_settings"]["dest"], "[2001:db8::3]");
+        assert_eq!(sni_only_v2bx["tls_settings"]["server_port"], "8443");
     }
 }

@@ -9,7 +9,9 @@ use serde_json::json;
 use sqlx::{FromRow, PgPool};
 use tracing::{error, info, warn};
 use uuid::Uuid;
-use xboard_core::db::{pg_kv_cleanup_expired, pg_kv_set, pg_kv_set_nx, pg_kv_set_nx_batch};
+use xboard_core::db::{
+    pg_kv_cleanup_expired, pg_kv_del, pg_kv_set, pg_kv_set_nx, pg_kv_set_nx_batch,
+};
 use xboard_core::error::AppResult;
 use xboard_core::redis_pool::RuntimeRedisCache;
 use xboard_core::services::admin_ops::{
@@ -27,6 +29,7 @@ use xboard_core::settings::SettingService;
 
 use crate::lock::{DistributedLock, run_with_lock};
 use crate::metrics::JobMetricsRegistry;
+use crate::queue::{AsyncJob, JobDispatcher};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -157,12 +160,18 @@ pub trait JobMaintenanceStore: Send + Sync {
         user_id: i64,
         ttl_secs: u64,
     ) -> BoxFuture<'_, AppResult<bool>>;
+    fn clear_traffic_reminded(&self, _user_id: i64) -> BoxFuture<'_, AppResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
     fn check_and_mark_expire_reminded(
         &self,
         _user_id: i64,
         _ttl_secs: u64,
     ) -> BoxFuture<'_, AppResult<bool>> {
         Box::pin(async { Ok(true) })
+    }
+    fn clear_expire_reminded(&self, _user_id: i64) -> BoxFuture<'_, AppResult<()>> {
+        Box::pin(async { Ok(()) })
     }
     fn cleanup_historical_logs(
         &self,
@@ -445,6 +454,11 @@ impl JobMaintenanceStore for PgRedisJobMaintenanceStore {
         Box::pin(async move { pg_kv_set_nx(&self.db, &key, "1", ttl).await })
     }
 
+    fn clear_traffic_reminded(&self, user_id: i64) -> BoxFuture<'_, AppResult<()>> {
+        let key = cache_keys::last_send_email_remind_traffic(user_id);
+        Box::pin(async move { pg_kv_del(&self.db, &key).await })
+    }
+
     fn check_and_mark_expire_reminded(
         &self,
         user_id: i64,
@@ -453,6 +467,11 @@ impl JobMaintenanceStore for PgRedisJobMaintenanceStore {
         let key = format!("LAST_SEND_EMAIL_REMIND_EXPIRE_{user_id}");
         let ttl = ttl_secs.max(60);
         Box::pin(async move { pg_kv_set_nx(&self.db, &key, "1", ttl).await })
+    }
+
+    fn clear_expire_reminded(&self, user_id: i64) -> BoxFuture<'_, AppResult<()>> {
+        let key = format!("LAST_SEND_EMAIL_REMIND_EXPIRE_{user_id}");
+        Box::pin(async move { pg_kv_del(&self.db, &key).await })
     }
 
     fn cleanup_historical_logs(
@@ -599,6 +618,7 @@ pub struct ScheduledTasks {
     traffic_reset: AdminTrafficResetService,
     node_registry: NodeRegistry,
     metrics: Arc<JobMetricsRegistry>,
+    dispatcher: Arc<std::sync::RwLock<Option<JobDispatcher>>>,
 }
 
 impl ScheduledTasks {
@@ -626,7 +646,20 @@ impl ScheduledTasks {
             traffic_reset,
             node_registry,
             metrics,
+            dispatcher: Arc::new(std::sync::RwLock::new(None)),
         }
+    }
+
+    /// Attaches a durable `JobDispatcher` so scheduled reminders enqueue into `v2_async_job`
+    /// with business-key deduplication and automatic worker retry on transient SMTP/Telegram errors.
+    pub fn set_dispatcher(&self, dispatcher: JobDispatcher) {
+        if let Ok(mut guard) = self.dispatcher.write() {
+            *guard = Some(dispatcher);
+        }
+    }
+
+    fn current_dispatcher(&self) -> Option<JobDispatcher> {
+        self.dispatcher.read().ok().and_then(|g| g.clone())
     }
 
     pub fn lock(&self) -> &Arc<dyn DistributedLock> {
@@ -893,6 +926,9 @@ impl ScheduledTasks {
             use futures_util::stream::{self, StreamExt};
             const PAGE_SIZE: i64 = 500;
 
+            let dispatcher = self.current_dispatcher();
+            let day_key = now.format("%Y-%m-%d").to_string();
+
             let mut expire_after_id: i64 = 0;
             loop {
                 let expiring = self
@@ -914,9 +950,65 @@ impl ScheduledTasks {
                         let store = Arc::clone(&self.store);
                         let mail = self.mail.clone();
                         let telegram = self.telegram.clone();
+                        let dispatcher = dispatcher.clone();
+                        let day_key = day_key.clone();
                         let app_name = app_name.clone();
                         let app_url = app_url.clone();
                         async move {
+                            let mut mail_sent = 0_u64;
+                            let mut tg_sent = 0_u64;
+                            if let Some(ref disp) = dispatcher {
+                                // Production durable path: enqueue per-channel with business-key dedup
+                                // so transient SMTP/Telegram errors automatically retry in `v2_async_job`.
+                                if mail_enabled {
+                                    let mut vars = HashMap::new();
+                                    vars.insert("name".to_string(), app_name.clone());
+                                    vars.insert("url".to_string(), app_url.clone());
+                                    let req = SendMailRequest {
+                                        email: user.email.clone(),
+                                        subject: format!("{app_name} - 服务即将到期"),
+                                        template_name: "remindExpire".to_string(),
+                                        template_vars: vars,
+                                    };
+                                    let dedup = format!("remind:expire:mail:{}:{day_key}", user.id);
+                                    match disp.dispatch_unique(AsyncJob::SendEmail(req), &dedup).await {
+                                        Ok(true) => mail_sent = 1,
+                                        Ok(false) => {}
+                                        Err(err) => {
+                                            warn!(user_id = user.id, error = %err, "Failed to enqueue expire reminder email");
+                                        }
+                                    }
+                                }
+                                if tg_enabled
+                                    && let Some(tg_id) = user.telegram_id
+                                {
+                                    let msg = format!(
+                                        "⏰ *到期提醒*\n您的 {app_name} 订阅将在 24 小时内到期，如需继续使用请及时续费。"
+                                    );
+                                    let dedup = format!("remind:expire:tg:{}:{day_key}", user.id);
+                                    match disp
+                                        .dispatch_unique(
+                                            AsyncJob::SendTelegram {
+                                                chat_id: tg_id,
+                                                text: msg,
+                                                parse_mode: Some("markdown".to_string()),
+                                            },
+                                            &dedup,
+                                        )
+                                        .await
+                                    {
+                                        Ok(true) => tg_sent = 1,
+                                        Ok(false) => {}
+                                        Err(err) => {
+                                            warn!(user_id = user.id, error = %err, "Failed to enqueue expire Telegram reminder");
+                                        }
+                                    }
+                                }
+                                return (mail_sent, tg_sent);
+                            }
+
+                            // Direct fallback when no durable dispatcher is attached: release the
+                            // 24h dedup mark if all attempted channels fail so retries aren't suppressed.
                             if !store
                                 .check_and_mark_expire_reminded(user.id, 86_400)
                                 .await
@@ -924,9 +1016,9 @@ impl ScheduledTasks {
                             {
                                 return (0_u64, 0_u64);
                             }
-                            let mut mail_sent = 0_u64;
-                            let mut tg_sent = 0_u64;
+                            let mut attempted_any = false;
                             if mail_enabled {
+                                attempted_any = true;
                                 let mut vars = HashMap::new();
                                 vars.insert("name".to_string(), app_name.clone());
                                 vars.insert("url".to_string(), app_url.clone());
@@ -949,6 +1041,7 @@ impl ScheduledTasks {
                             if tg_enabled
                                 && let Some(tg_id) = user.telegram_id
                             {
+                                attempted_any = true;
                                 let msg = format!(
                                     "⏰ *到期提醒*\n您的 {app_name} 订阅将在 24 小时内到期，如需继续使用请及时续费。"
                                 );
@@ -958,6 +1051,9 @@ impl ScheduledTasks {
                                         warn!(user_id = user.id, error = %err, "Failed to send expire Telegram reminder");
                                     }
                                 }
+                            }
+                            if attempted_any && mail_sent == 0 && tg_sent == 0 {
+                                let _ = store.clear_expire_reminded(user.id).await;
                             }
                             (mail_sent, tg_sent)
                         }
@@ -995,9 +1091,63 @@ impl ScheduledTasks {
                         let store = Arc::clone(&self.store);
                         let mail = self.mail.clone();
                         let telegram = self.telegram.clone();
+                        let dispatcher = dispatcher.clone();
+                        let day_key = day_key.clone();
                         let app_name = app_name.clone();
                         let app_url = app_url.clone();
                         async move {
+                            let mut mail_sent = 0_u64;
+                            let mut tg_sent = 0_u64;
+                            if let Some(ref disp) = dispatcher {
+                                if mail_enabled {
+                                    let mut vars = HashMap::new();
+                                    vars.insert("name".to_string(), app_name.clone());
+                                    vars.insert("url".to_string(), app_url.clone());
+                                    let req = SendMailRequest {
+                                        email: user.email.clone(),
+                                        subject: format!("{app_name} - 流量使用提醒"),
+                                        template_name: "remindTraffic".to_string(),
+                                        template_vars: vars,
+                                    };
+                                    let dedup = format!("remind:traffic:mail:{}:{day_key}", user.id);
+                                    match disp.dispatch_unique(AsyncJob::SendEmail(req), &dedup).await {
+                                        Ok(true) => mail_sent = 1,
+                                        Ok(false) => {}
+                                        Err(err) => {
+                                            warn!(user_id = user.id, error = %err, "Failed to enqueue traffic reminder email");
+                                        }
+                                    }
+                                }
+                                if tg_enabled
+                                    && let Some(tg_id) = user.telegram_id
+                                {
+                                    let used = format_traffic_bytes(user.u.saturating_add(user.d));
+                                    let total = format_traffic_bytes(user.transfer_enable);
+                                    let msg = format!(
+                                        "📊 *流量预警*\n您的 {app_name} 订阅流量使用已超过 80%（已用 {used} / 总计 {total}），请注意流量余量。"
+                                    );
+                                    let dedup = format!("remind:traffic:tg:{}:{day_key}", user.id);
+                                    match disp
+                                        .dispatch_unique(
+                                            AsyncJob::SendTelegram {
+                                                chat_id: tg_id,
+                                                text: msg,
+                                                parse_mode: Some("markdown".to_string()),
+                                            },
+                                            &dedup,
+                                        )
+                                        .await
+                                    {
+                                        Ok(true) => tg_sent = 1,
+                                        Ok(false) => {}
+                                        Err(err) => {
+                                            warn!(user_id = user.id, error = %err, "Failed to enqueue traffic Telegram reminder");
+                                        }
+                                    }
+                                }
+                                return (mail_sent, tg_sent);
+                            }
+
                             if !store
                                 .check_and_mark_traffic_reminded(user.id, 86_400)
                                 .await
@@ -1005,9 +1155,9 @@ impl ScheduledTasks {
                             {
                                 return (0_u64, 0_u64);
                             }
-                            let mut mail_sent = 0_u64;
-                            let mut tg_sent = 0_u64;
+                            let mut attempted_any = false;
                             if mail_enabled {
+                                attempted_any = true;
                                 let mut vars = HashMap::new();
                                 vars.insert("name".to_string(), app_name.clone());
                                 vars.insert("url".to_string(), app_url.clone());
@@ -1030,6 +1180,7 @@ impl ScheduledTasks {
                             if tg_enabled
                                 && let Some(tg_id) = user.telegram_id
                             {
+                                attempted_any = true;
                                 let used = format_traffic_bytes(user.u.saturating_add(user.d));
                                 let total = format_traffic_bytes(user.transfer_enable);
                                 let msg = format!(
@@ -1041,6 +1192,9 @@ impl ScheduledTasks {
                                         warn!(user_id = user.id, error = %err, "Failed to send traffic Telegram reminder");
                                     }
                                 }
+                            }
+                            if attempted_any && mail_sent == 0 && tg_sent == 0 {
+                                let _ = store.clear_traffic_reminded(user.id).await;
                             }
                             (mail_sent, tg_sent)
                         }

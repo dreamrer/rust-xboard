@@ -20,6 +20,7 @@ interface AdminTicketMessage {
   ticket_id: number;
   message: string;
   is_me: boolean;
+  is_admin?: boolean;
   created_at: number | string;
   updated_at: number | string;
 }
@@ -37,7 +38,7 @@ interface AdminTicketItem {
   updated_at: number | string;
 }
 
-interface AdminTicketDetail extends AdminTicketItem {
+export interface AdminTicketDetail extends AdminTicketItem {
   messages: AdminTicketMessage[];
 }
 
@@ -57,11 +58,37 @@ function parseTicketPage(raw: unknown): {
   return { data: [], total: 0 };
 }
 
-function parseTicketDetail(raw: unknown): AdminTicketDetail | null {
-  if (typeof raw === 'object' && raw !== null && 'id' in raw && 'messages' in raw) {
-    return raw as AdminTicketDetail;
+function isRecord(val: unknown): val is Record<string, unknown> {
+  return typeof val === 'object' && val !== null && !Array.isArray(val);
+}
+
+export function parseTicketDetail(raw: unknown): AdminTicketDetail | null {
+  if (!isRecord(raw)) return null;
+
+  // Support both canonical flat `{ id, ..., messages }` and nested `{ ticket: { id, ... }, messages }`.
+  const ticketSource = isRecord(raw.ticket) ? raw.ticket : raw;
+  const messagesSource = Array.isArray(raw.messages)
+    ? raw.messages
+    : Array.isArray(ticketSource.messages)
+      ? ticketSource.messages
+      : Array.isArray(raw.message)
+        ? raw.message
+        : null;
+
+  if (
+    typeof ticketSource.id !== 'number' ||
+    typeof ticketSource.user_id !== 'number' ||
+    typeof ticketSource.subject !== 'string' ||
+    typeof ticketSource.status !== 'number' ||
+    messagesSource === null
+  ) {
+    return null;
   }
-  return null;
+
+  return {
+    ...(ticketSource as unknown as AdminTicketItem),
+    messages: messagesSource as AdminTicketMessage[],
+  };
 }
 
 export function TicketsPage() {
@@ -277,7 +304,10 @@ export function TicketsPage() {
 
               <div className="flex-1 max-h-[50dvh] space-y-4 overflow-y-auto p-5">
                 {detail.messages.map((msg) => {
-                  const isAdminReply = msg.user_id !== detail.user_id;
+                  const isAdminReply =
+                    typeof msg.is_admin === 'boolean'
+                      ? msg.is_admin
+                      : msg.user_id !== detail.user_id;
                   return (
                     <div
                       key={msg.id}

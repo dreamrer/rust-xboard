@@ -105,6 +105,8 @@ pub struct OrderDto {
     pub period: String,
     pub trade_no: String,
     pub callback_no: Option<String>,
+    #[serde(default)]
+    pub manual_paid: bool,
     pub total_amount: i64,
     pub handling_amount: Option<i64>,
     pub discount_amount: Option<i64>,
@@ -152,6 +154,7 @@ impl OrderDto {
             period: legacy_period,
             trade_no: order.trade_no.clone(),
             callback_no: order.callback_no.clone(),
+            manual_paid: order.manual_paid,
             total_amount: order.total_amount,
             handling_amount: order.handling_amount,
             discount_amount: order.discount_amount,
@@ -184,8 +187,17 @@ impl OrderDto {
 pub enum PaidOutcome {
     /// Order transitioned `Pending -> Processing -> Completed` on this invocation.
     Opened { order_id: i64, trade_no: String },
-    /// Order was already paid/completed/cancelled/discounted; no duplicate mutation occurred.
+    /// Order was already paid/completed/discounted by the same payment; no duplicate mutation occurred.
     AlreadyProcessed { status: i16 },
+    /// Verified payment arrived after cancellation (or as a distinct duplicate payment on an
+    /// already-completed order); order was NOT opened and a durable reconciliation/refund item was recorded.
+    LatePaymentRecorded {
+        order_id: i64,
+        trade_no: String,
+        reconciliation_id: i64,
+        paid_amount_cents: i64,
+        reason: String,
+    },
 }
 
 /// Runtime settings snapshot needed inside an order creation / opening transaction.
@@ -1124,6 +1136,29 @@ impl OrderStore for PgOrderStore {
                 .total_amount
                 .saturating_add(handling_amount.unwrap_or(0));
 
+            // Preserve an immutable snapshot of this checkout attempt's channel & amount so that
+            // re-checking out on another channel or disabling the channel later never invalidates
+            // callbacks from already-issued payment pages.
+            sqlx::query(
+                r#"
+                INSERT INTO v2_order_payment_attempt (
+                    order_id, trade_no, payment_id, payment_method, payment_uuid,
+                    total_amount, handling_amount, payable_amount, created_at
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+                "#,
+            )
+            .bind(order.id)
+            .bind(&order.trade_no)
+            .bind(payment.id)
+            .bind(&payment.payment)
+            .bind(&payment.uuid)
+            .bind(order.total_amount)
+            .bind(handling_amount)
+            .bind(payable_total_amount)
+            .execute(&mut *tx)
+            .await?;
+
             sqlx::query(
                 r#"
                 UPDATE v2_order
@@ -1167,44 +1202,79 @@ impl OrderStore for PgOrderStore {
                     .await?
                     .ok_or_else(|| AppError::business(400, 400202, "order is not found"))?;
 
-            // C2: When settling from a verified payment gateway callback, enforce that the
-            // verified `payment.id` strictly matches the payment channel bound at checkout.
+            // C2 + Payment Attempt Snapshots: When settling from a verified gateway callback,
+            // validate channel identity & expected payable amount against recorded checkout attempt
+            // snapshots (falling back to `order.payment_id` for pre-migration in-flight orders).
+            let mut settled_handling_amount: Option<Option<i64>> = None;
             if let Some(verified_pid) = verified_payment_id {
-                match order.payment_id {
-                    Some(bound_pid) if bound_pid == verified_pid => {}
-                    Some(_) => {
-                        tx.rollback().await?;
-                        return Err(AppError::business(400, 400, "Payment channel mismatch"));
+                let attempts: Vec<(Option<i64>, i64)> = sqlx::query_as(
+                    r#"
+                    SELECT handling_amount, payable_amount
+                    FROM v2_order_payment_attempt
+                    WHERE order_id = $1 AND payment_id = $2
+                    ORDER BY created_at DESC, id DESC
+                    "#,
+                )
+                .bind(order.id)
+                .bind(verified_pid)
+                .fetch_all(&mut *tx)
+                .await?;
+
+                if !attempts.is_empty() {
+                    if let Some(paid_cents) = paid_amount_cents {
+                        let matched = attempts
+                            .iter()
+                            .find(|(_, payable)| *payable == paid_cents)
+                            .or_else(|| {
+                                attempts
+                                    .iter()
+                                    .find(|(_, payable)| paid_cents >= *payable)
+                            });
+                        let Some((attempt_handling, _)) = matched else {
+                            tx.rollback().await?;
+                            return Err(AppError::business(400, 400, "Payment amount mismatch"));
+                        };
+                        settled_handling_amount = Some(*attempt_handling);
+                    } else {
+                        settled_handling_amount = Some(attempts[0].0);
                     }
-                    None => {
-                        tx.rollback().await?;
-                        return Err(AppError::business(
-                            400,
-                            400,
-                            "Order has no bound payment channel",
-                        ));
+                } else {
+                    match order.payment_id {
+                        Some(bound_pid) if bound_pid == verified_pid => {
+                            if let Some(paid_cents) = paid_amount_cents {
+                                let expected = order
+                                    .total_amount
+                                    .saturating_add(order.handling_amount.unwrap_or(0));
+                                if paid_cents < expected {
+                                    tx.rollback().await?;
+                                    return Err(AppError::business(
+                                        400,
+                                        400,
+                                        "Payment amount mismatch",
+                                    ));
+                                }
+                            }
+                            settled_handling_amount = Some(order.handling_amount);
+                        }
+                        Some(_) => {
+                            tx.rollback().await?;
+                            return Err(AppError::business(
+                                400,
+                                400,
+                                "Payment channel mismatch",
+                            ));
+                        }
+                        None => {
+                            tx.rollback().await?;
+                            return Err(AppError::business(
+                                400,
+                                400,
+                                "Order has no bound payment channel",
+                            ));
+                        }
                     }
                 }
-            }
-
-            if order.status != Order::STATUS_PENDING {
-                let status = order.status;
-                let order_id = order.id;
-                tx.commit().await?;
-                // If order was stuck in STATUS_PROCESSING, idempotently attempt open completion
-                if status == Order::STATUS_PROCESSING
-                    && let Some(opened) = self.open_order_inner(order_id, &policy, now).await?
-                {
-                    return Ok(PaidOutcome::Opened {
-                        order_id: opened.id,
-                        trade_no: opened.trade_no,
-                    });
-                }
-                return Ok(PaidOutcome::AlreadyProcessed { status });
-            }
-
-            // C2: Verify paid gateway amount (in cents) covers `total_amount + handling_amount`!
-            if let Some(paid_cents) = paid_amount_cents {
+            } else if let Some(paid_cents) = paid_amount_cents {
                 let expected = order
                     .total_amount
                     .saturating_add(order.handling_amount.unwrap_or(0));
@@ -1214,8 +1284,10 @@ impl OrderStore for PgOrderStore {
                 }
             }
 
-            // M2: Normalize `callback_no` once and reuse for both replay check and persistence.
+            // M2: Normalize `callback_no` once and check cross-order replay against the actual
+            // settling channel (`verified_payment_id` takes precedence over overwritten `order.payment_id`).
             let trimmed_cb = callback_no.trim().to_string();
+            let effective_payment_id = verified_payment_id.or(order.payment_id);
             if !trimmed_cb.is_empty() {
                 let duplicate_cb: bool = sqlx::query_scalar(
                     r#"
@@ -1228,7 +1300,7 @@ impl OrderStore for PgOrderStore {
                     "#,
                 )
                 .bind(order.id)
-                .bind(order.payment_id)
+                .bind(effective_payment_id)
                 .bind(&trimmed_cb)
                 .fetch_one(&mut *tx)
                 .await?;
@@ -1242,20 +1314,192 @@ impl OrderStore for PgOrderStore {
                 }
             }
 
-            let updated = sqlx::query(
-                r#"
-                UPDATE v2_order
-                SET status = $1, paid_at = $2, callback_no = $3, updated_at = $2
-                WHERE id = $4 AND status = $5
-                "#,
-            )
-            .bind(Order::STATUS_PROCESSING)
-            .bind(now)
-            .bind(&trimmed_cb)
-            .bind(order.id)
-            .bind(Order::STATUS_PENDING)
-            .execute(&mut *tx)
-            .await?;
+            if order.status != Order::STATUS_PENDING {
+                let status = order.status;
+                let order_id = order.id;
+
+                // Processing orders idempotently complete opening.
+                if status == Order::STATUS_PROCESSING {
+                    tx.commit().await?;
+                    if let Some(opened) = self.open_order_inner(order_id, &policy, now).await? {
+                        return Ok(PaidOutcome::Opened {
+                            order_id: opened.id,
+                            trade_no: opened.trade_no,
+                        });
+                    }
+                    return Ok(PaidOutcome::AlreadyProcessed {
+                        status: Order::STATUS_COMPLETED,
+                    });
+                }
+
+                // Cancelled orders must NEVER be acknowledged as success: persist a durable
+                // reconciliation/refund item for verified callbacks, or reject manual paid calls.
+                if status == Order::STATUS_CANCELLED {
+                    if let Some(vpid) = verified_payment_id {
+                        let paid_cents = paid_amount_cents.unwrap_or(0).max(0);
+                        let recon_cb = if trimmed_cb.is_empty() {
+                            format!("late-{vpid}-{order_id}")
+                        } else {
+                            trimmed_cb.clone()
+                        };
+                        let reason = "late_payment_after_cancel";
+                        let notes = format!(
+                            "Verified gateway callback received for cancelled order {} (payment_id={}, callback_no={}, paid_cents={})",
+                            order.trade_no, vpid, recon_cb, paid_cents
+                        );
+                        let reconciliation_id: i64 = sqlx::query_scalar(
+                            r#"
+                            INSERT INTO v2_payment_reconciliation (
+                                order_id, trade_no, user_id, payment_id, callback_no,
+                                paid_amount, order_status, reason, status, notes, created_at, updated_at
+                            )
+                            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending_refund', $9, $10, $10)
+                            ON CONFLICT (order_id, payment_id, callback_no)
+                            DO UPDATE SET updated_at = EXCLUDED.updated_at
+                            RETURNING id
+                            "#,
+                        )
+                        .bind(order.id)
+                        .bind(&order.trade_no)
+                        .bind(order.user_id)
+                        .bind(vpid)
+                        .bind(&recon_cb)
+                        .bind(paid_cents)
+                        .bind(status)
+                        .bind(reason)
+                        .bind(&notes)
+                        .bind(now)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                        tx.commit().await?;
+                        return Ok(PaidOutcome::LatePaymentRecorded {
+                            order_id: order.id,
+                            trade_no: order.trade_no,
+                            reconciliation_id,
+                            paid_amount_cents: paid_cents,
+                            reason: reason.to_string(),
+                        });
+                    }
+                    tx.rollback().await?;
+                    return Err(AppError::business(
+                        409,
+                        409,
+                        "Order has been cancelled",
+                    ));
+                }
+
+                // Completed/Discounted orders: idempotently accept retries of the SAME payment,
+                // but record a reconciliation/refund ticket if a DIFFERENT verified payment arrived
+                // (e.g., user paid on two open checkout tabs/channels).
+                if matches!(status, Order::STATUS_COMPLETED | Order::STATUS_DISCOUNTED) {
+                    if let Some(vpid) = verified_payment_id {
+                        let same_channel = order.payment_id == Some(vpid);
+                        let same_callback = trimmed_cb.is_empty()
+                            || order.callback_no.as_deref() == Some(trimmed_cb.as_str());
+                        if !(same_channel && same_callback) {
+                            let paid_cents = paid_amount_cents.unwrap_or(0).max(0);
+                            let recon_cb = if trimmed_cb.is_empty() {
+                                format!("dup-{vpid}-{order_id}")
+                            } else {
+                                trimmed_cb.clone()
+                            };
+                            let reason = "duplicate_payment_after_complete";
+                            let notes = format!(
+                                "Distinct verified gateway payment received for already-completed order {} (settled payment_id={:?}, callback_no={:?}; incoming payment_id={}, callback_no={}, paid_cents={})",
+                                order.trade_no,
+                                order.payment_id,
+                                order.callback_no,
+                                vpid,
+                                recon_cb,
+                                paid_cents
+                            );
+                            let reconciliation_id: i64 = sqlx::query_scalar(
+                                r#"
+                                INSERT INTO v2_payment_reconciliation (
+                                    order_id, trade_no, user_id, payment_id, callback_no,
+                                    paid_amount, order_status, reason, status, notes, created_at, updated_at
+                                )
+                                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending_refund', $9, $10, $10)
+                                ON CONFLICT (order_id, payment_id, callback_no)
+                                DO UPDATE SET updated_at = EXCLUDED.updated_at
+                                RETURNING id
+                                "#,
+                            )
+                            .bind(order.id)
+                            .bind(&order.trade_no)
+                            .bind(order.user_id)
+                            .bind(vpid)
+                            .bind(&recon_cb)
+                            .bind(paid_cents)
+                            .bind(status)
+                            .bind(reason)
+                            .bind(&notes)
+                            .bind(now)
+                            .fetch_one(&mut *tx)
+                            .await?;
+                            tx.commit().await?;
+                            return Ok(PaidOutcome::LatePaymentRecorded {
+                                order_id: order.id,
+                                trade_no: order.trade_no,
+                                reconciliation_id,
+                                paid_amount_cents: paid_cents,
+                                reason: reason.to_string(),
+                            });
+                        }
+                    }
+                    tx.commit().await?;
+                    return Ok(PaidOutcome::AlreadyProcessed { status });
+                }
+
+                tx.rollback().await?;
+                return Err(AppError::business(
+                    409,
+                    409,
+                    format!("Order cannot be settled in status {status}"),
+                ));
+            }
+
+            let callback_no_db: Option<&str> =
+                (!trimmed_cb.is_empty()).then_some(trimmed_cb.as_str());
+            let updated = if let Some(vpid) = verified_payment_id {
+                let final_handling = settled_handling_amount.unwrap_or(order.handling_amount);
+                sqlx::query(
+                    r#"
+                    UPDATE v2_order
+                    SET status = $1,
+                        paid_at = $2,
+                        callback_no = $3,
+                        payment_id = $4,
+                        handling_amount = $5,
+                        updated_at = $2
+                    WHERE id = $6 AND status = $7
+                    "#,
+                )
+                .bind(Order::STATUS_PROCESSING)
+                .bind(now)
+                .bind(callback_no_db)
+                .bind(vpid)
+                .bind(final_handling)
+                .bind(order.id)
+                .bind(Order::STATUS_PENDING)
+                .execute(&mut *tx)
+                .await?
+            } else {
+                sqlx::query(
+                    r#"
+                    UPDATE v2_order
+                    SET status = $1, paid_at = $2, callback_no = $3, updated_at = $2
+                    WHERE id = $4 AND status = $5
+                    "#,
+                )
+                .bind(Order::STATUS_PROCESSING)
+                .bind(now)
+                .bind(callback_no_db)
+                .bind(order.id)
+                .bind(Order::STATUS_PENDING)
+                .execute(&mut *tx)
+                .await?
+            };
 
             if updated.rows_affected() != 1 {
                 tx.rollback().await?;
@@ -1958,7 +2202,13 @@ impl OrderService {
     /// Admin/Jobs alias: marks a pending order as paid and opens subscription (`V2\Admin\OrderController@paid`).
     pub async fn paid(&self, trade_no: &str, callback_no: &str) -> AppResult<bool> {
         let outcome = self.mark_paid_and_open(trade_no, callback_no).await?;
-        Ok(matches!(outcome, PaidOutcome::Opened { .. } | PaidOutcome::AlreadyProcessed { .. }))
+        Ok(matches!(
+            outcome,
+            PaidOutcome::Opened { .. }
+                | PaidOutcome::AlreadyProcessed {
+                    status: Order::STATUS_COMPLETED | Order::STATUS_DISCOUNTED
+                }
+        ))
     }
 
     /// Admin/Jobs alias: cancels any pending order and refunds deducted balance (`V2\Admin\OrderController@cancel`).
