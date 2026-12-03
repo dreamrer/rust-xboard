@@ -8,19 +8,20 @@
 [![Docker GHCR](https://github.com/huangming774/rust-xboard/actions/workflows/docker.yml/badge.svg)](https://github.com/huangming774/rust-xboard/actions/workflows/docker.yml)
 [![Release](https://github.com/huangming774/rust-xboard/actions/workflows/release.yml/badge.svg)](https://github.com/huangming774/rust-xboard/actions/workflows/release.yml)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-DEA584?logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16%20%2F%2017-4169E1?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16%20%2F%2017%20%2F%2018-4169E1?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
 [![React](https://img.shields.io/badge/React-19%20%2B%20Tailwind%20v4-61DAFB?logo=react&logoColor=black)](https://react.dev/)
 [![License](https://img.shields.io/badge/License-MIT-10B981.svg)](./Cargo.toml)
 
 <p>
+  <a href="#-rust-重写提升了多少实测基准">性能提升实测</a> •
   <a href="#-核心亮点">核心亮点</a> •
   <a href="#-系统架构">系统架构</a> •
   <a href="#-协议与客户端兼容矩阵">协议矩阵</a> •
   <a href="#-xray-core-v26119-全特性对齐">Xray v26.11.9</a> •
-  <a href="#-快速部署docker-compose">快速部署</a> •
+  <a href="#-快速部署一键脚本--docker-compose">快速部署</a> •
   <a href="#-高并发与安全工程设计">性能与安全</a> •
   <a href="#-环境变量参考">环境变量</a> •
-  <a href="#-运维-cli-工具">运维 CLI</a> •
+  <a href="#-运维-cli-工具xboard-cli">运维 CLI</a> •
   <a href="#-本地开发与测试">本地开发</a>
 </p>
 
@@ -32,6 +33,42 @@
 > **默认零 Redis 依赖，单库即启**：开箱仅需 **PostgreSQL** 即可运行完整面板、实时节点 WebSocket、分布式定时任务与持久化异步队列；当业务规模增长时，可随时挂载 Redis 并在后台**一键热启用 Redis 读缓存**（无需重启、断开自动熔断回退 PostgreSQL、恢复自动重连）。
 
 **Xboard Rust** 是面向生产环境打造的现代代理运营与节点管理平台。后端采用纯 Rust 单二进制架构（`Axum 0.8` + `Tokio` + `SQLx 0.9` + `utoipa`），前端内置基于 **React 19** 的用户端与管理端双 SPA 静态托管，完整兼容 **V2bX / XrayR / Xboard-Node**（UniProxy HTTP V1/V2 + 原生 WebSocket）及 **11 种主流代理协议与 11 种客户端订阅格式**，并原生对齐 **Xray-core v26.11.9** 最新协议特性。
+
+---
+
+## 📊 Rust 重写提升了多少？（实测基准）
+
+相比传统 **PHP Xboard / V2Board**（Nginx + PHP-FPM/Octane + MySQL + Redis + Horizon 多组件常驻），使用 **Rust (`Axum 0.8` + `Tokio` + `SQLx`) + PostgreSQL** 完整重写后，在**默认无 Redis、单二进制 + 单 PostgreSQL（32 连接池、`synchronous_commit=on`）**配置下即可实现数量级的吞吐跃升与更低的运维复杂度。
+
+### 核心提升对比
+
+| 维度 | 传统 PHP Xboard / V2Board | Xboard Rust（本地实测） | 关键提升 |
+| :--- | :--- | :--- | :--- |
+| **部署栈复杂度** | Nginx + PHP-FPM/Octane + MySQL + Redis + Horizon（5+ 组件） | **单二进制 `xboard-api` + PostgreSQL**（Redis 完全可选） | 零 PHP 进程池 / Horizon 运维与内存泄漏 |
+| **10k 用户全量拉取（~946 KB）** | 每请求 PHP 进程内反序列化与大字符串拷贝 | **1,965.4 RPS · 1,816.22 MB/s（~1.77 GB/s）**，p99 **35.0 ms** | 预序列化快照 + `Bytes::from_owner` 零拷贝直出 |
+| **节点常态 `304 ETag` 轮询** | 每请求仍需走框架引导与外部缓存查询 | **9,571.4 RPS**（`/user`）/ **9,470.3 RPS**（`/config`），p99 **9–10 ms** | 进程内 Moka 缓存 + 15s 心跳防抖，轻松承载千级节点 |
+| **节点流量批量入库（真实落盘）** | 逐用户写库或强依赖 Redis 异步削峰，高并发易积压 | **706.6 RPS**（净新全写 **56,630 用户流量条/秒**），p99 **63.2 ms** | 单事务 PG `UNNEST` 原子落盘，60s 周期可承载 **~340 万条/分** |
+| **Clash Meta 订阅渲染（50 节点）** | 动态拼装 YAML 与模板解析，高峰期 CPU 飙升 | **2,807.4 RPS · 61.28 MB/s**，p99 **13.1 ms** | 零 IO 纯函数渲染 + 模板 AST/正则缓存 + 单飞去重 |
+| **后台仪表盘统计** | `/getStats` 与 `/getOverride` 各自串行扫表 | 冷查 **19.16 ms**（2×3 并发）；20s 共享缓存热查 **7,732.0 RPS** | 共享短缓存 + 单飞防击穿，消除重复全表扫描 |
+| **异步任务队列领取（12 万堆积）** | 依赖 Redis Horizon 或数据库扫表排序（优化前 ~43.8 ms） | **7,262.4 TPS**（8 worker，avg **1.102 ms**）；单次计划 **0.039 ms** | 拆分优先级部分索引 + 短路 `COALESCE`，领取提速 **>1,100×** |
+
+### 本地吞吐量实测摘要（全场景 `0` 错误 / `0.000%` 失败率）
+
+> 测试环境：AMD Ryzen 7 4800H（16 逻辑核 / 15.4 GB RAM）Windows 环回**同机运行** API + PostgreSQL 18 + Go 压测端；默认生产配置（无 Redis、`pool=32`、`synchronous_commit=on`）；数据集含 **`10,001` 活跃用户、`50` 节点、`10,000` 订单、`4,500` 日统计、`120,000` 混合队列任务**。
+
+| 压测场景 | 并发 | 总请求数 | 实测吞吐 | 有效带宽 | p50 | p99 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `GET /health`（框架基线） | 64 | 39,194 | **7,831.3 RPS** | 5.88 MB/s | 8.14 ms | 9.99 ms |
+| `UniProxy/config` `200`（50 节点零拷贝） | 64 | 54,747 | **9,118.0 RPS** | 2.92 MB/s | 6.88 ms | 11.36 ms |
+| `UniProxy/config` `304`（ETag 命中） | 64 | 56,861 | **9,470.3 RPS** | — | 6.74 ms | 9.07 ms |
+| `UniProxy/user` `200`（10k 用户 ≈ 946.3 KB） | 32 | 11,815 | **1,965.4 RPS** | **1,816.22 MB/s** | 14.99 ms | 35.01 ms |
+| `UniProxy/user` `304`（10k ETag 轮询） | 64 | 57,468 | **9,571.4 RPS** | — | 6.56 ms | 10.13 ms |
+| `POST /v2/server/report`（100 用户流量+状态） | 16 | 5,663 | **706.6 RPS** *(净新 **56,630 条/s**)* | — | 23.72 ms | 63.20 ms |
+| `Client Subscribe` Clash Meta（50 节点/1k 用户） | 32 | 16,873 | **2,807.4 RPS** | 61.28 MB/s | 11.34 ms | 13.12 ms |
+| `Admin /stat/getStats`（20s 共享缓存+单飞） | 64 | 46,436 | **7,732.0 RPS** | 5.50 MB/s | 8.16 ms | 10.75 ms |
+| PG18 队列并发领取（12 万混合队列，8 worker） | 8 | 24,000 | **7,262.4 TPS** | — | avg **1.102 ms** | — |
+
+> 完整压测细节、`EXPLAIN (ANALYZE, BUFFERS)` 计划对比、数据零偏差核验与生产容量换算见 👉 **[docs/BENCHMARK.md](docs/BENCHMARK.md)**。
 
 ---
 
@@ -252,15 +289,15 @@ docker compose exec xboard-rust xboard-cli install \
 <summary><b>📊 点击展开：22 项高并发性能优化一览</b></summary>
 
 1. **进程级全局限流 + 分类配额**：使用 `tower::limit::GlobalConcurrencyLimitLayer` 共享进程总并发，并为节点上报（`NODE_REPORT_MAX_CONCURRENCY`）和后台/订阅重查询（`HEAVY_QUERY_MAX_CONCURRENCY`）分配独立配额，防止慢查询或节点风暴耗尽 PG 连接池。
-2. **节点热路径零装箱 + 批量写**：V2 `/server/report`、`/UniProxy/push`、Tidalab 流量直接走类型化 `process_traffic_typed`；在线数/推送时间与负载状态合并单次 `set_cache_json_batch`；流量更新不再改动 `v2_server.updated_at` 与 `config_version`。
-3. **节点拉取预序列化 ETag 缓存**：`/UniProxy/config` 与 `/UniProxy/user` 通过 `moka::try_get_with` 共享预序列化 `(bytes, sha1)` 快照与 15s 心跳防抖；节点/路由/封禁/重置/超额变更时通过 `NodeRegistry` 纪元即时失效。
+2. **节点热路径单次解析 + 零拷贝 + 批量写**：V2 `/server/report` 与 `/status` 通过类型化信封一次反序列化并**全报文前置校验再落库**；流量写入经服务层与存储层双重按 `user_id` 聚合后走单事务 `UNNEST`；流量更新不再改动 `v2_server.updated_at` 与 `config_version`。
+3. **节点拉取零拷贝预序列化 ETag 缓存**：`/UniProxy/config` 与 `/UniProxy/user` 通过 `moka::try_get_with` 共享预序列化 `(bytes, sha1)` 快照（`Bytes::from_owner` 零拷贝响应，按字节限容 `64 MiB` / `16 MiB`）与 15s 心跳防抖；节点/路由/封禁/重置/超额变更时通过 `NodeRegistry` 纪元即时失效。
 4. **机器鉴权单查 + 心跳节流**：`verify_node_v2` 以单条 `LEFT JOIN` + `to_jsonb` 获取机器与绑定节点，并将 `last_seen_at` 节流为每机每 30s 最多写一次。
 5. **WebSocket 写任务先行 + 4 MiB 字节背压 + 合并广播 + 多实例 Outbox**：连接建立时先启动 `writer_task` 再异步流式推送初始 `sync.config`/`sync.users`；每连接强制 4 MiB 待发字节上限；`report.devices` 经 120ms 窗口合并与单条批量 SQL 查询；`v2_ws_node_outbox` + PostgreSQL `LISTEN/NOTIFY` 实现跨副本实时推送 `sync.user.delta`。
 6. **订阅单飞去重 + 预解析模板 + 快速 `HEAD` + `spawn_blocking`**：节点列表与自定义模板改用 `try_get_with` 防缓存击穿；YAML/JSON 模板 AST 与正则全量缓存；代理组去重改为 `O(N)` 顺序保持 `HashSet`；`HEAD` 零查节点零渲染；大订阅在有界信号量下切入 `spawn_blocking`。
 7. **密码哈希许可闭包所有权**：`OwnedSemaphorePermit` 移入 `spawn_blocking` 闭包内，客户端提前断连不会过早释放 Argon2id/Bcrypt 并发额度。
 8. **设备心跳 60s 防抖与 100 用户小批量重置**：`v2_user_node_device` 仅对新连接/断开或超过 60s 的行刷新时间戳并失效缓存；定时流量重置改为 100 用户一组单事务 `ORDER BY id ASC FOR UPDATE` + `UNNEST` 批量更新与写日志。
-9. **PG 异步任务队列分级隔离与非阻塞重试**：空闲轮询 500ms→5s 指数退避+抖动；`send_email`/`send_telegram` 限制至多占用半数 Worker 且核心队列优先领取；失败重试写 `available_at` 立即释放 Worker；`check:traffic-exceeded` 在 40s 预算内连续多批 500 用户排空。
-10. **SMTP 连接池、3 合 1 仪表盘 SQL 与预压缩 SPA**：`lettre` 开启 `pool` 按配置复用连接；用户仪表盘统计合并为单条 SQL；Dockerfile 构建期预压缩前端静态资源，[spa.rs](crates/api/src/spa.rs) 优先直出 `.zst`/`.br`/`.gz` 并附带 `Vary: Accept-Encoding` 与 64 MiB 有界内存缓存。
+9. **PG 异步任务队列拆分索引、业务键去重与非阻塞重试**：`idx_async_job_claim_high` / `idx_async_job_claim_notif` 拆分部分索引配合短路 `COALESCE` 消除 10 万行排序（单次 0.039 ms）；定时到期/流量提醒经 `dedup_key` 业务键去重入队并自动重试；空闲轮询 500ms→5s 指数退避+抖动；`send_email`/`send_telegram` 限制至多占用半数 Worker 且核心队列优先领取；`check:traffic-exceeded` 在 40s 预算内连续多批 500 用户排空。
+10. **SMTP 连接池、仪表盘共享单飞缓存与预压缩 SPA**：`lettre` 开启 `pool` 按配置复用连接；后台 `/stat/getStats` 与 `/stat/getOverride` 共享 20s 单飞短缓存且冷查询分批并发 `tokio::try_join!`；Dockerfile 构建期预压缩前端静态资源，[spa.rs](crates/api/src/spa.rs) 优先直出 `.zst`/`.br`/`.gz` 并附带 `Vary: Accept-Encoding` 与 64 MiB 有界内存缓存。
 
 </details>
 
@@ -327,12 +364,13 @@ rust-xboard/
 │   ├── protocols/       # 11 种客户端订阅零 IO 纯函数引擎（含模板 AST / 正则缓存与 HEAD 快路径）
 │   ├── jobs/            # 10 项定时任务（PG 分布式锁）与优先级隔离持久化异步工作池
 │   └── api/             # Axum HTTP/WS 路由、限流与并发中间件、预压缩 SPA 托管、OpenAPI 导出与 CLI
-├── migrations/          # SQLx 渐进式迁移（000001 初始化 ~ 000005 性能与多实例 WS Outbox）
+├── migrations/          # SQLx 渐进式迁移（000001 初始化 ~ 000009 队列索引、去重与一致性加固）
 ├── deploy/postgres/     # 01-init-roles.sh（最小权限双角色自动初始化脚本）
 ├── rules/               # 编译期嵌入的客户端默认分流规则模板
 ├── web-user/            # React 19 + Vite + Tailwind v4 + TanStack 用户端（8 语言含 RTL）
 ├── web-admin/           # React 19 + Vite + Tailwind v4 + TanStack + Recharts 管理后台
 ├── docs/
+│   ├── BENCHMARK.md     # Rust 重写性能提升对比与本地 PostgreSQL 18 吞吐量实测报告
 │   ├── REWRITE_SPEC.md  # 架构设计规范与核心契约
 │   ├── PROGRESS.md      # 全阶段迭代、审计加固与性能优化明细
 │   └── patches/         # Xboard-Node v1.13 适配 Xray-core v26.11.9 补丁
@@ -349,7 +387,7 @@ rust-xboard/
 
 | 工作流 | 文件路径 | 触发方式 | 产出内容 |
 | :--- | :--- | :--- | :--- |
-| **CI** | [.github/workflows/ci.yml](.github/workflows/ci.yml) | Push / PR (`main`)、手动触发 | `cargo clippy -- -D warnings` + 全工作区 101 项测试 + `web-user` & `web-admin` 类型检查与构建 |
+| **CI** | [.github/workflows/ci.yml](.github/workflows/ci.yml) | Push / PR (`main`)、手动触发 | `cargo clippy -- -D warnings` + 全工作区 125 项测试 + `web-user` & `web-admin` 类型检查与构建 |
 | **Docker Package** | [.github/workflows/docker.yml](.github/workflows/docker.yml) | Push (`main` / `v*` tag)、PR、手动触发 | 原生并行构建 `linux/amd64` + `linux/arm64` 多架构镜像并推送至 `ghcr.io/huangming774/rust-xboard` |
 | **Release** | [.github/workflows/release.yml](.github/workflows/release.yml) | Push `v*` tag、手动触发 | 自动发布 GitHub Release，附带双架构预编译压缩包与 `SHA256SUMS.txt` |
 
@@ -367,7 +405,7 @@ git push origin v0.2.0
 
 - **Rust**：`1.88+`（Cargo Workspace 使用 Edition 2024）
 - **Node.js**：`22+` 与 **pnpm** `12`
-- **PostgreSQL**：`16+` / `17`
+- **PostgreSQL**：`16+` / `17` / `18`
 - **Redis**：`7+`（可选，用于高并发读缓存扩展）
 
 ### 后端校验与构建
@@ -376,7 +414,7 @@ git push origin v0.2.0
 # 1. 静态检查（零警告要求）
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 2. 运行全工作区单元、集成、协议、支付与端到端测试（101 项）
+# 2. 运行全工作区单元、集成、协议、支付与端到端测试（125 项）
 cargo test --workspace
 
 # 3. 重新导出最新 OpenAPI 3.0.3 契约
@@ -400,6 +438,7 @@ cd ../web-admin && pnpm install && pnpm run gen:api && pnpm run typecheck && pnp
 
 ## 📚 相关文档
 
+- ⚡ **性能基准与 Rust 重写提升报告**：[docs/BENCHMARK.md](docs/BENCHMARK.md)
 - 📘 **架构设计规范**：[docs/REWRITE_SPEC.md](docs/REWRITE_SPEC.md)
 - 📗 **迭代、安全审计与性能优化清单**：[docs/PROGRESS.md](docs/PROGRESS.md)
 - 📙 **安全与性能审计报告**：[AUDIT_REPORT.md](AUDIT_REPORT.md)
