@@ -13,7 +13,7 @@
 [![License](https://img.shields.io/badge/License-MIT-10B981.svg)](./Cargo.toml)
 
 <p>
-  <a href="#-rust-重写提升了多少实测基准">性能提升实测</a> •
+  <a href="#-rust-重写提升了多少同机-php-原版实测对照">性能提升实测</a> •
   <a href="#-核心亮点">核心亮点</a> •
   <a href="#-系统架构">系统架构</a> •
   <a href="#-协议与客户端兼容矩阵">协议矩阵</a> •
@@ -36,39 +36,26 @@
 
 ---
 
-## 📊 Rust 重写提升了多少？（实测基准）
+## 📊 Rust 重写提升了多少？（同机 PHP 原版实测对照）
 
-相比传统 **PHP Xboard / V2Board**（Nginx + PHP-FPM/Octane + MySQL + Redis + Horizon 多组件常驻），使用 **Rust (`Axum 0.8` + `Tokio` + `SQLx`) + PostgreSQL** 完整重写后，在**默认无 Redis、单二进制 + 单 PostgreSQL（32 连接池、`synchronous_commit=on`）**配置下即可实现数量级的吞吐跃升与更低的运维复杂度。
+在**同一台机器（AMD Ryzen 7 4800H 16 核 / 15.4 GB RAM）、同一份数据集（10,001 活跃用户 / 50 节点 / 10,000 订单 / 4,500 节点日统计）、同一个 Go Keep-Alive 压测器**下，我们将 **Xboard Rust（默认无 Redis、单二进制 + PostgreSQL 18 `synchronous_commit=on`）** 与**满血性能档的原版 PHP Xboard**（官方镜像 `cedar2025/xboard:latest`：PHP 8.2 + **Swoole/Octane 16 workers** + **Horizon 16 workers** + Redis 7 + MySQL 8.4，`config:cache`/`event:cache` 全开、跳过 Caddy 直连 Octane）进行了 1:1 端到端实测：
 
-### 核心提升对比
+### 同机同数据实测对照（全场景 `0` 错误 / `0.000%` 失败率）
 
-| 维度 | 传统 PHP Xboard / V2Board | Xboard Rust（本地实测） | 关键提升 |
-| :--- | :--- | :--- | :--- |
-| **部署栈复杂度** | Nginx + PHP-FPM/Octane + MySQL + Redis + Horizon（5+ 组件） | **单二进制 `xboard-api` + PostgreSQL**（Redis 完全可选） | 零 PHP 进程池 / Horizon 运维与内存泄漏 |
-| **10k 用户全量拉取（~946 KB）** | 每请求 PHP 进程内反序列化与大字符串拷贝 | **1,965.4 RPS · 1,816.22 MB/s（~1.77 GB/s）**，p99 **35.0 ms** | 预序列化快照 + `Bytes::from_owner` 零拷贝直出 |
-| **节点常态 `304 ETag` 轮询** | 每请求仍需走框架引导与外部缓存查询 | **9,571.4 RPS**（`/user`）/ **9,470.3 RPS**（`/config`），p99 **9–10 ms** | 进程内 Moka 缓存 + 15s 心跳防抖，轻松承载千级节点 |
-| **节点流量批量入库（真实落盘）** | 逐用户写库或强依赖 Redis 异步削峰，高并发易积压 | **706.6 RPS**（净新全写 **56,630 用户流量条/秒**），p99 **63.2 ms** | 单事务 PG `UNNEST` 原子落盘，60s 周期可承载 **~340 万条/分** |
-| **Clash Meta 订阅渲染（50 节点）** | 动态拼装 YAML 与模板解析，高峰期 CPU 飙升 | **2,807.4 RPS · 61.28 MB/s**，p99 **13.1 ms** | 零 IO 纯函数渲染 + 模板 AST/正则缓存 + 单飞去重 |
-| **后台仪表盘统计** | `/getStats` 与 `/getOverride` 各自串行扫表 | 冷查 **19.16 ms**（2×3 并发）；20s 共享缓存热查 **7,732.0 RPS** | 共享短缓存 + 单飞防击穿，消除重复全表扫描 |
-| **异步任务队列领取（12 万堆积）** | 依赖 Redis Horizon 或数据库扫表排序（优化前 ~43.8 ms） | **7,262.4 TPS**（8 worker，avg **1.102 ms**）；单次计划 **0.039 ms** | 拆分优先级部分索引 + 短路 `COALESCE`，领取提速 **>1,100×** |
+| 压测场景 | 并发 | 原版 PHP Xboard *(Octane 16w + Redis + MySQL 8.4)* | Xboard Rust *(单二进制 + PG 18，无 Redis)* | Rust 实测提升 |
+| :--- | ---: | :--- | :--- | :--- |
+| **轻量接口基线** *(PHP `guest/comm/config` vs Rust `/health`)* | 64 | `1,581.1 RPS` · p99 `68.8 ms` | **`7,831.3 RPS`** · p99 **`10.0 ms`** | **5.0× 吞吐** · p99 降 **6.9×** |
+| **节点配置 `UniProxy/config 200`**（50 节点轮询） | 64 | `1,195.6 RPS` · p99 `89.8 ms` | **`9,118.0 RPS`** · p99 **`11.4 ms`** | **7.6× 吞吐** · p99 降 **7.9×** |
+| **节点配置 `UniProxy/config 304`**（ETag 命中） | 64 | `1,151.4 RPS` · p99 `96.3 ms` | **`9,470.3 RPS`** · p99 **`9.1 ms`** | **8.2× 吞吐** · p99 降 **10.6×** |
+| **1 万用户拉取 `UniProxy/user 200`**（~920 KB JSON） | 32 | `216.6 RPS` (`191.9 MB/s`) · p50 `142.3 ms` | **`1,965.4 RPS`** (**`1,816.2 MB/s` ≈ 1.77 GB/s**) · p50 **`15.0 ms`** | **9.1× 吞吐** · **9.5× 带宽** |
+| **1 万用户轮询 `UniProxy/user 304`**（ETag 命中） | 64 | `319.5 RPS` · p50 `195.2 ms` · p99 `253.9 ms` | **`9,571.4 RPS`** · p50 **`6.6 ms`** · p99 **`10.1 ms`** | **30.0× 吞吐** · p50 降 **29.8×** |
+| **Clash Meta 订阅渲染**（50 节点 / 1,000 轮询用户） | 32 | `54.5 RPS` (`1.32 MB/s`) · p50 `581.5 ms` | **`2,807.4 RPS`** (`61.28 MB/s`) · p50 **`11.3 ms`** | **51.5× 吞吐** · p50 降 **51.3×** |
+| **管理端仪表盘 `/stat/getStats`**（冷查 / 64 并发） | 64 | 冷查 `79.5 ms` · 并发 `185.3 RPS` · p99 `430.3 ms` | 冷查 **`19.2 ms`** · 并发 **`7,732.0 RPS`** · p99 **`10.8 ms`** | **41.7× 吞吐** · p99 降 **40.0×** |
+| **节点流量合并上报 `POST /v2/server/report`**（100 用户+状态） | 16 | HTTP 仅异步推 Redis `455.3 RPS`<br>Horizon 真实落库 **~367 行/秒**（8s 积压 13,782 Job ≈ 需排空 20 分钟） | HTTP **同步全量落盘** **`706.6 RPS`**<br>净新真实落库 **`56,630 行/秒`**（0 积压，字节级零偏差） | HTTP **1.55×**<br>**真实落库 ~154×** |
+| **整套部署栈内存与组件** | — | 5+ 组件常驻 · 空闲 **`1.64 GiB`** / 读压测 **`1.96 GiB`** / 上报积压 **`2.68 GiB`** | **单二进制（几十 MB）+ PG**（无 Redis / 无 Horizon） | 运维与内存大幅收缩 |
+| **PG18 异步队列并发领取**（12 万混合队列，8 worker） | 8 | 强依赖 Redis + Horizon（数据库无索引扫表优化前 `43.8 ms`） | **`7,262.4 TPS`**（avg **`1.102 ms`**），单次计划 **`0.039 ms`** | 领取耗时降 **>1,100×** |
 
-### 本地吞吐量实测摘要（全场景 `0` 错误 / `0.000%` 失败率）
-
-> 测试环境：AMD Ryzen 7 4800H（16 逻辑核 / 15.4 GB RAM）Windows 环回**同机运行** API + PostgreSQL 18 + Go 压测端；默认生产配置（无 Redis、`pool=32`、`synchronous_commit=on`）；数据集含 **`10,001` 活跃用户、`50` 节点、`10,000` 订单、`4,500` 日统计、`120,000` 混合队列任务**。
-
-| 压测场景 | 并发 | 总请求数 | 实测吞吐 | 有效带宽 | p50 | p99 |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `GET /health`（框架基线） | 64 | 39,194 | **7,831.3 RPS** | 5.88 MB/s | 8.14 ms | 9.99 ms |
-| `UniProxy/config` `200`（50 节点零拷贝） | 64 | 54,747 | **9,118.0 RPS** | 2.92 MB/s | 6.88 ms | 11.36 ms |
-| `UniProxy/config` `304`（ETag 命中） | 64 | 56,861 | **9,470.3 RPS** | — | 6.74 ms | 9.07 ms |
-| `UniProxy/user` `200`（10k 用户 ≈ 946.3 KB） | 32 | 11,815 | **1,965.4 RPS** | **1,816.22 MB/s** | 14.99 ms | 35.01 ms |
-| `UniProxy/user` `304`（10k ETag 轮询） | 64 | 57,468 | **9,571.4 RPS** | — | 6.56 ms | 10.13 ms |
-| `POST /v2/server/report`（100 用户流量+状态） | 16 | 5,663 | **706.6 RPS** *(净新 **56,630 条/s**)* | — | 23.72 ms | 63.20 ms |
-| `Client Subscribe` Clash Meta（50 节点/1k 用户） | 32 | 16,873 | **2,807.4 RPS** | 61.28 MB/s | 11.34 ms | 13.12 ms |
-| `Admin /stat/getStats`（20s 共享缓存+单飞） | 64 | 46,436 | **7,732.0 RPS** | 5.50 MB/s | 8.16 ms | 10.75 ms |
-| PG18 队列并发领取（12 万混合队列，8 worker） | 8 | 24,000 | **7,262.4 TPS** | — | avg **1.102 ms** | — |
-
-> 完整压测细节、`EXPLAIN (ANALYZE, BUFFERS)` 计划对比、数据零偏差核验与生产容量换算见 👉 **[docs/BENCHMARK.md](docs/BENCHMARK.md)**。
+> 完整对比方法、源码级差距归因、`EXPLAIN (ANALYZE, BUFFERS)` 计划、字节级入账核验与运营容量换算见 👉 **[docs/BENCHMARK.md](docs/BENCHMARK.md)**。
 
 ---
 
