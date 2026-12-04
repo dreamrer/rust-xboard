@@ -260,45 +260,58 @@ impl PgAuthRepository {
         tokio::spawn(async move {
             use futures_util::StreamExt;
             loop {
-                let Some(pool) = redis_clone.active_pool() else {
+                let Some(pool) = redis_clone.pubsub_pool() else {
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     continue;
                 };
-                match tokio::time::timeout(
-                    Duration::from_secs(3),
-                    pool.client().get_async_pubsub(),
-                )
-                .await
-                {
+                match tokio::time::timeout(Duration::from_secs(3), pool.get_async_pubsub()).await {
                     Ok(Ok(mut pubsub)) => {
-                        if pubsub.subscribe(AUTH_INVALIDATE_CHANNEL).await.is_ok() {
-                            let mut stream = pubsub.on_message();
-                            let mut check_tick = tokio::time::interval(Duration::from_secs(5));
-                            check_tick.tick().await;
-                            loop {
-                                tokio::select! {
-                                    maybe_msg = stream.next() => {
-                                        let Some(msg) = maybe_msg else { break; };
-                                        if let Ok(payload) = msg.get_payload::<String>()
-                                            && let Ok(uid) = payload.trim().parse::<i64>()
-                                        {
-                                            cache_clone.invalidate(&uid).await;
+                        let channel = pool.channel(AUTH_INVALIDATE_CHANNEL);
+                        match tokio::time::timeout(
+                            Duration::from_secs(3),
+                            pubsub.subscribe(channel),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {
+
+                                cache_clone.invalidate_all();
+                                let mut stream = pubsub.on_message();
+                                let mut check_tick = tokio::time::interval(Duration::from_secs(5));
+                                check_tick.tick().await;
+                                loop {
+                                    tokio::select! {
+                                        maybe_msg = stream.next() => {
+                                            let Some(msg) = maybe_msg else { break; };
+                                            if let Ok(payload) = msg.get_payload::<String>()
+                                                && let Ok(uid) = payload.trim().parse::<i64>()
+                                            {
+                                                cache_clone.invalidate(&uid).await;
+                                            }
                                         }
-                                    }
-                                    _ = check_tick.tick() => {
-                                        if !redis_clone.is_enabled() {
-                                            break;
+                                        _ = check_tick.tick() => {
+                                            if !redis_clone.is_enabled() {
+                                                break;
+                                            }
                                         }
                                     }
                                 }
                             }
+                            Ok(Err(err)) => {
+                                let error = crate::redis_pool::redact_redis_error(&err.to_string());
+                                tracing::warn!(error = %error, "Redis Pub/Sub subscribe failed; retrying independently");
+                            }
+                            Err(_) => {
+                                tracing::warn!("Redis Pub/Sub subscribe timed out; retrying independently");
+                            }
                         }
                     }
                     Ok(Err(err)) => {
-                        redis_clone.report_failure(&err);
+                        let error = crate::redis_pool::redact_redis_error(&err.to_string());
+                        tracing::warn!(error = %error, "Redis Pub/Sub connect failed; retrying independently");
                     }
                     Err(_) => {
-                        redis_clone.report_failure(&"Redis Pub/Sub connect timed out");
+                        tracing::warn!("Redis Pub/Sub connect timed out; retrying independently");
                     }
                 }
                 tokio::time::sleep(Duration::from_secs(5)).await;
@@ -310,20 +323,25 @@ impl PgAuthRepository {
 
     pub async fn invalidate_user_cache(&self, user_id: i64) {
         self.user_cache.invalidate(&user_id).await;
-        if let Some(pool) = self.redis.active_pool() {
+        if let Some(pool) = self.redis.pubsub_pool() {
             let mut conn = pool.connection();
             let res = tokio::time::timeout(
                 Duration::from_millis(800),
                 redis::cmd("PUBLISH")
-                    .arg(AUTH_INVALIDATE_CHANNEL)
+                    .arg(pool.channel(AUTH_INVALIDATE_CHANNEL))
                     .arg(user_id)
                     .query_async::<i64>(&mut conn),
             )
             .await;
             match res {
-                Ok(Ok(_)) => self.redis.report_success(),
-                Ok(Err(err)) => self.redis.report_failure(&err),
-                Err(_) => self.redis.report_failure(&"Redis PUBLISH timed out"),
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    let error = crate::redis_pool::redact_redis_error(&err.to_string());
+                    tracing::warn!(error = %error, "Redis Pub/Sub publish failed; other replicas will reset their local cache on reconnect");
+                }
+                Err(_) => {
+                    tracing::warn!("Redis Pub/Sub publish timed out; other replicas will reset their local cache on reconnect");
+                }
             }
         }
     }
@@ -445,7 +463,7 @@ impl AuthRepository for PgAuthRepository {
 
     fn invalidate_user(&self, user_id: i64) -> BoxFuture<'_, ()> {
         Box::pin(async move {
-            self.user_cache.invalidate(&user_id).await;
+            self.invalidate_user_cache(user_id).await;
         })
     }
 

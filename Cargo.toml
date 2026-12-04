@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 
@@ -30,7 +30,7 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 
 # Stage 1 Infrastructure: Redis, multi-tier settings cache, password hashing & auth
-redis = { version = "1.8.3", features = ["tokio-comp", "connection-manager"] }
+redis = { version = "1.8.3", features = ["tokio-comp", "connection-manager", "cluster", "cluster-async"] }
 arc-swap = "1.9.5"
 moka = { version = "0.12.16", features = ["future"] }
 bcrypt = "0.19.3"

@@ -2,31 +2,23 @@ import {
   createRootRoute,
   createRoute,
   createRouter,
+  lazyRouteComponent,
   Outlet,
   redirect,
   useNavigate,
 } from '@tanstack/react-router';
-import { useEffect } from 'react';
+import { Suspense, useEffect } from 'react';
 import { readStoredAuth } from '@/api/client';
 import { AppShell } from '@/components/layout/AppShell';
-import { DashboardPage } from '@/pages/DashboardPage';
-import { ForgotPasswordPage } from '@/pages/ForgotPasswordPage';
-import { GiftCardsPage } from '@/pages/GiftCardsPage';
-import { InvitesPage } from '@/pages/InvitesPage';
-import { KnowledgePage } from '@/pages/KnowledgePage';
-import { LoginPage } from '@/pages/LoginPage';
-import { NodesPage } from '@/pages/NodesPage';
-import { OrderDetailPage } from '@/pages/OrderDetailPage';
-import { OrdersPage } from '@/pages/OrdersPage';
-import { PlansPage } from '@/pages/PlansPage';
-import { ProfilePage } from '@/pages/ProfilePage';
-import { RegisterPage } from '@/pages/RegisterPage';
-import { TicketDetailPage } from '@/pages/TicketDetailPage';
-import { TicketsPage } from '@/pages/TicketsPage';
+import { RoutePending } from '@/components/layout/RoutePending';
 import { useAuth } from '@/providers/auth';
 
 const rootRoute = createRootRoute({
-  component: () => <Outlet />,
+  component: () => (
+    <Suspense fallback={<RoutePending />}>
+      <Outlet />
+    </Suspense>
+  ),
 });
 
 const indexRoute = createRoute({
@@ -47,19 +39,22 @@ const loginRoute = createRoute({
       throw redirect({ to: '/dashboard' });
     }
   },
-  component: LoginPage,
+  component: lazyRouteComponent(() => import('@/pages/LoginPage'), 'LoginPage'),
 });
 
 const registerRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/register',
-  component: RegisterPage,
+  component: lazyRouteComponent(() => import('@/pages/RegisterPage'), 'RegisterPage'),
 });
 
 const forgotPasswordRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/forgot-password',
-  component: ForgotPasswordPage,
+  component: lazyRouteComponent(
+    () => import('@/pages/ForgotPasswordPage'),
+    'ForgotPasswordPage',
+  ),
 });
 
 function ProtectedAppLayout() {
@@ -93,20 +88,25 @@ const appLayoutRoute = createRoute({
 const dashboardRoute = createRoute({
   getParentRoute: () => appLayoutRoute,
   path: '/dashboard',
-  component: DashboardPage,
+  component: lazyRouteComponent(() => import('@/pages/DashboardPage'), 'DashboardPage'),
 });
 
 const plansRoute = createRoute({
   getParentRoute: () => appLayoutRoute,
   path: '/plans',
-  component: PlansPage,
+  component: lazyRouteComponent(() => import('@/pages/PlansPage'), 'PlansPage'),
 });
 
 const ordersRoute = createRoute({
   getParentRoute: () => appLayoutRoute,
   path: '/orders',
-  component: OrdersPage,
+  component: lazyRouteComponent(() => import('@/pages/OrdersPage'), 'OrdersPage'),
 });
+
+const OrderDetailPage = lazyRouteComponent(
+  () => import('@/pages/OrderDetailPage'),
+  'OrderDetailPage',
+);
 
 function OrderDetailRouteView() {
   const { tradeNo } = orderDetailRoute.useParams();
@@ -122,26 +122,31 @@ const orderDetailRoute = createRoute({
 const nodesRoute = createRoute({
   getParentRoute: () => appLayoutRoute,
   path: '/nodes',
-  component: NodesPage,
+  component: lazyRouteComponent(() => import('@/pages/NodesPage'), 'NodesPage'),
 });
 
 const invitesRoute = createRoute({
   getParentRoute: () => appLayoutRoute,
   path: '/invites',
-  component: InvitesPage,
+  component: lazyRouteComponent(() => import('@/pages/InvitesPage'), 'InvitesPage'),
 });
 
 const giftCardsRoute = createRoute({
   getParentRoute: () => appLayoutRoute,
   path: '/gift-cards',
-  component: GiftCardsPage,
+  component: lazyRouteComponent(() => import('@/pages/GiftCardsPage'), 'GiftCardsPage'),
 });
 
 const ticketsRoute = createRoute({
   getParentRoute: () => appLayoutRoute,
   path: '/tickets',
-  component: TicketsPage,
+  component: lazyRouteComponent(() => import('@/pages/TicketsPage'), 'TicketsPage'),
 });
+
+const TicketDetailPage = lazyRouteComponent(
+  () => import('@/pages/TicketDetailPage'),
+  'TicketDetailPage',
+);
 
 function TicketDetailRouteView() {
   const { ticketId } = ticketDetailRoute.useParams();
@@ -158,13 +163,13 @@ const ticketDetailRoute = createRoute({
 const knowledgeRoute = createRoute({
   getParentRoute: () => appLayoutRoute,
   path: '/knowledge',
-  component: KnowledgePage,
+  component: lazyRouteComponent(() => import('@/pages/KnowledgePage'), 'KnowledgePage'),
 });
 
 const profileRoute = createRoute({
   getParentRoute: () => appLayoutRoute,
   path: '/profile',
-  component: ProfilePage,
+  component: lazyRouteComponent(() => import('@/pages/ProfilePage'), 'ProfilePage'),
 });
 
 const routeTree = rootRoute.addChildren([

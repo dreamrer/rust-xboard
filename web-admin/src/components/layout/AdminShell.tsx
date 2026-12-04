@@ -8,6 +8,7 @@ import {
   GitBranch,
   KeyRound,
   LayoutDashboard,
+  Loader2,
   LogOut,
   Menu,
   MessageSquare,
@@ -20,7 +21,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { useState } from 'react';
+import { Suspense, useState } from 'react';
 import { getSecurePath } from '@/api/client';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
@@ -271,7 +272,15 @@ export function AdminShell() {
         </header>
 
         <main className="flex-1 mx-auto w-full max-w-7xl px-4 py-6 sm:px-7 sm:py-7">
-          <Outlet />
+          <Suspense
+            fallback={
+              <div className="flex justify-center py-16">
+                <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
+              </div>
+            }
+          >
+            <Outlet />
+          </Suspense>
         </main>
       </div>
     </div>

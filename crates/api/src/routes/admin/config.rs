@@ -675,7 +675,7 @@ pub async fn system_toggle_redis_cache(
 ) -> ApiResult<Json<ApiEnvelope<RedisCacheStatusDto>>> {
     let data = state
         .admin_service()?
-        .set_redis_cache_enabled(req.enabled)
+        .set_redis_cache_enabled(req.enabled, req.cluster)
         .await?;
     Ok(ApiEnvelope::success(data))
 }

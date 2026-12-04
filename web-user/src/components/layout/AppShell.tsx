@@ -5,6 +5,7 @@ import {
   CreditCard,
   Gift,
   LayoutDashboard,
+  Loader2,
   LogOut,
   Menu,
   MessageSquare,
@@ -15,7 +16,7 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
-import { useState } from 'react';
+import { Suspense, useState } from 'react';
 import { apiClient, unwrapEnvelope } from '@/api/client';
 import { Button } from '@/components/ui/button';
 import { formatCents } from '@/lib/format';
@@ -254,7 +255,15 @@ export function AppShell() {
         </header>
 
         <main className="flex-1 mx-auto w-full max-w-6xl px-4 py-6 sm:px-7 sm:py-8">
-          <Outlet />
+          <Suspense
+            fallback={
+              <div className="flex justify-center py-16">
+                <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
+              </div>
+            }
+          >
+            <Outlet />
+          </Suspense>
         </main>
       </div>
     </div>

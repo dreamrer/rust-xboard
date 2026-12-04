@@ -4,6 +4,8 @@ set -eu
 # Initializes non-superuser database roles on fresh PostgreSQL bootstrap:
 #   - POSTGRES_MIGRATOR_USER (default: xboard_migrator): schema owner for startup migrations only.
 #   - POSTGRES_APP_USER      (default: xboard_app):      least-privilege runtime DML role (no DDL, no superuser).
+# Also enables pgvector when the image ships it: CREATE EXTENSION needs the superuser, which the
+# migrator role is not, so later migrations can use the `vector` type without elevated privileges.
 
 MIGRATOR_USER="${POSTGRES_MIGRATOR_USER:-xboard_migrator}"
 MIGRATOR_PASSWORD="${POSTGRES_MIGRATOR_PASSWORD:-${POSTGRES_PASSWORD}}"
@@ -18,6 +20,9 @@ psql -v ON_ERROR_STOP=1 \
      -v app_user="$APP_USER" \
      -v app_password="$APP_PASSWORD" \
      -v target_db="$POSTGRES_DB" <<'EOSQL'
+SELECT 'CREATE EXTENSION IF NOT EXISTS vector'
+WHERE EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'vector') \gexec
+
 SELECT format(
     'CREATE ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION PASSWORD %L',
     :'migrator_user', :'migrator_password'

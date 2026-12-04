@@ -93,7 +93,7 @@ flowchart TB
     end
 
     subgraph Data["数据与外部服务"]
-        PG[("PostgreSQL 16 / 17 (必选核心)<br/>xboard_migrator 启后即关 · xboard_app 最小权限 DML<br/>v2_async_job · v2_ws_node_outbox · LISTEN/NOTIFY")]
+        PG[("PostgreSQL 16+ / 17 / 18 (必选核心)<br/>xboard_migrator 启后即关 · xboard_app 最小权限 DML<br/>v2_async_job · v2_ws_node_outbox · LISTEN/NOTIFY")]
         Redis[("Redis 7 (可选热切换)<br/>L2 读缓存 · Auth Pub/Sub 失效 · 15s 自动熔断回退")]
         Ext["外部集成<br/>7 种支付网关 · Telegram Bot API · Lettre 连接池 SMTP"]
     end
@@ -223,6 +223,7 @@ openssl rand -hex 32   # -> JWT_SECRET
 > **最小权限数据库隔离**：首次初始化 PostgreSQL 时，[deploy/postgres/01-init-roles.sh](deploy/postgres/01-init-roles.sh) 会自动创建两个非超管角色：
 > - `xboard_migrator`（`MIGRATION_DATABASE_URL`）：仅在启动执行 SQLx 迁移时连接，完成后立即关闭连接池。
 > - `xboard_app`（`DATABASE_URL`）：运行时 API 专用纯 DML 角色（无 DDL/DROP/超管权限）。
+> - 若镜像自带 pgvector（默认镜像已内置），脚本会同时以超管身份启用 `vector` 扩展——`CREATE EXTENSION` 需要超管权限，上述两个角色均不具备。
 
 ### 第 2 步：启动服务
 
@@ -248,6 +249,22 @@ docker compose up -d --build
    ```
 3. 登录管理后台 → **系统设置** → 打开 **「启用 Redis 缓存」** 开关，无需重启即可跨实例热生效。
 
+使用原生 Redis Cluster 时，保持 `REDIS_URL` 为空，并通过 `REDIS_NODES` 配置逗号分隔的初始节点；所有节点使用相同的 ACL 凭据：
+
+```env
+REDIS_URL=
+REDIS_NODES=redis://user:password@redis-1:6379,redis://user:password@redis-2:6379,redis://user:password@redis-3:6379
+REDIS_NAMESPACE=panel-a
+```
+
+集群模式会自动处理节点路由，并按 key slot 拆分 `MGET`、批量 `DEL` 和批量 `SET EX`。Cluster 节点只能使用 DB 0。
+
+管理后台 → **系统设置** 另有 **「使用 Redis Cluster」** 开关：开启时使用 `REDIS_NODES`、关闭时使用 `REDIS_URL`，缓存启用中切换会先测试连接，失败自动回退原模式，无需重启即可跨实例生效。未保存过该开关的存量部署保持原行为：仅配置 `REDIS_NODES` 时默认 Cluster，否则单节点。
+
+Redis 熔断期间的缓存失效标记会同时写入 PostgreSQL `v2_cache_pending_invalidation`，进程重启或其他副本恢复连接时都会按版本重放补偿，避免旧缓存被重新读出。
+
+`REDIS_NAMESPACE` 为缓存键、队列键、锁和鉴权频道设置部署前缀。独占 Redis 可留空；多个面板共享同一 Redis/Cluster 时必须为每个面板设置不同命名空间。
+
 ### 第 3 步：初始化管理员与站点密钥
 
 ```bash
@@ -261,6 +278,40 @@ docker compose exec xboard-rust xboard-cli install \
 - 健康检查：`GET http://<host>:7001/api/v1/health`
 - 用户端入口：`http://<host>:7001/`
 - 管理端入口：`http://<host>:7001/<install 输出的 secure_path>`
+
+### 升级已有部署到 PostgreSQL 18（旧数据卷迁移，可选）
+
+> [!WARNING]
+> PostgreSQL 18 镜像的数据目录从 `/var/lib/postgresql/data` 变更为 `/var/lib/postgresql/<主版本>/docker`，且 **PG 18 无法直接打开 PG 17 及更早版本的集群**。一键脚本检测到旧版数据卷时会自动固定原镜像与挂载路径（写入 `.env` 的 `POSTGRES_IMAGE` / `POSTGRES_DATA_MOUNT`），**不会**自动升级；全新部署则默认使用 PostgreSQL 18 + pgvector。旧部署如需升级，按以下 `pg_dump` 导出 → 重导流程操作：
+
+```bash
+cd /opt/xboard-rust   # 手动部署为仓库目录
+
+# 1) 停止面板写入，导出全量逻辑备份（-Fc 自定义格式，压缩且支持选择性恢复）
+docker compose stop xboard-rust
+docker compose exec -T postgres pg_dump -U postgres -Fc xboard > xboard_pg17.dump
+# 验证备份可读且非空（应列出导出目录/表清单）
+cat xboard_pg17.dump | docker compose exec -T postgres pg_restore --list >/dev/null \
+  && echo "dump OK" && ls -lh xboard_pg17.dump
+
+# 2) 停止容器；确认 .env 中已写入（一键脚本会自动固定，手动部署请自行添加）：
+#    POSTGRES_IMAGE=pgvector/pgvector:pg18
+#    POSTGRES_DATA_MOUNT=/var/lib/postgresql
+docker compose down
+
+# 3) 删除旧版数据卷（回滚手段仅剩第 1 步的 dump，请务必先验证 dump 有效）
+docker volume rm "$(docker volume ls --format '{{.Name}}' | grep -E 'postgres_data$' | head -1)"
+
+# 4) 以 PG 18 + pgvector 全新初始化（角色创建与 vector 扩展由 init 脚本自动完成）
+docker compose up -d postgres && sleep 15
+
+# 5) 恢复数据并启动面板
+docker compose cp xboard_pg17.dump postgres:/tmp/xboard_pg17.dump
+docker compose exec postgres pg_restore -U postgres -d xboard --exit-on-error /tmp/xboard_pg17.dump
+docker compose rm -sf xboard-rust && docker compose up -d
+```
+
+如需回滚到 PG 17：将 `.env` 中 `POSTGRES_IMAGE` / `POSTGRES_DATA_MOUNT` 改回 `postgres:17-alpine` 与 `/var/lib/postgresql/data`，重建数据卷后 `pg_restore` 该 dump 即可。
 
 ### 反向代理注意事项（Nginx / Caddy）
 
@@ -313,6 +364,8 @@ docker compose exec xboard-rust xboard-cli install \
 | `RUN_MIGRATIONS` | 否 | `true` | 是否在启动时自动运行 SQLx 迁移 |
 | `DATABASE_MAX_CONNECTIONS` / `MIN` | 否 | `32` / `4` | PostgreSQL 连接池上下限 |
 | `REDIS_URL` | 否 | 空 | 可选 Redis 读缓存地址；配合后台「启用 Redis 缓存」开关动态生效 |
+| `REDIS_NODES` | 否 | 空 | 逗号分隔的原生 Redis Cluster 初始节点（仅 DB 0）；配合后台「使用 Redis Cluster」开关生效，未保存开关时非空即默认 Cluster |
+| `REDIS_NAMESPACE` | 否 | 空 | 缓存、队列、锁和鉴权频道的部署前缀；共享 Redis 时必须按面板区分 |
 | `JWT_SECRET` | **是** | — | `>= 32` 字节高熵随机签名密钥（启动强校验） |
 | `JWT_TTL_SECONDS` | 否 | `604800` | JWT 有效期（秒，范围 `300..=2592000`） |
 | `TRUSTED_PROXIES` | 否 | 空 | 逗号分隔可信反代 CIDR（空则忽略 `X-Forwarded-For`） |
@@ -352,7 +405,7 @@ rust-xboard/
 │   ├── jobs/            # 10 项定时任务（PG 分布式锁）与优先级隔离持久化异步工作池
 │   └── api/             # Axum HTTP/WS 路由、限流与并发中间件、预压缩 SPA 托管、OpenAPI 导出与 CLI
 ├── migrations/          # SQLx 渐进式迁移（000001 初始化 ~ 000009 队列索引、去重与一致性加固）
-├── deploy/postgres/     # 01-init-roles.sh（最小权限双角色自动初始化脚本）
+├── deploy/postgres/     # 01-init-roles.sh（最小权限双角色初始化 + 自动启用 pgvector）
 ├── rules/               # 编译期嵌入的客户端默认分流规则模板
 ├── web-user/            # React 19 + Vite + Tailwind v4 + TanStack 用户端（8 语言含 RTL）
 ├── web-admin/           # React 19 + Vite + Tailwind v4 + TanStack + Recharts 管理后台
@@ -364,7 +417,7 @@ rust-xboard/
 ├── openapi.json         # 自动导出的 OpenAPI 3.0.3 规范
 ├── install.sh           # VPS 一键安装与全局 `xboard` 快捷运维脚本
 ├── Dockerfile           # 多阶段生产构建（前端构建+gzip 预压缩 + Rust Release + debian-slim）
-├── docker-compose.yml   # 一键编排（默认 postgres + xboard-rust，可选 --profile redis）
+├── docker-compose.yml   # 一键编排（默认 PostgreSQL 18 + pgvector + xboard-rust，可选 --profile redis）
 └── .env.example         # 环境变量配置模板
 ```
 

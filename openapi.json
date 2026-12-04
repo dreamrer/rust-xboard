@@ -12248,13 +12248,24 @@
               "configured",
               "enabled",
               "connected",
+              "cluster",
+              "cluster_configured",
+              "standalone_configured",
               "state",
               "message"
             ],
             "properties": {
+              "cluster": {
+                "type": "boolean",
+                "description": "Whether the runtime connects in native Redis Cluster mode (`redis_cluster_enable`)."
+              },
+              "cluster_configured": {
+                "type": "boolean",
+                "description": "Whether `REDIS_NODES` provides Cluster seed nodes for the admin Cluster switch."
+              },
               "configured": {
                 "type": "boolean",
-                "description": "Whether `REDIS_URL` is configured in the deployment environment."
+                "description": "Whether the currently selected mode has connection info (`REDIS_URL` or `REDIS_NODES`)."
               },
               "connected": {
                 "type": "boolean",
@@ -12272,6 +12283,10 @@
               "message": {
                 "type": "string",
                 "description": "Human-readable status summary displayed in the admin panel."
+              },
+              "standalone_configured": {
+                "type": "boolean",
+                "description": "Whether `REDIS_URL` provides a standalone node for the admin Cluster switch."
               },
               "state": {
                 "type": "string",
@@ -17739,13 +17754,24 @@
           "configured",
           "enabled",
           "connected",
+          "cluster",
+          "cluster_configured",
+          "standalone_configured",
           "state",
           "message"
         ],
         "properties": {
+          "cluster": {
+            "type": "boolean",
+            "description": "Whether the runtime connects in native Redis Cluster mode (`redis_cluster_enable`)."
+          },
+          "cluster_configured": {
+            "type": "boolean",
+            "description": "Whether `REDIS_NODES` provides Cluster seed nodes for the admin Cluster switch."
+          },
           "configured": {
             "type": "boolean",
-            "description": "Whether `REDIS_URL` is configured in the deployment environment."
+            "description": "Whether the currently selected mode has connection info (`REDIS_URL` or `REDIS_NODES`)."
           },
           "connected": {
             "type": "boolean",
@@ -17763,6 +17789,10 @@
           "message": {
             "type": "string",
             "description": "Human-readable status summary displayed in the admin panel."
+          },
+          "standalone_configured": {
+            "type": "boolean",
+            "description": "Whether `REDIS_URL` provides a standalone node for the admin Cluster switch."
           },
           "state": {
             "type": "string",
@@ -18957,6 +18987,11 @@
           "enabled"
         ],
         "properties": {
+          "cluster": {
+            "type": "boolean",
+            "description": "Optional live switch between standalone (`REDIS_URL`) and Cluster (`REDIS_NODES`) modes.",
+            "nullable": true
+          },
           "enabled": {
             "type": "boolean"
           }

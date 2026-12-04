@@ -4283,7 +4283,11 @@ export interface components {
         ApiEnvelope_RedisCacheStatusDto: {
             /** @description Admin-facing runtime status for optional Redis caching (`GET/POST /system/redisCache`). */
             data?: {
-                /** @description Whether `REDIS_URL` is configured in the deployment environment. */
+                /** @description Whether the runtime connects in native Redis Cluster mode (`redis_cluster_enable`). */
+                cluster: boolean;
+                /** @description Whether `REDIS_NODES` provides Cluster seed nodes for the admin Cluster switch. */
+                cluster_configured: boolean;
+                /** @description Whether the currently selected mode has connection info (`REDIS_URL` or `REDIS_NODES`). */
                 configured: boolean;
                 /** @description Whether this instance currently has a healthy active Redis connection. */
                 connected: boolean;
@@ -4293,6 +4297,8 @@ export interface components {
                 last_error?: string | null;
                 /** @description Human-readable status summary displayed in the admin panel. */
                 message: string;
+                /** @description Whether `REDIS_URL` provides a standalone node for the admin Cluster switch. */
+                standalone_configured: boolean;
                 /** @description One of `"disabled"`, `"active"`, or `"fallback"`. */
                 state: string;
             };
@@ -6067,7 +6073,11 @@ export interface components {
         };
         /** @description Admin-facing runtime status for optional Redis caching (`GET/POST /system/redisCache`). */
         RedisCacheStatusDto: {
-            /** @description Whether `REDIS_URL` is configured in the deployment environment. */
+            /** @description Whether the runtime connects in native Redis Cluster mode (`redis_cluster_enable`). */
+            cluster: boolean;
+            /** @description Whether `REDIS_NODES` provides Cluster seed nodes for the admin Cluster switch. */
+            cluster_configured: boolean;
+            /** @description Whether the currently selected mode has connection info (`REDIS_URL` or `REDIS_NODES`). */
             configured: boolean;
             /** @description Whether this instance currently has a healthy active Redis connection. */
             connected: boolean;
@@ -6077,6 +6087,8 @@ export interface components {
             last_error?: string | null;
             /** @description Human-readable status summary displayed in the admin panel. */
             message: string;
+            /** @description Whether `REDIS_URL` provides a standalone node for the admin Cluster switch. */
+            standalone_configured: boolean;
             /** @description One of `"disabled"`, `"active"`, or `"fallback"`. */
             state: string;
         };
@@ -6468,6 +6480,8 @@ export interface components {
         };
         /** @description Request payload for `POST /api/v2/{secure_path}/system/redisCache`. */
         ToggleRedisCacheRequest: {
+            /** @description Optional live switch between standalone (`REDIS_URL`) and Cluster (`REDIS_NODES`) modes. */
+            cluster?: boolean | null;
             enabled: boolean;
         };
         TrafficLogDto: {

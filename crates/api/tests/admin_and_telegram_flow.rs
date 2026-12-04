@@ -3196,6 +3196,51 @@ async fn performance_reliability_batching_and_mail_counting_regressions() {
     assert_eq!(st_disable, StatusCode::OK);
     assert_eq!(body_disable["data"]["state"], "disabled");
     assert_eq!(body_disable["data"]["enabled"], false);
+    assert_eq!(body_disable["data"]["cluster"], false);
+    assert_eq!(body_disable["data"]["cluster_configured"], false);
+
+    // D2) Admin Cluster switch: enabling Cluster caching without REDIS_NODES must be rejected,
+    //     while saving the Cluster preference with caching disabled succeeds and is reported back.
+    let (st_cluster_fail, body_cluster_fail) = send_json(
+        &app,
+        Method::POST,
+        "/api/v2/secret-admin-x9/system/redisCache",
+        Some(&admin_jwt),
+        Some(json!({ "enabled": true, "cluster": true })),
+    )
+    .await;
+    assert_eq!(st_cluster_fail, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        body_cluster_fail["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("REDIS_NODES"),
+        "Cluster enable without REDIS_NODES must explain the missing env var: {body_cluster_fail}"
+    );
+
+    let (st_cluster_off, body_cluster_off) = send_json(
+        &app,
+        Method::POST,
+        "/api/v2/secret-admin-x9/system/redisCache",
+        Some(&admin_jwt),
+        Some(json!({ "enabled": false, "cluster": true })),
+    )
+    .await;
+    assert_eq!(st_cluster_off, StatusCode::OK);
+    assert_eq!(body_cluster_off["data"]["cluster"], true);
+    assert_eq!(body_cluster_off["data"]["state"], "disabled");
+
+    let (st_cluster_status, body_cluster_status) = send_json(
+        &app,
+        Method::GET,
+        "/api/v2/secret-admin-x9/system/redisCache",
+        Some(&admin_jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st_cluster_status, StatusCode::OK);
+    assert_eq!(body_cluster_status["data"]["cluster"], true);
+    assert_eq!(body_cluster_status["data"]["enabled"], false);
 
     // E) Scheduled traffic reset re-checks due state under lock so newly arrived traffic is not wiped
     let now = Utc::now();

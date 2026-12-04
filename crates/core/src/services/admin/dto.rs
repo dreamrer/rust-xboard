@@ -135,6 +135,8 @@ pub struct SystemStatusDto {
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct ToggleRedisCacheRequest {
     pub enabled: bool,
+    /// Optional live switch between standalone (`REDIS_URL`) and Cluster (`REDIS_NODES`) modes.
+    pub cluster: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

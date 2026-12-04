@@ -15,7 +15,51 @@ use crate::redis_pool::RuntimeRedisCache;
 
 pub const SETTINGS_REDIS_KEY: &str = "admin_settings";
 pub const REDIS_CACHE_ENABLE_KEY: &str = "redis_cache_enable";
+pub const REDIS_CLUSTER_ENABLE_KEY: &str = "redis_cluster_enable";
 const DEFAULT_LOCAL_TTL: Duration = Duration::from_secs(10);
+
+fn parse_setting_bool(raw: Option<String>) -> Option<bool> {
+    raw.map(|s| {
+        let t = s.trim().to_ascii_lowercase();
+        matches!(t.as_str(), "1" | "true" | "yes" | "on")
+    })
+}
+
+/// Persisted Redis runtime switches (`redis_cache_enable` + `redis_cluster_enable`).
+#[derive(Debug, Clone, Copy)]
+pub struct RedisRuntimeFlags {
+    pub enabled: bool,
+    pub cluster: bool,
+}
+
+/// Reads both Redis switches directly from PostgreSQL, bypassing L1/L2 caches so every replica
+/// observes toggles immediately. `default_cluster` keeps existing Cluster-only deployments
+/// working when `redis_cluster_enable` has never been saved from the admin panel.
+pub async fn load_redis_flags_from_db(
+    db: &PgPool,
+    default_cluster: bool,
+) -> AppResult<RedisRuntimeFlags> {
+    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT name, value FROM v2_settings WHERE LOWER(name) IN ($1, $2)",
+    )
+    .bind(REDIS_CACHE_ENABLE_KEY)
+    .bind(REDIS_CLUSTER_ENABLE_KEY)
+    .fetch_all(db)
+    .await?;
+    let mut enabled = false;
+    let mut cluster = None;
+    for (name, value) in rows {
+        match name.to_ascii_lowercase().as_str() {
+            REDIS_CACHE_ENABLE_KEY => enabled = parse_setting_bool(value).unwrap_or(false),
+            REDIS_CLUSTER_ENABLE_KEY => cluster = parse_setting_bool(value),
+            _ => {}
+        }
+    }
+    Ok(RedisRuntimeFlags {
+        enabled,
+        cluster: cluster.unwrap_or(default_cluster),
+    })
+}
 
 /// Reads the persisted `redis_cache_enable` flag directly from PostgreSQL (`v2_settings`),
 /// bypassing L1/L2 caches so multi-instance reconcilers observe live switches immediately.

@@ -394,6 +394,7 @@ impl AdminService {
                 "server_ws_enable": self.settings.get_bool("server_ws_enable", true).await?,
                 "server_ws_url": self.settings.get_string("server_ws_url", "").await?,
                 "redis_cache_enable": self.settings.get_bool(crate::settings::REDIS_CACHE_ENABLE_KEY, false).await?,
+                "redis_cluster_enable": self.settings.get_bool(crate::settings::REDIS_CLUSTER_ENABLE_KEY, self.redis.cluster_mode()).await?,
             },
             "email": {
                 "email_host": self.settings.get_opt_string("email_host").await?,
@@ -464,10 +465,11 @@ impl AdminService {
         let mut settings_batch = HashMap::new();
         let mut templates_to_save: Vec<(&'static str, String)> = Vec::new();
         let mut redis_toggle_req: Option<bool> = None;
+        let mut redis_cluster_req: Option<bool> = None;
 
         for (k, v) in payload {
             match k.as_str() {
-                "redis_cache_enable" => {
+                "redis_cache_enable" | "redis_cluster_enable" => {
                     let parsed = match &v {
                         Value::Bool(b) => *b,
                         Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
@@ -477,7 +479,11 @@ impl AdminService {
                         ),
                         _ => false,
                     };
-                    redis_toggle_req = Some(parsed);
+                    if k == "redis_cache_enable" {
+                        redis_toggle_req = Some(parsed);
+                    } else {
+                        redis_cluster_req = Some(parsed);
+                    }
                 }
                 "subscribe_template_singbox" => templates_to_save.push(("singbox", value_as_template_str(&v))),
                 "subscribe_template_clash" => templates_to_save.push(("clash", value_as_template_str(&v))),
@@ -552,7 +558,21 @@ impl AdminService {
         }
 
         if let Some(enable_redis) = redis_toggle_req {
-            self.set_redis_cache_enabled(enable_redis).await?;
+            self.set_redis_cache_enabled(enable_redis, redis_cluster_req)
+                .await?;
+        } else if let Some(cluster) = redis_cluster_req {
+            if self.redis.is_enabled() {
+                // Verify the new mode before persisting it while caching is live.
+                self.set_redis_cache_enabled(true, Some(cluster)).await?;
+            } else {
+                let mut batch = HashMap::new();
+                batch.insert(
+                    crate::settings::REDIS_CLUSTER_ENABLE_KEY.to_string(),
+                    Value::Bool(cluster),
+                );
+                self.settings.save_batch(&batch).await?;
+                self.redis.set_cluster_mode(cluster);
+            }
         }
         for (tpl_name, content) in templates_to_save {
             self.store
@@ -863,32 +883,83 @@ impl AdminService {
             .get_bool(crate::settings::REDIS_CACHE_ENABLE_KEY, false)
             .await
             .unwrap_or(false);
-        if db_enabled != self.redis.is_enabled() {
-            self.redis.sync_from_flag(db_enabled).await;
+        let cluster = self
+            .settings
+            .get_bool(
+                crate::settings::REDIS_CLUSTER_ENABLE_KEY,
+                self.redis.cluster_mode(),
+            )
+            .await
+            .unwrap_or_else(|_| self.redis.cluster_mode());
+        if db_enabled != self.redis.is_enabled() || cluster != self.redis.cluster_mode() {
+            self.redis.sync_from_flags(db_enabled, cluster).await;
         }
         Ok(self.redis.status())
     }
 
-    /// Live-toggles optional Redis caching without restarting (`POST /system/redisCache`).
-    /// When enabling, tests `REDIS_URL` connectivity (`CONNECT + PING`) first; on failure,
-    /// leaves PostgreSQL-only mode untouched and returns a descriptive error.
-    pub async fn set_redis_cache_enabled(&self, enabled: bool) -> AppResult<RedisCacheStatusDto> {
+    /// Live-toggles optional Redis caching and standalone/Cluster mode without restarting.
+    /// Enabling always verifies connectivity first; any failure restores the previous mode and
+    /// leaves PostgreSQL-only mode untouched.
+    pub async fn set_redis_cache_enabled(
+        &self,
+        enabled: bool,
+        cluster: Option<bool>,
+    ) -> AppResult<RedisCacheStatusDto> {
+        let previous_cluster = self.redis.cluster_mode();
+        let target_cluster = cluster.unwrap_or(previous_cluster);
+        if enabled && target_cluster && !self.redis.cluster_configured() {
+            return Err(AppError::validation(
+                "已选择 Redis Cluster，但未配置环境变量 REDIS_NODES，请先在部署配置中设置集群节点",
+            ));
+        }
+        if enabled && !target_cluster && !self.redis.standalone_configured() {
+            return Err(AppError::validation(
+                "已选择单节点模式，但未配置环境变量 REDIS_URL，请先在部署配置中设置单节点地址",
+            ));
+        }
+
         if enabled {
-            let status = self.redis.test_and_enable().await?;
-            let mut batch = HashMap::new();
-            batch.insert(
-                crate::settings::REDIS_CACHE_ENABLE_KEY.to_string(),
-                Value::Bool(true),
-            );
-            self.settings.save_batch(&batch).await?;
-            Ok(status)
+            self.redis.set_cluster_mode(target_cluster);
+            match self.redis.test_and_enable().await {
+                Ok(status) => {
+                    let mut batch = HashMap::new();
+                    batch.insert(
+                        crate::settings::REDIS_CACHE_ENABLE_KEY.to_string(),
+                        Value::Bool(true),
+                    );
+                    if cluster.is_some() {
+                        batch.insert(
+                            crate::settings::REDIS_CLUSTER_ENABLE_KEY.to_string(),
+                            Value::Bool(target_cluster),
+                        );
+                    }
+                    self.settings.save_batch(&batch).await?;
+                    Ok(status)
+                }
+                Err(err) => {
+                    // Roll back the mode switch and reconnect with the previous configuration.
+                    self.redis.set_cluster_mode(previous_cluster);
+                    let still_enabled = self.redis.is_enabled();
+                    self.redis
+                        .sync_from_flags(still_enabled, previous_cluster)
+                        .await;
+                    Err(err)
+                }
+            }
         } else {
             let mut batch = HashMap::new();
             batch.insert(
                 crate::settings::REDIS_CACHE_ENABLE_KEY.to_string(),
                 Value::Bool(false),
             );
+            if cluster.is_some() {
+                batch.insert(
+                    crate::settings::REDIS_CLUSTER_ENABLE_KEY.to_string(),
+                    Value::Bool(target_cluster),
+                );
+            }
             self.settings.save_batch(&batch).await?;
+            self.redis.set_cluster_mode(target_cluster);
             Ok(self.redis.disable())
         }
     }
@@ -2083,9 +2154,16 @@ impl AdminService {
         let scope = Self::resolve_bulk_scope(req)?;
         let banned_ids = self.store.ban_users_by_scope(scope, req).await?;
         if let Some(ref auth) = self.auth {
-            for &uid in &banned_ids {
-                auth.invalidate_user(uid).await;
-            }
+            use futures_util::stream::{self, StreamExt};
+
+            // Invalidate concurrently: bulk bans must not wait for one Pub/Sub publish per user.
+            stream::iter(banned_ids.iter().copied().map(|uid| {
+                let auth = auth.clone();
+                async move { auth.invalidate_user(uid).await }
+            }))
+            .buffer_unordered(16)
+            .collect::<Vec<()>>()
+            .await;
         }
         if !banned_ids.is_empty() {
             self.node_registry.bump_users_cache_epoch();

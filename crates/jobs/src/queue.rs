@@ -21,8 +21,8 @@ use xboard_core::services::telegram::{TelegramService, TelegramWebhookUpdate};
 
 use crate::metrics::JobMetricsRegistry;
 
-pub const REDIS_QUEUE_PENDING_KEY: &str = "xboard:jobs:pending";
-pub const REDIS_QUEUE_PROCESSING_KEY: &str = "xboard:jobs:processing";
+pub const REDIS_QUEUE_PENDING_KEY: &str = "xboard:{jobs}:pending";
+pub const REDIS_QUEUE_PROCESSING_KEY: &str = "xboard:{jobs}:processing";
 
 /// Asynchronous background jobs replacing Laravel Horizon queues (`app/Jobs/*`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -783,6 +783,8 @@ impl JobDispatcher {
     ) -> (Self, JobWorkerPool) {
         let workers = worker_count.max(1);
         let attempts = max_attempts.max(1);
+        let pending_key = redis.key(REDIS_QUEUE_PENDING_KEY);
+        let processing_key = redis.key(REDIS_QUEUE_PROCESSING_KEY);
 
         Self::register_default_queues(&metrics, workers);
 
@@ -791,8 +793,8 @@ impl JobDispatcher {
         let mut recovered = 0usize;
         for _ in 0..1000 {
             let moved: Result<Option<String>, _> = redis::cmd("LMOVE")
-                .arg(REDIS_QUEUE_PROCESSING_KEY)
-                .arg(REDIS_QUEUE_PENDING_KEY)
+                .arg(&processing_key)
+                .arg(&pending_key)
                 .arg("RIGHT")
                 .arg("LEFT")
                 .query_async(&mut recover_conn)
@@ -812,6 +814,8 @@ impl JobDispatcher {
 
         for worker_idx in 0..workers {
             let redis_clone = redis.clone();
+            let pending_key = pending_key.clone();
+            let processing_key = processing_key.clone();
             let deps_clone = deps.clone();
             let metrics_clone = Arc::clone(&metrics);
             let notify_clone = Arc::clone(&notify);
@@ -826,8 +830,8 @@ impl JobDispatcher {
                     }
 
                     let claimed: Result<Option<String>, _> = redis::cmd("LMOVE")
-                        .arg(REDIS_QUEUE_PENDING_KEY)
-                        .arg(REDIS_QUEUE_PROCESSING_KEY)
+                        .arg(&pending_key)
+                        .arg(&processing_key)
                         .arg("RIGHT")
                         .arg("LEFT")
                         .query_async(&mut conn)
@@ -855,7 +859,7 @@ impl JobDispatcher {
                                 }
                             }
                             let _: Result<usize, _> = redis::cmd("LREM")
-                                .arg(REDIS_QUEUE_PROCESSING_KEY)
+                                .arg(&processing_key)
                                 .arg(1_i64)
                                 .arg(&raw_json)
                                 .query_async(&mut conn)
@@ -999,7 +1003,8 @@ impl JobDispatcher {
                     AppError::Internal(anyhow::anyhow!("Failed to serialize AsyncJob: {err}"))
                 })?;
                 let mut conn = redis.connection();
-                let redis_dedup_key = dedup_key.map(|k| format!("xboard:job:dedup:{k}"));
+                let pending_key = redis.key(REDIS_QUEUE_PENDING_KEY);
+                let redis_dedup_key = dedup_key.map(|key| redis.key(&format!("xboard:job:dedup:{key}")));
                 if let Some(ref rkey) = redis_dedup_key {
                     let acquired: Option<String> = redis::cmd("SET")
                         .arg(rkey)
@@ -1019,7 +1024,7 @@ impl JobDispatcher {
                     }
                 }
                 let res: Result<i64, _> = redis::cmd("LPUSH")
-                    .arg(REDIS_QUEUE_PENDING_KEY)
+                    .arg(&pending_key)
                     .arg(&raw)
                     .query_async(&mut conn)
                     .await;

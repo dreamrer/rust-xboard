@@ -218,11 +218,11 @@ export function SettingsPage() {
   });
 
   const toggleRedisCacheMutation = useMutation({
-    mutationFn: async (enabled: boolean) =>
+    mutationFn: async (payload: { enabled: boolean; cluster?: boolean }) =>
       unwrapEnvelope(
         await apiClient.POST('/api/v2/{secure_path}/system/redisCache', {
           params: { path: adminPathParams() },
-          body: { enabled },
+          body: payload,
         }),
       ),
     onSuccess: (status) => {
@@ -280,21 +280,57 @@ export function SettingsPage() {
                 }
               >
                 {toggleRedisCacheMutation.isPending
-                  ? '正在测试 REDIS_URL 连接...'
+                  ? '正在测试 Redis 连接...'
                   : (redisCacheQuery.data?.message ?? '加载状态中...')}
               </span>
             </div>
             <p className="text-xs text-secondary">
               {redisCacheQuery.data?.state === 'fallback' && redisCacheQuery.data.last_error
                 ? `最近错误：${redisCacheQuery.data.last_error}`
-                : '开启前将自动测试部署环境变量 REDIS_URL；若 Redis 临时断开将自动回退 PostgreSQL，恢复后自动重连。'}
+                : `开启前将自动测试部署环境变量 ${redisCacheQuery.data?.cluster ? 'REDIS_NODES' : 'REDIS_URL'}；若 Redis 临时断开将自动回退 PostgreSQL，恢复后自动重连。`}
             </p>
           </div>
         </div>
         <Switch
           checked={Boolean(redisCacheQuery.data?.enabled)}
           disabled={toggleRedisCacheMutation.isPending || redisCacheQuery.isLoading}
-          onCheckedChange={(checked) => toggleRedisCacheMutation.mutate(checked)}
+          onCheckedChange={(checked) => toggleRedisCacheMutation.mutate({ enabled: checked })}
+        />
+      </div>
+
+      {/* Standalone vs Redis Cluster live switch */}
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-border bg-surface px-5 py-4">
+        <div className="flex items-start gap-3">
+          <div className="mt-0.5 rounded-lg bg-brand-soft p-2 text-brand">
+            <Database className="h-4 w-4" />
+          </div>
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-sm font-semibold text-foreground">使用 Redis Cluster</span>
+              <span className="inline-flex items-center rounded-full bg-muted px-2.5 py-0.5 text-xs font-medium text-secondary">
+                {redisCacheQuery.data?.cluster ? 'Cluster 模式' : '单节点模式'}
+              </span>
+            </div>
+            <p className="text-xs text-secondary">
+              {redisCacheQuery.data?.cluster_configured
+                ? '使用 REDIS_NODES 中的集群节点（仅支持 DB 0）；缓存已启用时切换会自动测试连接，失败则回退原模式。'
+                : '未配置 REDIS_NODES，请在部署环境变量中配置逗号分隔的集群节点后再开启。'}
+            </p>
+          </div>
+        </div>
+        <Switch
+          checked={Boolean(redisCacheQuery.data?.cluster)}
+          disabled={
+            toggleRedisCacheMutation.isPending ||
+            redisCacheQuery.isLoading ||
+            !redisCacheQuery.data?.cluster_configured
+          }
+          onCheckedChange={(checked) =>
+            toggleRedisCacheMutation.mutate({
+              enabled: Boolean(redisCacheQuery.data?.enabled),
+              cluster: checked,
+            })
+          }
         />
       </div>
 

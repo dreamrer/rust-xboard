@@ -7,34 +7,58 @@ import {
   useMemo,
   useState,
 } from 'react';
-import arSABackend from '@/locales/backend/ar-SA.json';
 import enUSBackend from '@/locales/backend/en-US.json';
-import esESBackend from '@/locales/backend/es-ES.json';
-import frFRBackend from '@/locales/backend/fr-FR.json';
-import jaJPBackend from '@/locales/backend/ja-JP.json';
-import ruRUBackend from '@/locales/backend/ru-RU.json';
 import zhCNBackend from '@/locales/backend/zh-CN.json';
-import zhTWBackend from '@/locales/backend/zh-TW.json';
 import {
   isRtlLocale,
   LOCALE_LABELS,
+  STATIC_UI_MESSAGES,
   SUPPORTED_LOCALES,
   type SupportedLocale,
-  UI_MESSAGES,
+  UI_MESSAGES_LOADERS,
 } from '@/locales/ui';
 
 const LOCALE_STORAGE_KEY = 'xboard_locale';
 
-const BACKEND_DICTIONARIES: Record<SupportedLocale, Record<string, string>> = {
+/** Backend-driven dictionaries bundled with the entry chunk (default + fallback locales). */
+const STATIC_BACKEND_MESSAGES: Partial<Record<SupportedLocale, Record<string, string>>> = {
   'zh-CN': zhCNBackend,
-  'zh-TW': zhTWBackend,
   'en-US': enUSBackend,
-  'fr-FR': frFRBackend,
-  'ja-JP': jaJPBackend,
-  'ru-RU': ruRUBackend,
-  'es-ES': esESBackend,
-  'ar-SA': arSABackend,
 };
+
+const BACKEND_MESSAGE_LOADERS: Record<
+  SupportedLocale,
+  () => Promise<{ default: Record<string, string> }>
+> = {
+  'zh-CN': () => Promise.resolve({ default: zhCNBackend }),
+  'en-US': () => Promise.resolve({ default: enUSBackend }),
+  'zh-TW': () => import('@/locales/backend/zh-TW.json'),
+  'fr-FR': () => import('@/locales/backend/fr-FR.json'),
+  'ja-JP': () => import('@/locales/backend/ja-JP.json'),
+  'ru-RU': () => import('@/locales/backend/ru-RU.json'),
+  'es-ES': () => import('@/locales/backend/es-ES.json'),
+  'ar-SA': () => import('@/locales/backend/ar-SA.json'),
+};
+
+interface LocaleTables {
+  ui: Record<string, string>;
+  backend: Record<string, string>;
+}
+
+const tableCache = new Map<SupportedLocale, Promise<LocaleTables>>();
+
+function loadLocaleTables(locale: SupportedLocale): Promise<LocaleTables> {
+  const cached = tableCache.get(locale);
+  if (cached) {
+    return cached;
+  }
+  const loaded = Promise.all([
+    UI_MESSAGES_LOADERS[locale](),
+    BACKEND_MESSAGE_LOADERS[locale](),
+  ]).then(([ui, backend]) => ({ ui: ui.MESSAGES, backend: backend.default }));
+  tableCache.set(locale, loaded);
+  return loaded;
+}
 
 function isSupportedLocale(val: string | null): val is SupportedLocale {
   return val !== null && (SUPPORTED_LOCALES as readonly string[]).includes(val);
@@ -73,9 +97,29 @@ export interface I18nContextValue {
 
 const I18nContext = createContext<I18nContextValue | null>(null);
 
+interface LoadedTables {
+  locale: SupportedLocale;
+  tables: LocaleTables;
+}
+
 export function I18nProvider({ children }: { children: ReactNode }) {
   const [locale, setLocaleState] = useState<SupportedLocale>(detectInitialLocale);
+  const [loaded, setLoaded] = useState<LoadedTables | null>(null);
   const dir: 'ltr' | 'rtl' = isRtlLocale(locale) ? 'rtl' : 'ltr';
+
+  // Fetch the selected locale's dictionaries (cached after the first load);
+  // `t` falls back to the static zh-CN / en-US tables until they arrive.
+  useEffect(() => {
+    let active = true;
+    loadLocaleTables(locale).then((tables) => {
+      if (active) {
+        setLoaded({ locale, tables });
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [locale]);
 
   const setLocale = useCallback((next: SupportedLocale) => {
     setLocaleState(next);
@@ -93,13 +137,16 @@ export function I18nProvider({ children }: { children: ReactNode }) {
 
   const t = useCallback(
     (key: string, params?: Record<string, string | number>): string => {
-      const uiTable = UI_MESSAGES[locale];
-      const backendTable = BACKEND_DICTIONARIES[locale];
+      const current = loaded?.locale === locale ? loaded.tables : undefined;
       let template =
-        uiTable[key] ??
-        backendTable[key] ??
-        UI_MESSAGES['en-US'][key] ??
-        enUSBackend[key as keyof typeof enUSBackend] ??
+        current?.ui[key] ??
+        current?.backend[key] ??
+        STATIC_UI_MESSAGES[locale]?.[key] ??
+        STATIC_BACKEND_MESSAGES[locale]?.[key] ??
+        STATIC_UI_MESSAGES['en-US']?.[key] ??
+        STATIC_BACKEND_MESSAGES['en-US']?.[key] ??
+        STATIC_UI_MESSAGES['zh-CN']?.[key] ??
+        STATIC_BACKEND_MESSAGES['zh-CN']?.[key] ??
         key;
 
       if (params) {
@@ -109,7 +156,7 @@ export function I18nProvider({ children }: { children: ReactNode }) {
       }
       return template;
     },
-    [locale],
+    [locale, loaded],
   );
 
   const value = useMemo<I18nContextValue>(

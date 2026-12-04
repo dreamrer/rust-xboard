@@ -2,7 +2,8 @@ import { useMutation, useQuery } from '@tanstack/react-query';
 import { Link, useNavigate } from '@tanstack/react-router';
 import { type FormEvent, useEffect, useState } from 'react';
 import { ApiRequestError, apiClient, unwrapEnvelope } from '@/api/client';
-import { AuthShell } from '@/components/layout/AuthShell';
+import { LoginShell } from '@/components/layout/LoginShell';
+import { ArrowRight, Eye, EyeOff, LockKeyhole, Mail } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/controls';
 import { Input } from '@/components/ui/input';
@@ -19,6 +20,7 @@ export function LoginPage() {
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [magicEmail, setMagicEmail] = useState('');
 
   const guestConfig = useQuery({
@@ -101,8 +103,8 @@ export function LoginPage() {
   };
 
   return (
-    <AuthShell
-      appDescription={guestConfig.data?.app_description}
+    <LoginShell
+      description={guestConfig.data?.app_description}
       logo={guestConfig.data?.logo}
     >
       <div className="mb-7">
@@ -122,7 +124,9 @@ export function LoginPage() {
           <form onSubmit={handlePasswordSubmit} className="space-y-4">
             <div className="space-y-1.5">
               <Label htmlFor="login-email">{t('auth.email')}</Label>
-              <Input
+              <div className="login-field">
+                <Mail aria-hidden="true" />
+                <Input
                 id="login-email"
                 type="email"
                 autoComplete="email"
@@ -131,6 +135,8 @@ export function LoginPage() {
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder={t('auth.emailPlaceholder')}
               />
+
+              </div>
             </div>
 
             <div className="space-y-1.5">
@@ -143,15 +149,21 @@ export function LoginPage() {
                   {t('auth.forgotLink')}
                 </Link>
               </div>
-              <Input
+              <div className="login-field">
+                <LockKeyhole aria-hidden="true" />
+                <Input
                 id="login-password"
-                type="password"
+                type={showPassword ? "text" : "password"}
                 autoComplete="current-password"
                 required
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder={t('auth.passwordPlaceholder')}
               />
+                <button type="button" className="login-reveal" aria-label={t('login.showPassword')} aria-pressed={showPassword} onClick={() => setShowPassword(!showPassword)}>
+                  {showPassword ? <EyeOff /> : <Eye />}
+                </button>
+              </div>
             </div>
 
             <Button
@@ -159,7 +171,7 @@ export function LoginPage() {
               className="w-full"
               disabled={loginMutation.isPending}
             >
-              {t('auth.signInBtn')}
+              {t('auth.signInBtn')} <ArrowRight size={20} aria-hidden="true" />
             </Button>
           </form>
         </TabsContent>
@@ -168,7 +180,9 @@ export function LoginPage() {
           <form onSubmit={handleMagicSubmit} className="space-y-4">
             <div className="space-y-1.5">
               <Label htmlFor="magic-email">{t('auth.email')}</Label>
-              <Input
+              <div className="login-field">
+                <Mail aria-hidden="true" />
+                <Input
                 id="magic-email"
                 type="email"
                 autoComplete="email"
@@ -177,6 +191,8 @@ export function LoginPage() {
                 onChange={(e) => setMagicEmail(e.target.value)}
                 placeholder={t('auth.emailPlaceholder')}
               />
+
+              </div>
             </div>
 
             <Button
@@ -196,6 +212,6 @@ export function LoginPage() {
           {t('auth.goRegister')}
         </Link>
       </div>
-    </AuthShell>
+    </LoginShell>
   );
 }

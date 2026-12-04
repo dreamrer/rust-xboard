@@ -32,6 +32,18 @@ BUILD_FROM_SOURCE=0
 ASSUME_YES=0
 PURGE_DATA=0
 
+# PostgreSQL 17-or-older images keep the cluster at the root of the data volume mounted on
+# /var/lib/postgresql/data; PostgreSQL 18+ images moved it to /var/lib/postgresql/<major>/docker
+# and cannot open the old cluster. Switching an existing legacy install would therefore start an
+# empty panel, so its image and mount path are pinned in .env until a dump/restore upgrade.
+PG_IMAGE_DEFAULT="pgvector/pgvector:pg18"
+PG_DATA_MOUNT_DEFAULT="/var/lib/postgresql"
+PG_IMAGE_LEGACY="postgres:17-alpine"
+PG_DATA_MOUNT_LEGACY="/var/lib/postgresql/data"
+LEGACY_PG_LAYOUT=0
+PG_IMAGE="$PG_IMAGE_DEFAULT"
+PG_DATA_MOUNT="$PG_DATA_MOUNT_DEFAULT"
+
 # Terminal colors
 if [ -t 1 ]; then
   C_RESET='\033[0m'
@@ -244,6 +256,42 @@ upsert_env_var() {
   fi
 }
 
+# Must run before the compose file in INSTALL_DIR is rewritten or the source tree is updated.
+detect_legacy_postgres_layout() {
+  LEGACY_PG_LAYOUT=0
+  if [ -f "${INSTALL_DIR}/docker-compose.yml" ] \
+     && grep -qE -- '- postgres_data:/var/lib/postgresql/data *$' "${INSTALL_DIR}/docker-compose.yml"; then
+    LEGACY_PG_LAYOUT=1
+  fi
+}
+
+resolve_postgres_layout() {
+  PG_IMAGE="$PG_IMAGE_DEFAULT"
+  PG_DATA_MOUNT="$PG_DATA_MOUNT_DEFAULT"
+  if [ "$LEGACY_PG_LAYOUT" -eq 1 ]; then
+    PG_IMAGE="$PG_IMAGE_LEGACY"
+    PG_DATA_MOUNT="$PG_DATA_MOUNT_LEGACY"
+  fi
+}
+
+pin_postgres_layout() {
+  local env_file="$1"
+  resolve_postgres_layout
+  local pinned=0
+  if [ -z "$(read_env_var "POSTGRES_IMAGE" "$env_file")" ]; then
+    upsert_env_var "POSTGRES_IMAGE" "$PG_IMAGE" "$env_file"
+    pinned=1
+  fi
+  if [ -z "$(read_env_var "POSTGRES_DATA_MOUNT" "$env_file")" ]; then
+    upsert_env_var "POSTGRES_DATA_MOUNT" "$PG_DATA_MOUNT" "$env_file"
+    pinned=1
+  fi
+  if [ "$pinned" -eq 1 ] && [ "$LEGACY_PG_LAYOUT" -eq 1 ]; then
+    warn "检测到 PostgreSQL 17 旧版数据卷：已固定原镜像 ${PG_IMAGE_LEGACY} 与挂载路径，现有数据保持不变。"
+    warn "PostgreSQL 18 无法直接打开旧数据目录；如需升级（含 pgvector），请按 README「升级已有部署到 PostgreSQL 18」导出后重新导入。"
+  fi
+}
+
 write_postgres_init_script() {
   mkdir -p "${INSTALL_DIR}/deploy/postgres"
   cat <<'EOSCRIPT' > "${INSTALL_DIR}/deploy/postgres/01-init-roles.sh"
@@ -263,6 +311,9 @@ psql -v ON_ERROR_STOP=1 \
      -v app_user="$APP_USER" \
      -v app_password="$APP_PASSWORD" \
      -v target_db="$POSTGRES_DB" <<'EOSQL'
+SELECT 'CREATE EXTENSION IF NOT EXISTS vector'
+WHERE EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'vector') \gexec
+
 SELECT format(
     'CREATE ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION PASSWORD %L',
     :'migrator_user', :'migrator_password'
@@ -301,7 +352,7 @@ write_compose_file() {
   cat <<'EOCOMPOSE' > "${INSTALL_DIR}/docker-compose.yml"
 services:
   postgres:
-    image: postgres:17-alpine
+    image: ${POSTGRES_IMAGE:-pgvector/pgvector:pg18}
     container_name: xboard-postgres
     restart: unless-stopped
     environment:
@@ -314,7 +365,7 @@ services:
       POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:-${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}}
       TZ: ${TZ:-Asia/Shanghai}
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      - postgres_data:${POSTGRES_DATA_MOUNT:-/var/lib/postgresql}
       - ./deploy/postgres/01-init-roles.sh:/docker-entrypoint-initdb.d/01-init-roles.sh:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_ADMIN_USER:-postgres} -d $${POSTGRES_DB:-xboard}"]
@@ -357,6 +408,8 @@ services:
       DATABASE_MAX_CONNECTIONS: ${DATABASE_MAX_CONNECTIONS:-32}
       DATABASE_MIN_CONNECTIONS: ${DATABASE_MIN_CONNECTIONS:-4}
       REDIS_URL: ${REDIS_URL:-}
+      REDIS_NODES: ${REDIS_NODES:-}
+      REDIS_NAMESPACE: ${REDIS_NAMESPACE:-}
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set to a random >=32-byte secret}
       JWT_TTL_SECONDS: ${JWT_TTL_SECONDS:-604800}
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
@@ -384,6 +437,7 @@ EOCOMPOSE
 
 prepare_install_dir() {
   mkdir -p "${INSTALL_DIR}"
+  detect_legacy_postgres_layout
 
   if [ "$BUILD_FROM_SOURCE" -eq 1 ]; then
     if [ -f "${INSTALL_DIR}/Cargo.toml" ] && [ -d "${INSTALL_DIR}/.git" ]; then
@@ -432,11 +486,12 @@ generate_or_update_env() {
 
   if [ ! -f "$env_file" ]; then
     info "正在生成最小权限数据库密钥与高熵 JWT_SECRET (.env)..."
-    local pg_super_pwd pg_mig_pwd pg_app_pwd jwt_secret
+    local jwt_secret
     pg_super_pwd="$(rand_hex 24)"
     pg_mig_pwd="$(rand_hex 24)"
     pg_app_pwd="$(rand_hex 24)"
     jwt_secret="$(rand_hex 32)"
+    resolve_postgres_layout
 
     umask 077
     cat <<EOF > "$env_file"
@@ -446,6 +501,8 @@ XBOARD_IMAGE=${image_val}
 TZ=Asia/Shanghai
 
 POSTGRES_ADMIN_USER=postgres
+POSTGRES_IMAGE=${PG_IMAGE}
+POSTGRES_DATA_MOUNT=${PG_DATA_MOUNT}
 POSTGRES_PASSWORD=${pg_super_pwd}
 POSTGRES_DB=xboard
 POSTGRES_MIGRATOR_USER=xboard_migrator
@@ -457,6 +514,8 @@ DATABASE_MAX_CONNECTIONS=32
 DATABASE_MIN_CONNECTIONS=4
 
 REDIS_URL=${redis_val}
+REDIS_NODES=
+REDIS_NAMESPACE=
 
 JWT_SECRET=${jwt_secret}
 JWT_TTL_SECONDS=604800
@@ -477,8 +536,16 @@ EOF
     [ -n "$APP_PORT" ] && upsert_env_var "APP_PORT" "$APP_PORT" "$env_file"
     [ -n "$XBOARD_IMAGE_OVERRIDE" ] && upsert_env_var "XBOARD_IMAGE" "$XBOARD_IMAGE_OVERRIDE" "$env_file"
     [ -n "$TRUSTED_PROXIES" ] && upsert_env_var "TRUSTED_PROXIES" "$TRUSTED_PROXIES" "$env_file"
+    pin_postgres_layout "$env_file"
     if [ "$WITH_REDIS" -eq 1 ]; then
-      upsert_env_var "REDIS_URL" "redis://redis:6379/0" "$env_file"
+      local existing_redis_nodes
+      existing_redis_nodes="$(read_env_var "REDIS_NODES" "$env_file")"
+      if [ -n "$existing_redis_nodes" ]; then
+        info "检测到 REDIS_NODES，保留现有 Redis Cluster 配置，不启动内置单节点 Redis。"
+      else
+        upsert_env_var "REDIS_URL" "redis://redis:6379/0" "$env_file"
+        upsert_env_var "REDIS_NODES" "" "$env_file"
+      fi
     fi
     chmod 0600 "$env_file"
   fi
@@ -487,8 +554,12 @@ EOF
 compose_cmd() {
   local env_file="${INSTALL_DIR}/.env"
   local redis_url
+  local redis_nodes
   redis_url="$(read_env_var "REDIS_URL" "$env_file")"
-  if [ -n "$redis_url" ]; then
+  redis_nodes="$(read_env_var "REDIS_NODES" "$env_file")"
+  if [ -n "$redis_nodes" ]; then
+    docker compose --project-directory "${INSTALL_DIR}" -f "${INSTALL_DIR}/docker-compose.yml" "$@"
+  elif [ -n "$redis_url" ]; then
     docker compose --project-directory "${INSTALL_DIR}" -f "${INSTALL_DIR}/docker-compose.yml" --profile redis "$@"
   else
     docker compose --project-directory "${INSTALL_DIR}" -f "${INSTALL_DIR}/docker-compose.yml" "$@"
@@ -627,8 +698,10 @@ cmd_update() {
   port="${port:-7001}"
 
   if [ -f "${INSTALL_DIR}/Dockerfile" ] && [ "$BUILD_FROM_SOURCE" -eq 1 ]; then
+    detect_legacy_postgres_layout
     info "正在拉取最新源码并重新构建镜像..."
     git -C "${INSTALL_DIR}" pull --ff-only
+    pin_postgres_layout "${INSTALL_DIR}/.env"
     compose_cmd up -d --build
   else
     info "正在拉取最新镜像并滚动更新容器..."
@@ -656,13 +729,20 @@ cmd_status() {
 cmd_enable_redis() {
   require_root
   require_installed
-  upsert_env_var "REDIS_URL" "redis://redis:6379/0" "${INSTALL_DIR}/.env"
-  info "正在启动 Redis 7 容器并更新 xboard-rust 环境变量..."
+  local redis_nodes
+  redis_nodes="$(read_env_var "REDIS_NODES" "${INSTALL_DIR}/.env")"
+  if [ -n "$redis_nodes" ]; then
+    info "检测到 REDIS_NODES，保留现有 Redis Cluster 配置，不启动内置单节点 Redis..."
+  else
+    upsert_env_var "REDIS_URL" "redis://redis:6379/0" "${INSTALL_DIR}/.env"
+    upsert_env_var "REDIS_NODES" "" "${INSTALL_DIR}/.env"
+    info "正在切换到内置单节点 Redis 7 并更新 xboard-rust 环境变量..."
+  fi
   compose_cmd up -d
   local port
   port="$(read_env_var "APP_PORT" "${INSTALL_DIR}/.env")"
   wait_for_health "${port:-7001}"
-  ok "Redis 容器已就绪！请前往管理后台「系统设置」打开「启用 Redis 缓存」开关即可无重启热生效。"
+  ok "Redis 配置已生效！请前往管理后台「系统设置」打开「启用 Redis 缓存」开关即可无重启热生效。"
 }
 
 cmd_uninstall() {

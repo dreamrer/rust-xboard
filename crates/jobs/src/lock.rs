@@ -100,7 +100,7 @@ end
 
 impl DistributedLock for RedisDistributedLock {
     fn acquire(&self, key: &str, ttl_secs: u64) -> BoxFuture<'_, AppResult<Option<String>>> {
-        let key_owned = key.to_string();
+        let key_owned = self.redis.key(key);
         let token = Uuid::new_v4().to_string();
         let ttl = ttl_secs.max(1);
         Box::pin(async move {
@@ -122,7 +122,7 @@ impl DistributedLock for RedisDistributedLock {
     }
 
     fn release(&self, key: &str, token: &str) -> BoxFuture<'_, AppResult<()>> {
-        let key_owned = key.to_string();
+        let key_owned = self.redis.key(key);
         let token_owned = token.to_string();
         Box::pin(async move {
             let mut conn = self.redis.connection();

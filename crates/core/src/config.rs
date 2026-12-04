@@ -19,6 +19,8 @@ pub struct EnvConfig {
     /// Optional Redis connection URL. Left `None` by default so small deployments only need PostgreSQL;
     /// when configured, admins can enable Redis caching live from the control panel without restart.
     pub redis_url: Option<String>,
+    pub redis_nodes: Vec<String>,
+    pub redis_namespace: Option<String>,
     pub jwt_secret: String,
     pub jwt_ttl_seconds: u64,
     pub trusted_proxies: Vec<IpCidr>,
@@ -71,6 +73,21 @@ impl EnvConfig {
             .ok()
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
+        let redis_nodes: Vec<String> = env::var("REDIS_NODES")
+            .ok()
+            .map(|v| {
+                v.split(',')
+                    .map(str::trim)
+                    .filter(|node| !node.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        crate::redis_pool::validate_cluster_node_urls(&redis_nodes)?;
+        let redis_namespace = env::var("REDIS_NAMESPACE")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
 
         let jwt_secret = env::var("JWT_SECRET")
             .context("JWT_SECRET environment variable is required for token signing")?;
@@ -142,6 +159,8 @@ impl EnvConfig {
             database_max_connections,
             database_min_connections,
             redis_url,
+            redis_nodes,
+            redis_namespace,
             jwt_secret,
             jwt_ttl_seconds,
             trusted_proxies,

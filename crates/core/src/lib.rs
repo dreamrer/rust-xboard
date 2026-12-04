@@ -44,7 +44,7 @@ use crate::services::ticket::TicketService;
 use crate::services::traffic_reset::TrafficResetService;
 use crate::services::traffic_reset_admin::TrafficResetService as AdminTrafficResetService;
 use crate::services::user::UserCenterService;
-use crate::settings::{SettingService, load_redis_cache_enable_from_db};
+use crate::settings::{SettingService, load_redis_flags_from_db};
 
 /// Shared core application infrastructure & domain service container.
 #[derive(Clone)]
@@ -93,13 +93,21 @@ impl CoreContext {
         }
 
         // PostgreSQL-first startup: Redis is optional and defaults to disabled.
-        // Only connect (best-effort with automatic fallback) when `redis_cache_enable` is enabled in PostgreSQL.
-        let redis = RuntimeRedisCache::new(config.redis_url.clone());
-        match load_redis_cache_enable_from_db(&db).await {
-            Ok(true) => {
-                redis.sync_from_flag(true).await;
+        // Both standalone (`REDIS_URL`) and Cluster (`REDIS_NODES`) configs are kept so admins can
+        // flip the Cluster switch live. Deployments that only set REDIS_NODES stay in Cluster mode
+        // until the admin panel explicitly saves `redis_cluster_enable`.
+        let default_cluster = config.redis_url.is_none() && !config.redis_nodes.is_empty();
+        let redis = RuntimeRedisCache::with_deployment_modes(
+            config.redis_url.clone(),
+            config.redis_nodes.clone(),
+            config.redis_namespace.clone(),
+            default_cluster,
+        );
+        redis.attach_db(db.clone());
+        match load_redis_flags_from_db(&db, default_cluster).await {
+            Ok(flags) => {
+                redis.sync_from_flags(flags.enabled, flags.cluster).await;
             }
-            Ok(false) => {}
             Err(err) => {
                 tracing::warn!(error = %err, "Failed to read redis_cache_enable at startup; defaulting to PostgreSQL-only mode");
             }
@@ -115,8 +123,8 @@ impl CoreContext {
                 interval.tick().await;
                 loop {
                     interval.tick().await;
-                    if let Ok(db_enabled) = load_redis_cache_enable_from_db(&db_sync).await {
-                        redis_sync.sync_from_flag(db_enabled).await;
+                    if let Ok(flags) = load_redis_flags_from_db(&db_sync, default_cluster).await {
+                        redis_sync.sync_from_flags(flags.enabled, flags.cluster).await;
                     }
                 }
             });

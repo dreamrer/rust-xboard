@@ -332,3 +332,12 @@
   - [device.rs](../crates/core/src/services/device.rs)：`v2_user_node_device` 冲突更新增加 60s 心跳防抖阈值（`WHERE last_seen_at < EXCLUDED.last_seen_at - 60s`）并仅失效实际变更用户缓存
   - [traffic_reset_admin.rs](../crates/core/src/services/traffic_reset_admin.rs)：定时重置改为每 100 用户一组单事务（`ORDER BY id ASC FOR UPDATE` + `UNNEST` 批量清零与批量写日志），异常块自动降级单用户隔离
   - [queue.rs](../crates/jobs/src/queue.rs) & [tasks.rs](../crates/jobs/src/tasks.rs)：PG 异步队列空闲轮询改为 500ms→5s 指数退避+抖动、外部通知（`send_email`/`send_telegram`）限额半数 Worker 且核心队列优先领取、失败重试改写 `available_at` 立即释放 Worker；`check:traffic-exceeded` 改为 40s 预算内连续多批 500 用户排空并观测最老积压时长
+---
+
+## 十四、 Redis 缓存补偿可靠性修复与后台 Cluster 热切换
+
+- [x] **失效版本永不复用 ([redis_pool.rs](../crates/core/src/redis_pool.rs))**：改用进程内单调发号器（毫秒 `<< 12` + 序列号，CAS 保证严格递增），pending 项被清理后版本不再回退到 1，旧 `DEL` 请求完成时无法清掉同 key 的新失效标记；新增版本不复用回归测试
+- [x] **待失效项跨重启/副本可补偿**：新增 [20261204000001_cache_pending_invalidation.sql](../migrations/20261204000001_cache_pending_invalidation.sql)（`v2_cache_pending_invalidation`），`del` / `del_many` 在熔断期间也会把标记 `UNNEST` 批量 upsert 进 PostgreSQL（`GREATEST` 防版本回退）；恢复时合并全量日志重放，仅删除 `version <= 已补偿版本` 的行，保留其它副本并发写入的新标记（沿用 `xboard_app` 默认权限，无需额外授权）
+- [x] **恢复补偿分批有界并发**：积压按 256 条/批、4 路并发、每批独立 3s 超时重放，不再因整批过大反复超时；失败批次保留在内存与 PostgreSQL 中等待下一轮补偿
+- [x] **批量封禁并发失效 ([admin/mod.rs](../crates/core/src/services/admin/mod.rs))**：`ban_users` 改为 16 路并发触发鉴权本地缓存失效与 Pub/Sub 发布，不再逐用户串行等待
+- [x] **后台 Redis Cluster 开关**：新增 `redis_cluster_enable` 设置与 `POST /system/redisCache {enabled, cluster}`；`RuntimeRedisCache` 同时持有 `REDIS_URL` 与 `REDIS_NODES` 两套配置，缓存启用中切换会先测试连接、失败自动回退原模式，10s reconciler 让多副本同步生效；仅配置 `REDIS_NODES` 的存量部署默认仍为 Cluster；管理端设置页新增开关与当前模式徽标，并重新导出 `openapi.json` 与双端 SDK
