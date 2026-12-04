@@ -34,6 +34,7 @@ redis = { version = "1.8.3", features = ["tokio-comp", "connection-manager", "cl
 arc-swap = "1.9.5"
 moka = { version = "0.12.16", features = ["future"] }
 bcrypt = "0.19.3"
+aes-gcm = { version = "0.11.1", features = ["zeroize"] }
 argon2 = "0.6.0"
 md-5 = "0.11.0"
 sha2 = "0.11.3"

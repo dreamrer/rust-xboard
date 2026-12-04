@@ -1005,6 +1005,7 @@ mod tests {
                     mail_log_deleted: 8,
                     machine_load_deleted: 20,
                     expired_gift_cards_marked: 3,
+                    ai_sessions_deleted: 0,
                 })
             })
         }

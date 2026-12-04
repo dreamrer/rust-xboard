@@ -25,6 +25,7 @@ use crate::redis_pool::RuntimeRedisCache;
 use crate::services::admin::AdminService;
 use crate::services::admin::store::SystemMetricsProvider;
 use crate::services::admin_ops::AdminOpsService;
+use crate::services::ai::AiService;
 use crate::services::captcha::{CaptchaService, ReqwestCaptchaProvider};
 use crate::services::client::ClientService;
 use crate::services::coupon::CouponService;
@@ -53,6 +54,7 @@ pub struct CoreContext {
     pub db: PgPool,
     pub redis: RuntimeRedisCache,
     pub settings: SettingService,
+    pub ai: AiService,
     pub auth: AuthService,
     pub captcha: CaptchaService,
     pub mail: MailService,
@@ -131,6 +133,12 @@ impl CoreContext {
         }
 
         let settings = SettingService::new(db.clone(), redis.clone());
+        let ai = AiService::new(
+            db.clone(),
+            settings.clone(),
+            config.ai_crypto.clone(),
+            config.ai_max_concurrent_streams,
+        )?;
 
         let jwt = JwtManager::new(&config.jwt_secret, config.jwt_ttl_seconds)?;
         let auth_repo = Arc::new(PgAuthRepository::with_redis(
@@ -226,6 +234,7 @@ impl CoreContext {
             db,
             redis,
             settings,
+            ai,
             auth,
             captcha,
             mail,

@@ -412,6 +412,8 @@ services:
       REDIS_NAMESPACE: ${REDIS_NAMESPACE:-}
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set to a random >=32-byte secret}
       JWT_TTL_SECONDS: ${JWT_TTL_SECONDS:-604800}
+      AI_CONFIG_ENCRYPTION_KEY: ${AI_CONFIG_ENCRYPTION_KEY:-}
+      AI_MAX_CONCURRENT_STREAMS: ${AI_MAX_CONCURRENT_STREAMS:-4}
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
       MAX_CONCURRENT_REQUESTS: ${MAX_CONCURRENT_REQUESTS:-1024}
@@ -485,12 +487,14 @@ generate_or_update_env() {
   fi
 
   if [ ! -f "$env_file" ]; then
-    info "正在生成最小权限数据库密钥与高熵 JWT_SECRET (.env)..."
+    info "正在生成最小权限数据库密钥、高熵 JWT_SECRET 与 AI 配置加密密钥 (.env)..."
     local jwt_secret
+    local ai_config_key
     pg_super_pwd="$(rand_hex 24)"
     pg_mig_pwd="$(rand_hex 24)"
     pg_app_pwd="$(rand_hex 24)"
     jwt_secret="$(rand_hex 32)"
+    ai_config_key="$(rand_hex 32)"
     resolve_postgres_layout
 
     umask 077
@@ -519,6 +523,8 @@ REDIS_NAMESPACE=
 
 JWT_SECRET=${jwt_secret}
 JWT_TTL_SECONDS=604800
+AI_CONFIG_ENCRYPTION_KEY=${ai_config_key}
+AI_MAX_CONCURRENT_STREAMS=4
 
 TRUSTED_PROXIES=${TRUSTED_PROXIES}
 CORS_ALLOWED_ORIGINS=
@@ -533,6 +539,12 @@ EOF
     ok "已生成安全配置文件 ${env_file} (权限 0600)。"
   else
     info "检测到已有 ${env_file}，保留现有数据库与 JWT 密钥..."
+    if ! grep -q '^AI_CONFIG_ENCRYPTION_KEY=' "$env_file"; then
+      upsert_env_var "AI_CONFIG_ENCRYPTION_KEY" "$(rand_hex 32)" "$env_file"
+    fi
+    if ! grep -q '^AI_MAX_CONCURRENT_STREAMS=' "$env_file"; then
+      upsert_env_var "AI_MAX_CONCURRENT_STREAMS" "4" "$env_file"
+    fi
     [ -n "$APP_PORT" ] && upsert_env_var "APP_PORT" "$APP_PORT" "$env_file"
     [ -n "$XBOARD_IMAGE_OVERRIDE" ] && upsert_env_var "XBOARD_IMAGE" "$XBOARD_IMAGE_OVERRIDE" "$env_file"
     [ -n "$TRUSTED_PROXIES" ] && upsert_env_var "TRUSTED_PROXIES" "$TRUSTED_PROXIES" "$env_file"

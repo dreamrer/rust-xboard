@@ -23,6 +23,8 @@ pub struct EnvConfig {
     pub redis_namespace: Option<String>,
     pub jwt_secret: String,
     pub jwt_ttl_seconds: u64,
+    pub ai_crypto: Option<crate::services::ai::AiCrypto>,
+    pub ai_max_concurrent_streams: usize,
     pub trusted_proxies: Vec<IpCidr>,
     pub cors_allowed_origins: Vec<String>,
     pub max_concurrent_requests: usize,
@@ -101,6 +103,18 @@ impl EnvConfig {
             .unwrap_or(604_800) // 7 days default (`C1`)
             .clamp(300, 2_592_000);
 
+        let ai_crypto = env::var("AI_CONFIG_ENCRYPTION_KEY")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .map(|value| crate::services::ai::AiCrypto::new(&value).map_err(|err| anyhow::anyhow!(err)))
+            .transpose()?;
+        let ai_max_concurrent_streams = env::var("AI_MAX_CONCURRENT_STREAMS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(4)
+            .clamp(1, 64);
+
         let trusted_proxies = env::var("TRUSTED_PROXIES")
             .ok()
             .map(|s| parse_trusted_proxy_cidrs(&s))
@@ -163,6 +177,8 @@ impl EnvConfig {
             redis_namespace,
             jwt_secret,
             jwt_ttl_seconds,
+            ai_crypto,
+            ai_max_concurrent_streams,
             trusted_proxies,
             cors_allowed_origins,
             max_concurrent_requests,

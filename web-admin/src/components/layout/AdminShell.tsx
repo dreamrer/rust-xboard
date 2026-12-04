@@ -2,6 +2,7 @@ import { Link, Outlet, useNavigate, useRouterState } from '@tanstack/react-route
 import {
   Activity,
   BookOpen,
+  Bot,
   Cpu,
   CreditCard,
   Gift,
@@ -66,6 +67,7 @@ const NAV_GROUPS: readonly NavGroup[] = [
     items: [
       { to: '/tickets', label: '工单回复台', icon: MessageSquare },
       { to: '/content', label: '公告与知识库', icon: BookOpen },
+      { to: '/ai', label: 'AI 助手配置', icon: Bot },
       { to: '/settings', label: '系统全局设置', icon: Settings },
       { to: '/system', label: '监控与审计日志', icon: Activity },
     ],

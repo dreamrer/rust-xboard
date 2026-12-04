@@ -7,6 +7,7 @@ export const MESSAGES: Record<string, string> = {
     'nav.giftCards': '禮品卡兌換',
     'nav.tickets': '工單中心',
     'nav.knowledge': '使用文檔',
+    'nav.ai': 'AI 助手',
     'nav.profile': '個人設置',
     'nav.logout': '登出帳戶',
     'theme.light': '亮色模式',

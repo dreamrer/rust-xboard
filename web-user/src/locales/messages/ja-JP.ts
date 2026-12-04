@@ -14,6 +14,7 @@ export const MESSAGES: Record<string, string> = {
   'nav.giftCards': 'ギフトカード',
   'nav.tickets': 'サポート',
   'nav.knowledge': '利用ガイド',
+  'nav.ai': 'AI アシスタント',
   'nav.profile': 'アカウント設定',
   'nav.logout': 'ログアウト',
   'theme.light': 'ライトモード',

@@ -1,5 +1,6 @@
 pub mod admin;
 pub mod admin_ops;
+pub mod ai;
 pub mod captcha;
 pub mod client;
 pub mod coupon;

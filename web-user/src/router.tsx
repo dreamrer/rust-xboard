@@ -166,6 +166,12 @@ const knowledgeRoute = createRoute({
   component: lazyRouteComponent(() => import('@/pages/KnowledgePage'), 'KnowledgePage'),
 });
 
+const aiRoute = createRoute({
+  getParentRoute: () => appLayoutRoute,
+  path: '/ai',
+  component: lazyRouteComponent(() => import('@/pages/AiAssistantPage'), 'AiAssistantPage'),
+});
+
 const profileRoute = createRoute({
   getParentRoute: () => appLayoutRoute,
   path: '/profile',
@@ -188,6 +194,7 @@ const routeTree = rootRoute.addChildren([
     ticketsRoute,
     ticketDetailRoute,
     knowledgeRoute,
+    aiRoute,
     profileRoute,
   ]),
 ]);

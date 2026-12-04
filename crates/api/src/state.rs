@@ -6,6 +6,7 @@ use xboard_core::auth::AuthService;
 use xboard_core::error::{AppError, AppResult};
 use xboard_core::security::IpCidr;
 use xboard_core::services::admin::AdminService;
+use xboard_core::services::ai::AiService;
 use xboard_core::services::client::ClientService;
 use xboard_core::services::coupon::CouponService;
 use xboard_core::services::gift_card::GiftCardService;
@@ -39,6 +40,7 @@ pub struct AppState {
     pub ticket: Option<TicketService>,
     pub user_center: Option<UserCenterService>,
     pub admin: Option<AdminService>,
+    pub ai: Option<AiService>,
     pub telegram: Option<TelegramService>,
     pub static_dirs: StaticSpaDirs,
     pub trusted_proxies: Arc<Vec<IpCidr>>,
@@ -66,6 +68,7 @@ impl AppState {
         let ticket = Some(core.tickets.clone());
         let user_center = Some(core.user_center.clone());
         let admin = Some(core.admin.clone());
+        let ai = Some(core.ai.clone());
         let telegram = Some(core.telegram.clone());
         let static_dirs = StaticSpaDirs {
             user_dist: PathBuf::from(&core.config.web_user_dist),
@@ -90,6 +93,7 @@ impl AppState {
             ticket,
             user_center,
             admin,
+            ai,
             telegram,
             static_dirs,
             trusted_proxies,
@@ -123,6 +127,7 @@ impl AppState {
             ticket: None,
             user_center: None,
             admin: None,
+            ai: None,
             telegram: None,
             static_dirs: StaticSpaDirs::default(),
             trusted_proxies: Arc::new(Vec::new()),
@@ -296,6 +301,12 @@ impl AppState {
         self.admin
             .as_ref()
             .ok_or_else(|| AppError::Internal(anyhow::anyhow!("AdminService is not initialized")))
+    }
+
+    pub fn ai_service(&self) -> AppResult<&AiService> {
+        self.ai
+            .as_ref()
+            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("AiService is not initialized")))
     }
 
     pub fn telegram_service(&self) -> AppResult<&TelegramService> {

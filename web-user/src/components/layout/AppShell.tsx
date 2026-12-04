@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query';
 import { Link, Outlet, useNavigate, useRouterState } from '@tanstack/react-router';
 import {
   BookOpen,
+  Bot,
   CreditCard,
   Gift,
   LayoutDashboard,
@@ -82,6 +83,7 @@ export function AppShell() {
     [
       { to: '/tickets', label: t('nav.tickets'), icon: MessageSquare },
       { to: '/knowledge', label: t('nav.knowledge'), icon: BookOpen },
+      { to: '/ai', label: t('nav.ai'), icon: Bot },
       { to: '/profile', label: t('nav.profile'), icon: UserCog },
     ],
   ] as const;

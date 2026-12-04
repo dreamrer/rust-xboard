@@ -103,6 +103,7 @@
   - [x] 邀请返利 (`InviteController`: `save`, `fetch`, `details`)
   - [x] 工单与佣金提现 (`TicketController`: `save`, `reply`, `close`, `fetch`, `withdraw`)
   - [x] 公告、知识库、公共配置与 Telegram (`NoticeController@fetch`, `KnowledgeController@fetch/getCategory`, `CommController@config/getStripePublicKey`, `TelegramController@getBotInfo`)
+  - [x] 通用 AI 助手 (`ai/config`、会话创建/列表/删除、历史消息、UUID 幂等 SSE 流式问答；不含 RAG 或账户工具)
 
 ### 2.6 管理后台接口 (`app/Http/Routes/V2/AdminRoute.php` — `/api/v2/{secure_path}/*`)
 - [x] `config/*` (`V2\Admin\ConfigController`：系统设置读写、模板列表、Telegram Webhook 设置、测试发信)
@@ -123,7 +124,8 @@
 - [x] `payment/*` (`V2\Admin\PaymentController`：`fetch`, `getPaymentMethods`, `getPaymentForm`, `save`, `drop`, `show`, `sort`)
 - [x] `system/*` (`V2\Admin\SystemController`：系统状态、队列负载指标、失败任务查看、管理员审计日志 `getAuditLog`)
 - [x] `theme/*` & `plugin/*` (`ThemeController` / `PluginController`：适配为内置驱动配置与主题参数管理)
-- [x] `traffic-reset/*` (`V2\Admin\TrafficResetController`：`logs`, `stats`, `user/{userId}/history`, `reset-user`)
+- [x] `ai/*`（OpenAI 兼容供应商预设、自定义模型/Base URL、AES-GCM write-only Key、真实连接测试、默认配置、总开关、PostgreSQL 配额与保留期）
+  - [x] `traffic-reset/*` (`V2\Admin\TrafficResetController`：`logs`, `stats`, `user/{userId}/history`, `reset-user`)
 
 ---
 

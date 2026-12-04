@@ -273,6 +273,102 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/user/ai/config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["ai_config"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/user/ai/message/fetch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["ai_message_fetch"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/user/ai/message/send": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["ai_message_send"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/user/ai/session/create": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["ai_session_create"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/user/ai/session/delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["ai_session_delete"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/user/ai/session/fetch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["ai_session_fetch"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/user/changePassword": {
         parameters: {
             query?: never;
@@ -964,6 +1060,118 @@ export interface paths {
         put?: never;
         /** `POST /api/v1/user/update` — Update expiration and traffic reminder preferences. */
         post: operations["user_update"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/{secure_path}/ai/provider/clearKey": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["ai_provider_clear_key"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/{secure_path}/ai/provider/delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["ai_provider_delete"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/{secure_path}/ai/provider/fetch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["ai_provider_fetch"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/{secure_path}/ai/provider/save": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["ai_provider_save"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/{secure_path}/ai/provider/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["ai_provider_test"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/{secure_path}/ai/settings/fetch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["ai_settings_fetch"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/{secure_path}/ai/settings/save": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["ai_settings_save"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3493,6 +3701,179 @@ export interface components {
             /** Format: int64 */
             u?: number | null;
         };
+        AiMessageDto: {
+            /** Format: int64 */
+            completion_tokens?: number | null;
+            content: string;
+            context_truncated: boolean;
+            /** Format: int64 */
+            created_at: number;
+            error_code?: string | null;
+            /** Format: int64 */
+            id: number;
+            model?: string | null;
+            /** Format: int64 */
+            prompt_tokens?: number | null;
+            /** Format: int64 */
+            reply_to_message_id?: number | null;
+            role: string;
+            /** Format: uuid */
+            session_id: string;
+            status: string;
+            usage_estimated: boolean;
+        };
+        AiProviderDto: {
+            allow_private_base_url: boolean;
+            base_url: string;
+            /** Format: int32 */
+            context_window: number;
+            /** Format: int64 */
+            created_at: number;
+            driver: string;
+            enabled: boolean;
+            has_key: boolean;
+            /** Format: int64 */
+            id: number;
+            is_default: boolean;
+            /** Format: int32 */
+            max_output_tokens: number;
+            max_tokens_field: string;
+            model: string;
+            name: string;
+            stream_usage: boolean;
+            /** Format: int32 */
+            timeout_secs: number;
+            /** Format: int64 */
+            updated_at: number;
+        };
+        AiProviderIdRequest: {
+            /** Format: int64 */
+            id: number;
+        };
+        AiProviderSaveRequest: {
+            /** @default false */
+            allow_private_base_url: boolean;
+            /** @default null */
+            api_key: string | null;
+            /** @default  */
+            base_url: string;
+            /**
+             * Format: int32
+             * @default 32768
+             */
+            context_window: number;
+            /** @default openai_compatible */
+            driver: string;
+            /** @default true */
+            enabled: boolean;
+            /**
+             * Format: int64
+             * @default null
+             */
+            id: number | null;
+            /** @default false */
+            is_default: boolean;
+            /**
+             * Format: int32
+             * @default 2048
+             */
+            max_output_tokens: number;
+            /** @default max_tokens */
+            max_tokens_field: string;
+            /** @default  */
+            model: string;
+            /** @default Custom */
+            name: string;
+            /** @default true */
+            stream_usage: boolean;
+            /**
+             * Format: int32
+             * @default 120
+             */
+            timeout_secs: number;
+        };
+        AiProviderTestResult: {
+            /** Format: int64 */
+            latency_ms: number;
+            model: string;
+        };
+        AiPublicConfig: {
+            /** Format: int32 */
+            context_window?: number | null;
+            /** Format: int64 */
+            daily_token_quota: number;
+            enabled: boolean;
+            model?: string | null;
+            /** Format: int64 */
+            remaining_tokens: number;
+            /** Format: int64 */
+            used_tokens: number;
+        };
+        AiSendRequest: {
+            /** Format: uuid */
+            client_request_id: string;
+            content: string;
+            /** Format: uuid */
+            session_id: string;
+        };
+        AiSessionCreateRequest: {
+            title?: string | null;
+        };
+        AiSessionDeleteRequest: {
+            /** Format: uuid */
+            session_id: string;
+        };
+        AiSessionDto: {
+            /** Format: int64 */
+            created_at: number;
+            /** Format: uuid */
+            id: string;
+            /** Format: int64 */
+            last_message_at: number;
+            model: string;
+            provider_name: string;
+            status: string;
+            title: string;
+        };
+        AiSettings: {
+            enabled: boolean;
+            /** Format: int64 */
+            global_daily_token_quota: number;
+            /** Format: int32 */
+            retention_days: number;
+            /** Format: int64 */
+            user_daily_token_quota: number;
+            /** Format: int32 */
+            user_rate_per_minute: number;
+        };
+        AiStreamEvent: {
+            content: string;
+            /** Format: int64 */
+            message_id: number;
+            /** @enum {string} */
+            type: "delta";
+        } | {
+            context_truncated: boolean;
+            /** Format: int64 */
+            message_id: number;
+            /** @enum {string} */
+            type: "done";
+            usage: components["schemas"]["AiUsage"];
+            usage_estimated: boolean;
+        } | {
+            code: string;
+            message: string;
+            /** Format: int64 */
+            message_id?: number | null;
+            /** @enum {string} */
+            type: "error";
+        };
+        AiUsage: {
+            /** Format: int64 */
+            completion_tokens: number;
+            /** Format: int64 */
+            prompt_tokens: number;
+        };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_AdminOrderDetailDto: {
             data?: components["schemas"]["AdminOrderItemDto"] & {
@@ -3577,6 +3958,100 @@ export interface components {
                 updated_at: string;
                 /** Format: uuid */
                 uuid: string;
+            };
+            error?: unknown;
+            message: string;
+            status: string;
+        };
+        /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
+        ApiEnvelope_AiProviderDto: {
+            data?: {
+                allow_private_base_url: boolean;
+                base_url: string;
+                /** Format: int32 */
+                context_window: number;
+                /** Format: int64 */
+                created_at: number;
+                driver: string;
+                enabled: boolean;
+                has_key: boolean;
+                /** Format: int64 */
+                id: number;
+                is_default: boolean;
+                /** Format: int32 */
+                max_output_tokens: number;
+                max_tokens_field: string;
+                model: string;
+                name: string;
+                stream_usage: boolean;
+                /** Format: int32 */
+                timeout_secs: number;
+                /** Format: int64 */
+                updated_at: number;
+            };
+            error?: unknown;
+            message: string;
+            status: string;
+        };
+        /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
+        ApiEnvelope_AiProviderTestResult: {
+            data?: {
+                /** Format: int64 */
+                latency_ms: number;
+                model: string;
+            };
+            error?: unknown;
+            message: string;
+            status: string;
+        };
+        /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
+        ApiEnvelope_AiPublicConfig: {
+            data?: {
+                /** Format: int32 */
+                context_window?: number | null;
+                /** Format: int64 */
+                daily_token_quota: number;
+                enabled: boolean;
+                model?: string | null;
+                /** Format: int64 */
+                remaining_tokens: number;
+                /** Format: int64 */
+                used_tokens: number;
+            };
+            error?: unknown;
+            message: string;
+            status: string;
+        };
+        /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
+        ApiEnvelope_AiSessionDto: {
+            data?: {
+                /** Format: int64 */
+                created_at: number;
+                /** Format: uuid */
+                id: string;
+                /** Format: int64 */
+                last_message_at: number;
+                model: string;
+                provider_name: string;
+                status: string;
+                title: string;
+            };
+            error?: unknown;
+            message: string;
+            status: string;
+        };
+        /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
+        ApiEnvelope_AiSettings: {
+            data?: {
+                enabled: boolean;
+                /** Format: int64 */
+                global_daily_token_quota: number;
+                /** Format: int32 */
+                retention_days: number;
+                /** Format: int64 */
+                user_daily_token_quota: number;
+                /** Format: int32 */
+                user_rate_per_minute: number;
             };
             error?: unknown;
             message: string;
@@ -4776,6 +5251,81 @@ export interface components {
                 u: number;
                 /** Format: date-time */
                 updated_at: string;
+            }[];
+            error?: unknown;
+            message: string;
+            status: string;
+        };
+        /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
+        ApiEnvelope_Vec_AiMessageDto: {
+            data?: {
+                /** Format: int64 */
+                completion_tokens?: number | null;
+                content: string;
+                context_truncated: boolean;
+                /** Format: int64 */
+                created_at: number;
+                error_code?: string | null;
+                /** Format: int64 */
+                id: number;
+                model?: string | null;
+                /** Format: int64 */
+                prompt_tokens?: number | null;
+                /** Format: int64 */
+                reply_to_message_id?: number | null;
+                role: string;
+                /** Format: uuid */
+                session_id: string;
+                status: string;
+                usage_estimated: boolean;
+            }[];
+            error?: unknown;
+            message: string;
+            status: string;
+        };
+        /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
+        ApiEnvelope_Vec_AiProviderDto: {
+            data?: {
+                allow_private_base_url: boolean;
+                base_url: string;
+                /** Format: int32 */
+                context_window: number;
+                /** Format: int64 */
+                created_at: number;
+                driver: string;
+                enabled: boolean;
+                has_key: boolean;
+                /** Format: int64 */
+                id: number;
+                is_default: boolean;
+                /** Format: int32 */
+                max_output_tokens: number;
+                max_tokens_field: string;
+                model: string;
+                name: string;
+                stream_usage: boolean;
+                /** Format: int32 */
+                timeout_secs: number;
+                /** Format: int64 */
+                updated_at: number;
+            }[];
+            error?: unknown;
+            message: string;
+            status: string;
+        };
+        /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
+        ApiEnvelope_Vec_AiSessionDto: {
+            data?: {
+                /** Format: int64 */
+                created_at: number;
+                /** Format: uuid */
+                id: string;
+                /** Format: int64 */
+                last_message_at: number;
+                model: string;
+                provider_name: string;
+                status: string;
+                title: string;
             }[];
             error?: unknown;
             message: string;
@@ -7292,6 +7842,148 @@ export interface operations {
             };
         };
     };
+    ai_config: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description AI availability and current daily quota */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_AiPublicConfig"];
+                };
+            };
+        };
+    };
+    ai_message_fetch: {
+        parameters: {
+            query: {
+                /** @description Owned AI session ID */
+                session_id: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description AI session messages */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_Vec_AiMessageDto"];
+                };
+            };
+        };
+    };
+    ai_message_send: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AiSendRequest"];
+            };
+        };
+        responses: {
+            /** @description Server-sent events: delta, done, error */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": components["schemas"]["AiStreamEvent"];
+                };
+            };
+            /** @description AI rate, concurrency, or token quota exceeded */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    ai_session_create: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AiSessionCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description AI session created */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_AiSessionDto"];
+                };
+            };
+        };
+    };
+    ai_session_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AiSessionDeleteRequest"];
+            };
+        };
+        responses: {
+            /** @description AI session deleted */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_bool"];
+                };
+            };
+        };
+    };
+    ai_session_fetch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current user's AI sessions */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_Vec_AiSessionDto"];
+                };
+            };
+        };
+    };
     user_change_password: {
         parameters: {
             query?: never;
@@ -8308,6 +9000,187 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_bool"];
+                };
+            };
+        };
+    };
+    ai_provider_clear_key: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Dynamic admin secure path */
+                secure_path: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AiProviderIdRequest"];
+            };
+        };
+        responses: {
+            /** @description AI provider key cleared */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_AiProviderDto"];
+                };
+            };
+        };
+    };
+    ai_provider_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Dynamic admin secure path */
+                secure_path: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AiProviderIdRequest"];
+            };
+        };
+        responses: {
+            /** @description Non-default AI provider deleted */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_bool"];
+                };
+            };
+        };
+    };
+    ai_provider_fetch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Dynamic admin secure path */
+                secure_path: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Sanitized AI provider configurations */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_Vec_AiProviderDto"];
+                };
+            };
+        };
+    };
+    ai_provider_save: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Dynamic admin secure path */
+                secure_path: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AiProviderSaveRequest"];
+            };
+        };
+        responses: {
+            /** @description AI provider saved with write-only key */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_AiProviderDto"];
+                };
+            };
+        };
+    };
+    ai_provider_test: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Dynamic admin secure path */
+                secure_path: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AiProviderSaveRequest"];
+            };
+        };
+        responses: {
+            /** @description AI provider test succeeded */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_AiProviderTestResult"];
+                };
+            };
+        };
+    };
+    ai_settings_fetch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Dynamic admin secure path */
+                secure_path: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description AI availability, quotas and retention */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_AiSettings"];
+                };
+            };
+        };
+    };
+    ai_settings_save: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Dynamic admin secure path */
+                secure_path: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AiSettings"];
+            };
+        };
+        responses: {
+            /** @description AI settings saved */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_AiSettings"];
                 };
             };
         };

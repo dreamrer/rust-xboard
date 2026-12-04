@@ -7,6 +7,7 @@ export const MESSAGES: Record<string, string> = {
     'nav.giftCards': 'Промокоды',
     'nav.tickets': 'Поддержка',
     'nav.knowledge': 'База знаний',
+    'nav.ai': 'AI-ассистент',
     'nav.profile': 'Профиль',
     'nav.logout': 'Выйти',
     'theme.light': 'Светлая тема',

@@ -199,6 +199,7 @@ pub enum AppError {
    - 统一抽象 `config_form()`（向管理后台返回动态配置表单 Schema）、`create_payment(order, config)`（生成扫码链接/收银台 URL/Stripe Intent）、`verify_notify(headers, query, body, config)`（验签并解析回调单号与金额）。
    - 内置实现全部核心渠道：`Epay`、`AlipayF2f`、`Stripe`、`Btcpay`、`Coinbase`、`CoinPayments`、`Mgate`。
 2. **Telegram Bot 模块**：内聚为 `crates/core/src/telegram/` 标准服务与 `/api/v1/guest/telegram/webhook` 处理器，支持绑定账号、查询流量、最新订阅链接与工单/订单管理员推送。
+3. **通用 AI 助手**：内聚为 `crates/core/src/services/ai/`，首版仅支持 OpenAI 兼容 Chat Completions；供应商 Key 使用 AES-256-GCM 加密，用户会话通过 Axum SSE 流式返回。上下文按模型声明上限（最高 1M）裁剪并预留输出，PostgreSQL 负责请求幂等、用户/全站 Token 预占与结算；不引入 RAG、独立 AI 服务或账户工具。
 
 ---
 

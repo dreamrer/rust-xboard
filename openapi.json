@@ -663,6 +663,171 @@
         }
       }
     },
+    "/api/v1/user/ai/config": {
+      "get": {
+        "tags": [
+          "AiAssistant"
+        ],
+        "operationId": "ai_config",
+        "responses": {
+          "200": {
+            "description": "AI availability and current daily quota",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_AiPublicConfig"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/user/ai/message/fetch": {
+      "get": {
+        "tags": [
+          "AiAssistant"
+        ],
+        "operationId": "ai_message_fetch",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "query",
+            "description": "Owned AI session ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "AI session messages",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_Vec_AiMessageDto"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/user/ai/message/send": {
+      "post": {
+        "tags": [
+          "AiAssistant"
+        ],
+        "operationId": "ai_message_send",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AiSendRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Server-sent events: delta, done, error",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/AiStreamEvent"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "AI rate, concurrency, or token quota exceeded"
+          }
+        }
+      }
+    },
+    "/api/v1/user/ai/session/create": {
+      "post": {
+        "tags": [
+          "AiAssistant"
+        ],
+        "operationId": "ai_session_create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AiSessionCreateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "AI session created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_AiSessionDto"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/user/ai/session/delete": {
+      "post": {
+        "tags": [
+          "AiAssistant"
+        ],
+        "operationId": "ai_session_delete",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AiSessionDeleteRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "AI session deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_bool"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/user/ai/session/fetch": {
+      "get": {
+        "tags": [
+          "AiAssistant"
+        ],
+        "operationId": "ai_session_fetch",
+        "responses": {
+          "200": {
+            "description": "Current user's AI sessions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_Vec_AiSessionDto"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/user/changePassword": {
       "post": {
         "tags": [
@@ -1880,6 +2045,308 @@
             }
           }
         }
+      }
+    },
+    "/api/v2/{secure_path}/ai/provider/clearKey": {
+      "post": {
+        "tags": [
+          "AdminAi"
+        ],
+        "operationId": "ai_provider_clear_key",
+        "parameters": [
+          {
+            "name": "secure_path",
+            "in": "path",
+            "description": "Dynamic admin secure path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AiProviderIdRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "AI provider key cleared",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_AiProviderDto"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/api/v2/{secure_path}/ai/provider/delete": {
+      "post": {
+        "tags": [
+          "AdminAi"
+        ],
+        "operationId": "ai_provider_delete",
+        "parameters": [
+          {
+            "name": "secure_path",
+            "in": "path",
+            "description": "Dynamic admin secure path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AiProviderIdRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Non-default AI provider deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_bool"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/api/v2/{secure_path}/ai/provider/fetch": {
+      "get": {
+        "tags": [
+          "AdminAi"
+        ],
+        "operationId": "ai_provider_fetch",
+        "parameters": [
+          {
+            "name": "secure_path",
+            "in": "path",
+            "description": "Dynamic admin secure path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Sanitized AI provider configurations",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_Vec_AiProviderDto"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/api/v2/{secure_path}/ai/provider/save": {
+      "post": {
+        "tags": [
+          "AdminAi"
+        ],
+        "operationId": "ai_provider_save",
+        "parameters": [
+          {
+            "name": "secure_path",
+            "in": "path",
+            "description": "Dynamic admin secure path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AiProviderSaveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "AI provider saved with write-only key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_AiProviderDto"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/api/v2/{secure_path}/ai/provider/test": {
+      "post": {
+        "tags": [
+          "AdminAi"
+        ],
+        "operationId": "ai_provider_test",
+        "parameters": [
+          {
+            "name": "secure_path",
+            "in": "path",
+            "description": "Dynamic admin secure path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AiProviderSaveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "AI provider test succeeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_AiProviderTestResult"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/api/v2/{secure_path}/ai/settings/fetch": {
+      "get": {
+        "tags": [
+          "AdminAi"
+        ],
+        "operationId": "ai_settings_fetch",
+        "parameters": [
+          {
+            "name": "secure_path",
+            "in": "path",
+            "description": "Dynamic admin secure path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "AI availability, quotas and retention",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_AiSettings"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/api/v2/{secure_path}/ai/settings/save": {
+      "post": {
+        "tags": [
+          "AdminAi"
+        ],
+        "operationId": "ai_settings_save",
+        "parameters": [
+          {
+            "name": "secure_path",
+            "in": "path",
+            "description": "Dynamic admin secure path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AiSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "AI settings saved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_AiSettings"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v2/{secure_path}/config/fetch": {
@@ -9857,6 +10324,492 @@
           }
         }
       },
+      "AiMessageDto": {
+        "type": "object",
+        "required": [
+          "id",
+          "session_id",
+          "role",
+          "content",
+          "status",
+          "usage_estimated",
+          "context_truncated",
+          "created_at"
+        ],
+        "properties": {
+          "completion_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true
+          },
+          "content": {
+            "type": "string"
+          },
+          "context_truncated": {
+            "type": "boolean"
+          },
+          "created_at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "error_code": {
+            "type": "string",
+            "nullable": true
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "model": {
+            "type": "string",
+            "nullable": true
+          },
+          "prompt_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true
+          },
+          "reply_to_message_id": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true
+          },
+          "role": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "status": {
+            "type": "string"
+          },
+          "usage_estimated": {
+            "type": "boolean"
+          }
+        }
+      },
+      "AiProviderDto": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "driver",
+          "base_url",
+          "model",
+          "has_key",
+          "context_window",
+          "max_output_tokens",
+          "max_tokens_field",
+          "stream_usage",
+          "timeout_secs",
+          "allow_private_base_url",
+          "enabled",
+          "is_default",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "allow_private_base_url": {
+            "type": "boolean"
+          },
+          "base_url": {
+            "type": "string"
+          },
+          "context_window": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "created_at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "driver": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "has_key": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "is_default": {
+            "type": "boolean"
+          },
+          "max_output_tokens": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "max_tokens_field": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "stream_usage": {
+            "type": "boolean"
+          },
+          "timeout_secs": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "updated_at": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "AiProviderIdRequest": {
+        "type": "object",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "AiProviderSaveRequest": {
+        "type": "object",
+        "properties": {
+          "allow_private_base_url": {
+            "type": "boolean",
+            "default": false
+          },
+          "api_key": {
+            "type": "string",
+            "default": null,
+            "nullable": true
+          },
+          "base_url": {
+            "type": "string",
+            "default": ""
+          },
+          "context_window": {
+            "type": "integer",
+            "format": "int32",
+            "default": 32768
+          },
+          "driver": {
+            "type": "string",
+            "default": "openai_compatible"
+          },
+          "enabled": {
+            "type": "boolean",
+            "default": true
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "default": null,
+            "nullable": true
+          },
+          "is_default": {
+            "type": "boolean",
+            "default": false
+          },
+          "max_output_tokens": {
+            "type": "integer",
+            "format": "int32",
+            "default": 2048
+          },
+          "max_tokens_field": {
+            "type": "string",
+            "default": "max_tokens"
+          },
+          "model": {
+            "type": "string",
+            "default": ""
+          },
+          "name": {
+            "type": "string",
+            "default": "Custom"
+          },
+          "stream_usage": {
+            "type": "boolean",
+            "default": true
+          },
+          "timeout_secs": {
+            "type": "integer",
+            "format": "int32",
+            "default": 120
+          }
+        }
+      },
+      "AiProviderTestResult": {
+        "type": "object",
+        "required": [
+          "model",
+          "latency_ms"
+        ],
+        "properties": {
+          "latency_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "model": {
+            "type": "string"
+          }
+        }
+      },
+      "AiPublicConfig": {
+        "type": "object",
+        "required": [
+          "enabled",
+          "daily_token_quota",
+          "used_tokens",
+          "remaining_tokens"
+        ],
+        "properties": {
+          "context_window": {
+            "type": "integer",
+            "format": "int32",
+            "nullable": true
+          },
+          "daily_token_quota": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "model": {
+            "type": "string",
+            "nullable": true
+          },
+          "remaining_tokens": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "used_tokens": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "AiSendRequest": {
+        "type": "object",
+        "required": [
+          "session_id",
+          "content",
+          "client_request_id"
+        ],
+        "properties": {
+          "client_request_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "content": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "AiSessionCreateRequest": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string",
+            "nullable": true
+          }
+        }
+      },
+      "AiSessionDeleteRequest": {
+        "type": "object",
+        "required": [
+          "session_id"
+        ],
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "AiSessionDto": {
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "provider_name",
+          "model",
+          "status",
+          "created_at",
+          "last_message_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "last_message_at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "model": {
+            "type": "string"
+          },
+          "provider_name": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
+      "AiSettings": {
+        "type": "object",
+        "required": [
+          "enabled",
+          "user_daily_token_quota",
+          "global_daily_token_quota",
+          "user_rate_per_minute",
+          "retention_days"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "global_daily_token_quota": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "retention_days": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "user_daily_token_quota": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "user_rate_per_minute": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
+      "AiStreamEvent": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "message_id",
+              "content",
+              "type"
+            ],
+            "properties": {
+              "content": {
+                "type": "string"
+              },
+              "message_id": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "delta"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "message_id",
+              "usage",
+              "usage_estimated",
+              "context_truncated",
+              "type"
+            ],
+            "properties": {
+              "context_truncated": {
+                "type": "boolean"
+              },
+              "message_id": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "done"
+                ]
+              },
+              "usage": {
+                "$ref": "#/components/schemas/AiUsage"
+              },
+              "usage_estimated": {
+                "type": "boolean"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "code",
+              "message",
+              "type"
+            ],
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "message_id": {
+                "type": "integer",
+                "format": "int64",
+                "nullable": true
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "error"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "AiUsage": {
+        "type": "object",
+        "required": [
+          "prompt_tokens",
+          "completion_tokens"
+        ],
+        "properties": {
+          "completion_tokens": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "prompt_tokens": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
       "ApiEnvelope_AdminOrderDetailDto": {
         "type": "object",
         "description": "Standard JSON response envelope aligned with legacy `App\\Helpers\\ApiResponse`.",
@@ -10109,6 +11062,289 @@
               "uuid": {
                 "type": "string",
                 "format": "uuid"
+              }
+            }
+          },
+          "error": {},
+          "message": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "ApiEnvelope_AiProviderDto": {
+        "type": "object",
+        "description": "Standard JSON response envelope aligned with legacy `App\\Helpers\\ApiResponse`.",
+        "required": [
+          "status",
+          "message"
+        ],
+        "properties": {
+          "data": {
+            "type": "object",
+            "required": [
+              "id",
+              "name",
+              "driver",
+              "base_url",
+              "model",
+              "has_key",
+              "context_window",
+              "max_output_tokens",
+              "max_tokens_field",
+              "stream_usage",
+              "timeout_secs",
+              "allow_private_base_url",
+              "enabled",
+              "is_default",
+              "created_at",
+              "updated_at"
+            ],
+            "properties": {
+              "allow_private_base_url": {
+                "type": "boolean"
+              },
+              "base_url": {
+                "type": "string"
+              },
+              "context_window": {
+                "type": "integer",
+                "format": "int32"
+              },
+              "created_at": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "driver": {
+                "type": "string"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "has_key": {
+                "type": "boolean"
+              },
+              "id": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "is_default": {
+                "type": "boolean"
+              },
+              "max_output_tokens": {
+                "type": "integer",
+                "format": "int32"
+              },
+              "max_tokens_field": {
+                "type": "string"
+              },
+              "model": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "stream_usage": {
+                "type": "boolean"
+              },
+              "timeout_secs": {
+                "type": "integer",
+                "format": "int32"
+              },
+              "updated_at": {
+                "type": "integer",
+                "format": "int64"
+              }
+            }
+          },
+          "error": {},
+          "message": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "ApiEnvelope_AiProviderTestResult": {
+        "type": "object",
+        "description": "Standard JSON response envelope aligned with legacy `App\\Helpers\\ApiResponse`.",
+        "required": [
+          "status",
+          "message"
+        ],
+        "properties": {
+          "data": {
+            "type": "object",
+            "required": [
+              "model",
+              "latency_ms"
+            ],
+            "properties": {
+              "latency_ms": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "model": {
+                "type": "string"
+              }
+            }
+          },
+          "error": {},
+          "message": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "ApiEnvelope_AiPublicConfig": {
+        "type": "object",
+        "description": "Standard JSON response envelope aligned with legacy `App\\Helpers\\ApiResponse`.",
+        "required": [
+          "status",
+          "message"
+        ],
+        "properties": {
+          "data": {
+            "type": "object",
+            "required": [
+              "enabled",
+              "daily_token_quota",
+              "used_tokens",
+              "remaining_tokens"
+            ],
+            "properties": {
+              "context_window": {
+                "type": "integer",
+                "format": "int32",
+                "nullable": true
+              },
+              "daily_token_quota": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "model": {
+                "type": "string",
+                "nullable": true
+              },
+              "remaining_tokens": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "used_tokens": {
+                "type": "integer",
+                "format": "int64"
+              }
+            }
+          },
+          "error": {},
+          "message": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "ApiEnvelope_AiSessionDto": {
+        "type": "object",
+        "description": "Standard JSON response envelope aligned with legacy `App\\Helpers\\ApiResponse`.",
+        "required": [
+          "status",
+          "message"
+        ],
+        "properties": {
+          "data": {
+            "type": "object",
+            "required": [
+              "id",
+              "title",
+              "provider_name",
+              "model",
+              "status",
+              "created_at",
+              "last_message_at"
+            ],
+            "properties": {
+              "created_at": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "last_message_at": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "model": {
+                "type": "string"
+              },
+              "provider_name": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              }
+            }
+          },
+          "error": {},
+          "message": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "ApiEnvelope_AiSettings": {
+        "type": "object",
+        "description": "Standard JSON response envelope aligned with legacy `App\\Helpers\\ApiResponse`.",
+        "required": [
+          "status",
+          "message"
+        ],
+        "properties": {
+          "data": {
+            "type": "object",
+            "required": [
+              "enabled",
+              "user_daily_token_quota",
+              "global_daily_token_quota",
+              "user_rate_per_minute",
+              "retention_days"
+            ],
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "global_daily_token_quota": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "retention_days": {
+                "type": "integer",
+                "format": "int32"
+              },
+              "user_daily_token_quota": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "user_rate_per_minute": {
+                "type": "integer",
+                "format": "int32"
               }
             }
           },
@@ -13733,6 +14969,246 @@
                 "updated_at": {
                   "type": "string",
                   "format": "date-time"
+                }
+              }
+            }
+          },
+          "error": {},
+          "message": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "ApiEnvelope_Vec_AiMessageDto": {
+        "type": "object",
+        "description": "Standard JSON response envelope aligned with legacy `App\\Helpers\\ApiResponse`.",
+        "required": [
+          "status",
+          "message"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "session_id",
+                "role",
+                "content",
+                "status",
+                "usage_estimated",
+                "context_truncated",
+                "created_at"
+              ],
+              "properties": {
+                "completion_tokens": {
+                  "type": "integer",
+                  "format": "int64",
+                  "nullable": true
+                },
+                "content": {
+                  "type": "string"
+                },
+                "context_truncated": {
+                  "type": "boolean"
+                },
+                "created_at": {
+                  "type": "integer",
+                  "format": "int64"
+                },
+                "error_code": {
+                  "type": "string",
+                  "nullable": true
+                },
+                "id": {
+                  "type": "integer",
+                  "format": "int64"
+                },
+                "model": {
+                  "type": "string",
+                  "nullable": true
+                },
+                "prompt_tokens": {
+                  "type": "integer",
+                  "format": "int64",
+                  "nullable": true
+                },
+                "reply_to_message_id": {
+                  "type": "integer",
+                  "format": "int64",
+                  "nullable": true
+                },
+                "role": {
+                  "type": "string"
+                },
+                "session_id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "status": {
+                  "type": "string"
+                },
+                "usage_estimated": {
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          "error": {},
+          "message": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "ApiEnvelope_Vec_AiProviderDto": {
+        "type": "object",
+        "description": "Standard JSON response envelope aligned with legacy `App\\Helpers\\ApiResponse`.",
+        "required": [
+          "status",
+          "message"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "name",
+                "driver",
+                "base_url",
+                "model",
+                "has_key",
+                "context_window",
+                "max_output_tokens",
+                "max_tokens_field",
+                "stream_usage",
+                "timeout_secs",
+                "allow_private_base_url",
+                "enabled",
+                "is_default",
+                "created_at",
+                "updated_at"
+              ],
+              "properties": {
+                "allow_private_base_url": {
+                  "type": "boolean"
+                },
+                "base_url": {
+                  "type": "string"
+                },
+                "context_window": {
+                  "type": "integer",
+                  "format": "int32"
+                },
+                "created_at": {
+                  "type": "integer",
+                  "format": "int64"
+                },
+                "driver": {
+                  "type": "string"
+                },
+                "enabled": {
+                  "type": "boolean"
+                },
+                "has_key": {
+                  "type": "boolean"
+                },
+                "id": {
+                  "type": "integer",
+                  "format": "int64"
+                },
+                "is_default": {
+                  "type": "boolean"
+                },
+                "max_output_tokens": {
+                  "type": "integer",
+                  "format": "int32"
+                },
+                "max_tokens_field": {
+                  "type": "string"
+                },
+                "model": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "stream_usage": {
+                  "type": "boolean"
+                },
+                "timeout_secs": {
+                  "type": "integer",
+                  "format": "int32"
+                },
+                "updated_at": {
+                  "type": "integer",
+                  "format": "int64"
+                }
+              }
+            }
+          },
+          "error": {},
+          "message": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "ApiEnvelope_Vec_AiSessionDto": {
+        "type": "object",
+        "description": "Standard JSON response envelope aligned with legacy `App\\Helpers\\ApiResponse`.",
+        "required": [
+          "status",
+          "message"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "title",
+                "provider_name",
+                "model",
+                "status",
+                "created_at",
+                "last_message_at"
+              ],
+              "properties": {
+                "created_at": {
+                  "type": "integer",
+                  "format": "int64"
+                },
+                "id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "last_message_at": {
+                  "type": "integer",
+                  "format": "int64"
+                },
+                "model": {
+                  "type": "string"
+                },
+                "provider_name": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
                 }
               }
             }

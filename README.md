@@ -225,6 +225,20 @@ openssl rand -hex 32   # -> JWT_SECRET
 > - `xboard_app`（`DATABASE_URL`）：运行时 API 专用纯 DML 角色（无 DDL/DROP/超管权限）。
 > - 若镜像自带 pgvector（默认镜像已内置），脚本会同时以超管身份启用 `vector` 扩展——`CREATE EXTENSION` 需要超管权限，上述两个角色均不具备。
 
+#### 可选：启用通用 AI 助手
+
+1. 在 `.env` 中设置独立的 32 字节配置加密密钥（一键安装脚本会自动生成）：
+   ```bash
+   openssl rand -hex 32   # -> AI_CONFIG_ENCRYPTION_KEY
+   ```
+   `AI_MAX_CONCURRENT_STREAMS` 默认值为 `4`，用于单独限制 AI 流式请求并发。缺少加密密钥不影响原面板启动，但无法保存或解密供应商 Key。
+2. 登录管理后台 → **AI 助手配置**，选择 OpenAI 兼容供应商预设或自定义 Base URL，填写模型和 Key，先执行真实聊天测试，再设为默认并开启全局开关。API Key 使用 AES-256-GCM 加密保存，界面只显示是否已配置，留空更新表示保留原 Key。
+3. 按用户和全站设置每日 Token 额度、每分钟请求数与会话保留天数。上下文上限可按模型配置，最高允许 1,000,000 Token；**实际上限由供应商和模型决定**，系统会预留输出空间并裁剪较早历史，不会把 1M 能力赋予不支持的模型。
+
+AI 助手只做通用问答，不接入 RAG，不读取订单、订阅凭据、节点或工单，也不执行账户工具。用户问题与回答会发送给所配置的第三方供应商，请勿在日志中记录完整内容。更换 `AI_CONFIG_ENCRYPTION_KEY` 后旧 Key 将无法解密，需在后台重新填写。
+
+反向代理必须支持 SSE：关闭该接口的响应缓冲并保持长连接。例如 Nginx 对 AI 消息接口设置 `proxy_buffering off;`，并使用与模型响应时间匹配的超时；应用响应已包含 `Cache-Control: no-cache, no-transform` 和 `X-Accel-Buffering: no`。
+
 ### 第 2 步：启动服务
 
 **方式 A — 默认纯 PostgreSQL 模式（推荐，零 Redis 运维，拉取 GHCR 多架构镜像 `amd64`/`arm64`）**：

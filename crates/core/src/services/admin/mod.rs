@@ -551,6 +551,10 @@ impl AdminService {
                     }
                     settings_batch.insert(k, v);
                 }
+                "ai_enable" | "ai_user_daily_token_quota" | "ai_global_daily_token_quota"
+                | "ai_user_rate_per_minute" | "ai_retention_days" => {
+                    return Err(AppError::validation("AI 设置请使用专用 AI 配置接口保存"));
+                }
                 _ => {
                     settings_batch.insert(k, v);
                 }

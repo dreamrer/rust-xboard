@@ -62,6 +62,7 @@ pub struct LogCleanupSummary {
     pub mail_log_deleted: u64,
     pub machine_load_deleted: u64,
     pub expired_gift_cards_marked: u64,
+    pub ai_sessions_deleted: u64,
 }
 
 /// Summary of expiring & high-traffic notifications dispatched in `run_send_remind`.
@@ -177,6 +178,9 @@ pub trait JobMaintenanceStore: Send + Sync {
         &self,
         now: DateTime<Utc>,
     ) -> BoxFuture<'_, AppResult<LogCleanupSummary>>;
+    fn cleanup_ai_sessions(&self) -> BoxFuture<'_, AppResult<u64>> {
+        Box::pin(async { Ok(0) })
+    }
     fn list_offline_servers(
         &self,
         offline_before_ts: i64,
@@ -546,7 +550,16 @@ impl JobMaintenanceStore for PgRedisJobMaintenanceStore {
                 mail_log_deleted,
                 machine_load_deleted,
                 expired_gift_cards_marked,
+                ai_sessions_deleted: 0,
             })
+        })
+    }
+
+    fn cleanup_ai_sessions(&self) -> BoxFuture<'_, AppResult<u64>> {
+        Box::pin(async move {
+            let settings = xboard_core::settings::SettingService::new(self.db.clone(), self.redis.clone());
+            let ai = xboard_core::services::ai::AiService::new(self.db.clone(), settings, None, 1)?;
+            ai.cleanup_expired().await
         })
     }
 
@@ -1218,11 +1231,19 @@ impl ScheduledTasks {
         res
     }
 
-    /// 9. `reset:log` (daily 00:00) — prune old stats/audit/mail/machine-load logs & expire gift cards.
+    /// 9. `reset:log` (daily 00:00) — prune old operational data, expire gift cards, and clean expired AI sessions.
     pub async fn run_reset_log(&self, now: DateTime<Utc>) -> AppResult<Option<LogCleanupSummary>> {
         let started = Instant::now();
         let res = run_with_lock(&self.lock, "lock:job:reset_log", 600, || async {
-            self.store.cleanup_historical_logs(now).await
+            let mut summary = self.store.cleanup_historical_logs(now).await?;
+            summary.ai_sessions_deleted = match self.store.cleanup_ai_sessions().await {
+                Ok(deleted) => deleted,
+                Err(err) => {
+                    warn!(error = %err, "AI session retention cleanup failed without blocking legacy maintenance");
+                    0
+                }
+            };
+            Ok(summary)
         })
         .await;
         self.record_outcome("schedule:reset_log", "reset:log", started, &res);

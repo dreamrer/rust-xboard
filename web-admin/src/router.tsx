@@ -141,6 +141,12 @@ const contentRoute = createRoute({
   component: lazyRouteComponent(() => import('@/pages/ContentPage'), 'ContentPage'),
 });
 
+const aiRoute = createRoute({
+  getParentRoute: () => adminLayoutRoute,
+  path: '/ai',
+  component: lazyRouteComponent(() => import('@/pages/AiSettingsPage'), 'AiSettingsPage'),
+});
+
 const settingsRoute = createRoute({
   getParentRoute: () => adminLayoutRoute,
   path: '/settings',
@@ -169,6 +175,7 @@ const routeTree = rootRoute.addChildren([
     paymentsRoute,
     ticketsRoute,
     contentRoute,
+    aiRoute,
     settingsRoute,
     systemRoute,
   ]),
