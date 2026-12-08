@@ -231,7 +231,7 @@ export function SystemPage() {
         </TabsList>
 
         <TabsContent value="audit" className="space-y-4">
-          <search className="w-72">
+          <search className="w-full max-w-72">
             <SearchField
               aria-label="搜索审计日志"
               name="audit_keyword"

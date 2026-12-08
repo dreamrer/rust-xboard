@@ -205,8 +205,8 @@ export function TicketsPage() {
           </p>
         </div>
 
-        <search className="flex items-center gap-2">
-          <div className="w-56">
+        <search className="grid min-w-0 grid-cols-[minmax(0,1fr)_7.5rem] items-center gap-2 sm:w-[22rem] sm:shrink-0">
+          <div className="min-w-0">
             <SearchField
               aria-label="按用户邮箱筛选工单"
               name="ticket_email"
@@ -217,7 +217,7 @@ export function TicketsPage() {
             />
           </div>
           <Select
-            className="w-32"
+            aria-label="工单状态"
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}
           >

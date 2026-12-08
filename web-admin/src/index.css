@@ -288,8 +288,15 @@
 
 .xb-admin-viewport {
   position: relative;
+  flex: 1;
   min-height: 0;
   overflow: hidden;
+}
+
+/* Reuse Glissé's progressive backdrop blur only where content passes under the toolbar. */
+.xb-admin-viewport > .xb-app-scroll[data-scrolled] + .lg-scroll-edge {
+  --lg-edge-top: 1;
+  display: block;
 }
 
 .xb-admin-viewport > .xb-app-scroll {

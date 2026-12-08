@@ -1,4 +1,5 @@
 import {
+  Glass,
   Sidebar,
   SidebarContent,
   SidebarFooter,
@@ -40,12 +41,10 @@ import {
   Users,
 } from 'lucide-react';
 import { Suspense } from 'react';
-import { getSecurePath } from '@/api/client';
 import { AppBackdrop } from '@/components/ui/backdrop';
 import { Button } from '@/components/ui/button';
 import { useAdminAuth } from '@/providers/auth';
 import { useTheme } from '@/providers/theme';
-import { Glass } from "glisse";
 
 const TOOLBAR_HEIGHT = 64;
 
@@ -129,18 +128,11 @@ function AdminShellFrame() {
   const { session, logout } = useAdminAuth();
   const { theme, toggleTheme } = useTheme();
   const navigate = useNavigate();
-  const pathname = useRouterState({ select: (state) => state.location.pathname });
+  const activeRoute = useRouterState({ select: (state) => state.matches.at(-1)?.fullPath });
   const { isMobile, setOpenMobile } = useSidebar();
-  const securePath = getSecurePath();
-
-  const isActive = (target: string) => {
-    const cleanPath = pathname.replace(new RegExp(`^/${securePath}`), '') || '/';
-    if (target === '/nodes') return cleanPath === target;
-    return cleanPath === target || cleanPath.startsWith(`${target}/`);
-  };
 
   const activeEntry = NAV_GROUPS.flatMap((group) =>
-    group.items.filter((item) => isActive(item.to)).map((item) => ({
+    group.items.filter((item) => item.to === activeRoute).map((item) => ({
       groupLabel: group.label,
       itemLabel: item.label,
     })),
@@ -179,7 +171,7 @@ function AdminShellFrame() {
                     return (
                       <SidebarMenuItem key={item.to}>
                         <SidebarMenuButton
-                          isActive={isActive(item.to)}
+                          isActive={item.to === activeRoute}
                           tooltip={item.label}
                           render={<Link to={item.to} onClick={closeOnMobile} />}
                         >
@@ -221,36 +213,6 @@ function AdminShellFrame() {
       </Sidebar>
 
       <SidebarInset>
-        <div className="xb-admin-viewport" style={{ height: '100%' }}>
-          <div
-            className="xb-app-scroll"
-            style={{ paddingTop: TOOLBAR_HEIGHT }}
-            onScroll={({ currentTarget }) => {
-              const scrolled = currentTarget.scrollTop > 0;
-              if (currentTarget.hasAttribute('data-scrolled') !== scrolled) {
-                currentTarget.toggleAttribute('data-scrolled', scrolled);
-              }
-            }}
-          >
-            <div className="mx-auto w-full max-w-7xl px-4 py-6 sm:px-7 sm:py-7">
-              <Suspense
-                fallback={
-                  <div className="flex justify-center py-16">
-                    <Spinner aria-label="正在加载" />
-                  </div>
-                }
-              >
-                <Outlet />
-              </Suspense>
-            </div>
-          </div>
-          <div aria-hidden="true" className="xb-admin-scroll-edge" style={{ height: TOOLBAR_HEIGHT }}>
-            <span />
-            <span />
-            <span />
-            <span />
-          </div>
-        </div>
         <Toolbar
           aria-label={activeEntry?.itemLabel ?? '管理后台'}
           className="px-3 sm:px-5"
@@ -272,6 +234,33 @@ function AdminShellFrame() {
             />,
           ]}
         />
+        <div className="xb-admin-viewport">
+          <div
+            className="xb-app-scroll"
+            style={{ paddingTop: TOOLBAR_HEIGHT, scrollPaddingTop: TOOLBAR_HEIGHT }}
+            onScroll={({ currentTarget }) => {
+              currentTarget.toggleAttribute('data-scrolled', currentTarget.scrollTop > 0);
+            }}
+          >
+            <div className="mx-auto w-full max-w-7xl px-4 py-6 sm:px-7 sm:py-7">
+              <Suspense
+                fallback={
+                  <div className="flex justify-center py-16">
+                    <Spinner aria-label="正在加载" />
+                  </div>
+                }
+              >
+                <Outlet />
+              </Suspense>
+            </div>
+          </div>
+          <div aria-hidden="true" className="lg-scroll-edge" data-bar="" style={{ height: TOOLBAR_HEIGHT }}>
+            <i />
+            <i />
+            <i />
+            <i />
+          </div>
+        </div>
       </SidebarInset>
     </>
   );

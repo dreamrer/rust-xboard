@@ -189,6 +189,7 @@ const runtimeBasepath =
 export const router = createRouter({
   routeTree,
   basepath: runtimeBasepath,
+  scrollToTopSelectors: ['.xb-app-scroll'],
   defaultPreload: 'intent',
 });
 

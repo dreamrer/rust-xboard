@@ -173,7 +173,7 @@ export function DashboardPage() {
           </p>
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
           {systemStatusQuery.data && (
             <span className="inline-flex items-center gap-2 rounded-xl border border-border bg-surface px-3.5 py-1.5 text-xs font-medium text-secondary shadow-2xs">
               <span
@@ -348,7 +348,7 @@ export function DashboardPage() {
 
         {/* Node Traffic Ranking Bar Chart */}
         <Glass variant="regular" className="min-w-0 overflow-hidden rounded-2xl p-6 lg:col-span-5">
-          <div className="mb-5 flex items-center justify-between gap-2">
+          <div className="mb-5 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Server className="h-4 w-4 text-brand" />
               <h2 className="text-base font-bold text-foreground">节点流量排行 (GB)</h2>
