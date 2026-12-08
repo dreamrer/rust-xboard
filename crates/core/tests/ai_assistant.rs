@@ -151,8 +151,10 @@ fn provider_and_quota_validation_bounds_context_and_output() {
     provider.driver = "anthropic".into();
     assert!(validate_provider_request(&provider).is_err());
 
-    let mut settings = AiSettings::default();
-    settings.enabled = true;
+    let mut settings = AiSettings {
+        enabled: true,
+        ..AiSettings::default()
+    };
     validate_ai_settings(&settings).unwrap();
     settings.user_rate_per_minute = 0;
     assert!(validate_ai_settings(&settings).is_err());

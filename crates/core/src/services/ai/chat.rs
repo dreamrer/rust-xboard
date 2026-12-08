@@ -25,6 +25,11 @@ fn stale_threshold_secs(timeout_secs: Option<i32>) -> i64 {
         .max(STALE_STREAMING_MIN_SECS)
 }
 
+struct ChatContent<'a> {
+    text: &'a str,
+    reasoning: Option<&'a str>,
+}
+
 struct PreparedChat {
     assistant_message_id: i64,
     reserved_tokens: i64,
@@ -447,20 +452,19 @@ impl AiService {
         &self,
         user_id: i64,
         prepared: &PreparedChat,
-        content: &str,
-        reasoning_content: Option<&str>,
+        content: ChatContent<'_>,
         status: &str,
         error_code: Option<&str>,
         reported_usage: Option<AiUsage>,
     ) -> AppResult<FinalizedChat> {
-        let reasoning_non_empty = reasoning_content.filter(|text| !text.is_empty());
+        let reasoning_non_empty = content.reasoning.filter(|text| !text.is_empty());
         let (usage, estimated) = if let Some(usage) = reported_usage {
             (usage, false)
         } else {
-            let content_tokens = if content.is_empty() {
+            let content_tokens = if content.text.is_empty() {
                 0
             } else {
-                estimate_tokens(content)
+                estimate_tokens(content.text)
             };
             let reasoning_tokens = reasoning_non_empty.map(estimate_tokens).unwrap_or(0);
             (
@@ -482,7 +486,7 @@ impl AiService {
             "#,
         )
         .bind(prepared.assistant_message_id)
-        .bind(content)
+        .bind(content.text)
         .bind(reasoning_non_empty)
         .bind(status)
         .bind(usage.prompt_tokens)
@@ -809,8 +813,7 @@ async fn run_chat(
                 let _ = service.finalize_chat(
                     user_id,
                     &prepared,
-                    &content,
-                    Some(thinking.as_str()),
+                    ChatContent { text: &content, reasoning: Some(thinking.as_str()) },
                     "interrupted",
                     Some("client_disconnected"),
                     usage,
@@ -832,8 +835,7 @@ async fn run_chat(
                                 let _ = service.finalize_chat(
                                     user_id,
                                     &prepared,
-                                    &content,
-                                    Some(thinking.as_str()),
+                                    ChatContent { text: &content, reasoning: Some(thinking.as_str()) },
                                     "interrupted",
                                     Some("client_disconnected"),
                                     usage,
@@ -856,8 +858,7 @@ async fn run_chat(
                             let _ = service.finalize_chat(
                                 user_id,
                                 &prepared,
-                                &content,
-                                Some(thinking.as_str()),
+                                ChatContent { text: &content, reasoning: Some(thinking.as_str()) },
                                 "interrupted",
                                 Some("client_disconnected"),
                                 usage,
@@ -873,7 +874,7 @@ async fn run_chat(
                             return;
                         }
                         match service.finalize_chat(
-                            user_id, &prepared, &content, Some(thinking.as_str()), "completed", None, usage,
+                            user_id, &prepared, ChatContent { text: &content, reasoning: Some(thinking.as_str()) }, "completed", None, usage,
                         ).await {
                             Ok(done) => {
                                 let _ = tx.send(AiStreamEvent::Done {
@@ -934,8 +935,7 @@ async fn finish_error(
         .finalize_chat(
             user_id,
             prepared,
-            &content,
-            reasoning_content,
+            ChatContent { text: &content, reasoning: reasoning_content },
             "failed",
             Some(&code),
             None,

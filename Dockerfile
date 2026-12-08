@@ -22,6 +22,7 @@ RUN cd web-user && pnpm run gen:api && pnpm build \
 
 # Build web-admin
 COPY web-admin/package.json web-admin/pnpm-lock.yaml web-admin/pnpm-workspace.yaml web-admin/.pnpmfile.cjs ./web-admin/
+COPY docs/patches ./docs/patches
 RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store \
     cd web-admin && pnpm install --frozen-lockfile
 COPY web-admin/ ./web-admin/
