@@ -100,7 +100,7 @@ export function ForgotPasswordPage() {
             autoComplete="email"
             required
             value={email}
-            onChange={(e) => setEmail(e.target.value)}
+            onValueChange={setEmail}
             placeholder={t('auth.emailPlaceholder')}
           />
         </div>
@@ -112,14 +112,15 @@ export function ForgotPasswordPage() {
               id="forgot-code"
               required
               value={emailCode}
-              onChange={(e) => setEmailCode(e.target.value)}
+              onValueChange={setEmailCode}
               placeholder={t('auth.emailCodePlaceholder')}
               className="flex-1 tabular-nums"
             />
             <Button
               type="button"
               variant="outline"
-              disabled={!email.trim() || cooldown > 0 || sendCodeMutation.isPending}
+              loading={sendCodeMutation.isPending}
+              disabled={!email.trim() || cooldown > 0}
               onClick={() => sendCodeMutation.mutate()}
               className="shrink-0 tabular-nums"
             >
@@ -134,10 +135,9 @@ export function ForgotPasswordPage() {
             id="forgot-password"
             type="password"
             autoComplete="new-password"
-            minLength={8}
             required
             value={password}
-            onChange={(e) => setPassword(e.target.value)}
+            onValueChange={setPassword}
             placeholder={t('auth.passwordPlaceholder')}
           />
         </div>
@@ -148,10 +148,9 @@ export function ForgotPasswordPage() {
             id="forgot-confirm"
             type="password"
             autoComplete="new-password"
-            minLength={8}
             required
             value={confirmPassword}
-            onChange={(e) => setConfirmPassword(e.target.value)}
+            onValueChange={setConfirmPassword}
             placeholder={t('auth.passwordPlaceholder')}
           />
         </div>
@@ -159,7 +158,7 @@ export function ForgotPasswordPage() {
         <Button
           type="submit"
           className="w-full"
-          disabled={resetMutation.isPending}
+          loading={resetMutation.isPending}
         >
           {t('auth.resetBtn')}
         </Button>

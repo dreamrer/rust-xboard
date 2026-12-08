@@ -3,19 +3,15 @@ import { Copy, ExternalLink, KeyRound, RefreshCw, Send, Trash2 } from 'lucide-re
 import { type FormEvent, useState } from 'react';
 import { ApiRequestError, apiClient, unwrapEnvelope } from '@/api/client';
 import { Button } from '@/components/ui/button';
-import { Switch } from '@/components/ui/controls';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
+import { Card, Switch } from '@/components/ui/controls';
+import { ConfirmDialog } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { formatDateTime } from '@/lib/format';
 import { useI18n } from '@/providers/i18n';
 import { useToast } from '@/providers/toast';
+import { Glass } from "glisse";
+
 
 export function ProfilePage() {
   const { t } = useI18n();
@@ -169,10 +165,10 @@ export function ProfilePage() {
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         {/* Change Password */}
-        <section className="xb-surface rounded-2xl p-6">
+        <Card role="region" aria-labelledby="prof-password-heading" className="rounded-2xl p-6">
           <div className="mb-4 flex items-center gap-2">
             <KeyRound className="h-4 w-4 text-brand" />
-            <h2 className="text-base font-bold text-foreground">
+            <h2 id="prof-password-heading" className="text-base font-bold text-foreground">
               {t('profile.changePassword')}
             </h2>
           </div>
@@ -186,7 +182,7 @@ export function ProfilePage() {
                 autoComplete="current-password"
                 required
                 value={oldPassword}
-                onChange={(e) => setOldPassword(e.target.value)}
+                onValueChange={setOldPassword}
               />
             </div>
 
@@ -196,10 +192,9 @@ export function ProfilePage() {
                 id="prof-new-pw"
                 type="password"
                 autoComplete="new-password"
-                minLength={8}
                 required
                 value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
+                onValueChange={setNewPassword}
               />
             </div>
 
@@ -209,52 +204,62 @@ export function ProfilePage() {
                 id="prof-confirm-pw"
                 type="password"
                 autoComplete="new-password"
-                minLength={8}
                 required
                 value={confirmPassword}
-                onChange={(e) => setConfirmPassword(e.target.value)}
+                onValueChange={setConfirmPassword}
               />
             </div>
 
-            <Button type="submit" disabled={passwordMutation.isPending}>
+            <Button type="submit" loading={passwordMutation.isPending}>
               {t('common.save')}
             </Button>
           </form>
-        </section>
+        </Card>
 
         {/* Subscription Credential Rotation & Email Reminders */}
         <div className="space-y-6">
-          <section className="xb-surface rounded-2xl p-6 space-y-4">
-            <h2 className="text-base font-bold text-foreground">
+          <Card
+            role="region"
+            aria-labelledby="prof-reset-heading"
+            className="rounded-2xl p-6 space-y-4"
+          >
+            <h2 id="prof-reset-heading" className="text-base font-bold text-foreground">
               {t('profile.resetSubTitle')}
             </h2>
             <p className="text-xs text-secondary leading-relaxed">{t('profile.resetSubDesc')}</p>
             {user?.uuid && (
-              <div
+              <Glass variant="regular"
                 dir="ltr"
-                className="rounded-xl bg-subtle px-3.5 py-2.5 text-left font-mono text-xs text-secondary break-all"
+                className="rounded-xl px-3.5 py-2.5 text-left font-mono text-xs text-secondary break-all"
               >
                 UUID: {user.uuid}
-              </div>
+              </Glass>
             )}
             <Button
               type="button"
               variant="outline"
+              icon={<RefreshCw />}
               onClick={() => setResetConfirmOpen(true)}
             >
-              <RefreshCw className="h-4 w-4" />
-              <span>{t('profile.resetSubBtn')}</span>
+              {t('profile.resetSubBtn')}
             </Button>
-          </section>
+          </Card>
 
-          <section className="xb-surface rounded-2xl p-6 space-y-4">
-            <h2 className="text-base font-bold text-foreground">
+          <Card
+            role="region"
+            aria-labelledby="prof-notify-heading"
+            className="rounded-2xl p-6 space-y-4"
+          >
+            <h2 id="prof-notify-heading" className="text-base font-bold text-foreground">
               {t('profile.notifications')}
             </h2>
 
             <div className="flex items-center justify-between gap-4">
-              <span className="text-sm text-foreground">{t('profile.remindExpire')}</span>
+              <span id="prof-remind-expire" className="text-sm text-foreground">
+                {t('profile.remindExpire')}
+              </span>
               <Switch
+                aria-labelledby="prof-remind-expire"
                 checked={Boolean(user?.remind_expire)}
                 disabled={!user || prefMutation.isPending}
                 onCheckedChange={(checked) =>
@@ -264,8 +269,11 @@ export function ProfilePage() {
             </div>
 
             <div className="flex items-center justify-between gap-4 border-t border-border pt-4">
-              <span className="text-sm text-foreground">{t('profile.remindTraffic')}</span>
+              <span id="prof-remind-traffic" className="text-sm text-foreground">
+                {t('profile.remindTraffic')}
+              </span>
               <Switch
+                aria-labelledby="prof-remind-traffic"
                 checked={Boolean(user?.remind_traffic)}
                 disabled={!user || prefMutation.isPending}
                 onCheckedChange={(checked) =>
@@ -273,16 +281,20 @@ export function ProfilePage() {
                 }
               />
             </div>
-          </section>
+          </Card>
         </div>
       </div>
 
       {/* Telegram Bot Binding */}
-      <section className="xb-surface rounded-2xl p-6 space-y-4">
+      <Card
+        role="region"
+        aria-labelledby="prof-telegram-heading"
+        className="rounded-2xl p-6 space-y-4"
+      >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Send className="h-4 w-4 text-brand" />
-            <h2 className="text-base font-bold text-foreground">
+            <h2 id="prof-telegram-heading" className="text-base font-bold text-foreground">
               {t('profile.telegramTitle')}
             </h2>
           </div>
@@ -300,7 +312,7 @@ export function ProfilePage() {
             <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
               <code
                 dir="ltr"
-                className="flex-1 break-all rounded-xl border border-border bg-subtle px-3.5 py-2.5 text-left text-xs text-foreground"
+                className="flex-1 break-all rounded-xl bg-subtle/60 px-3.5 py-2.5 text-left text-xs text-foreground"
               >
                 {bindCommand}
               </code>
@@ -308,10 +320,10 @@ export function ProfilePage() {
                 type="button"
                 variant="outline"
                 size="sm"
+                icon={<Copy />}
                 onClick={() => void handleCopyBindCommand(bindCommand)}
               >
-                <Copy className="h-3.5 w-3.5" />
-                <span>{t('dash.copySubLink')}</span>
+                {t('dash.copySubLink')}
               </Button>
             </div>
           </div>
@@ -326,7 +338,7 @@ export function ProfilePage() {
                 rel="noreferrer"
               >
                 <span>{t('profile.openTelegramBot')}</span>
-                <ExternalLink className="h-3.5 w-3.5" />
+                <ExternalLink />
               </a>
             </Button>
           )}
@@ -334,16 +346,16 @@ export function ProfilePage() {
             <Button asChild variant="outline" size="sm">
               <a href={discussLink} target="_blank" rel="noreferrer">
                 <span>{t('profile.joinDiscuss')}</span>
-                <ExternalLink className="h-3.5 w-3.5" />
+                <ExternalLink />
               </a>
             </Button>
           )}
         </div>
-      </section>
+      </Card>
 
       {/* Active Sessions */}
-      <section className="xb-surface rounded-2xl p-6">
-        <h2 className="mb-4 text-base font-bold text-foreground">
+      <Card role="region" aria-labelledby="prof-sessions-heading" className="rounded-2xl p-6">
+        <h2 id="prof-sessions-heading" className="mb-4 text-base font-bold text-foreground">
           {t('profile.sessionsTitle')}
         </h2>
 
@@ -364,28 +376,28 @@ export function ProfilePage() {
                 </div>
                 <Button
                   type="button"
-                  variant="ghost"
+                  variant="danger"
                   size="sm"
+                  icon={<Trash2 />}
                   disabled={revokeSessionMutation.isPending}
                   onClick={() => revokeSessionMutation.mutate(String(session.id))}
                 >
-                  <Trash2 className="h-3.5 w-3.5 text-danger" />
-                  <span className="text-danger">{t('profile.revokeSession')}</span>
+                  {t('profile.revokeSession')}
                 </Button>
               </div>
             ))}
           </div>
         )}
-      </section>
+      </Card>
 
       {/* Confirm Reset Subscription Dialog */}
-      <Dialog open={resetConfirmOpen} onOpenChange={setResetConfirmOpen}>
-        <DialogContent className="max-w-md">
-          <DialogHeader>
-            <DialogTitle>{t('profile.resetConfirmTitle')}</DialogTitle>
-            <DialogDescription>{t('profile.resetSubDesc')}</DialogDescription>
-          </DialogHeader>
-          <div className="flex justify-end gap-2 pt-2">
+      <ConfirmDialog
+        open={resetConfirmOpen}
+        onOpenChange={setResetConfirmOpen}
+        title={t('profile.resetConfirmTitle')}
+        description={t('profile.resetSubDesc')}
+        actions={
+          <>
             <Button
               type="button"
               variant="outline"
@@ -396,14 +408,14 @@ export function ProfilePage() {
             <Button
               type="button"
               variant="danger"
-              disabled={resetSecurityMutation.isPending}
+              loading={resetSecurityMutation.isPending}
               onClick={() => resetSecurityMutation.mutate()}
             >
               {t('common.confirm')}
             </Button>
-          </div>
-        </DialogContent>
-      </Dialog>
+          </>
+        }
+      />
     </div>
   );
 }

@@ -5,10 +5,16 @@ use tokio::sync::mpsc;
 
 use crate::error::{AppError, AppResult};
 
-use super::{AiPromptMessage, AiProvider, AiProviderTestResult, AiUsage};
+use super::provider::normalize_provider_base_url;
+use super::{AiPromptMessage, AiProvider, AiProviderTestResult, AiReasoningEffort, AiUsage};
+
+pub const MAX_SSE_BUFFER_BYTES: usize = 1024 * 1024;
+pub const MAX_TEST_RESPONSE_BYTES: usize = 256 * 1024;
+pub const MAX_ASSISTANT_CONTENT_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AiUpstreamEvent {
+    Thinking(String),
     Delta(String),
     Usage(AiUsage),
     Done,
@@ -24,6 +30,11 @@ impl SseDecoder {
     pub fn push(&mut self, chunk: &[u8]) -> Vec<AppResult<AiUpstreamEvent>> {
         if self.done {
             return Vec::new();
+        }
+        if self.buffer.len().saturating_add(chunk.len()) > MAX_SSE_BUFFER_BYTES {
+            self.done = true;
+            self.buffer.clear();
+            return vec![Err(upstream_protocol_error())];
         }
         self.buffer.extend_from_slice(chunk);
         let mut events = Vec::new();
@@ -84,6 +95,14 @@ impl SseDecoder {
         }
 
         let mut events = Vec::new();
+        if let Some(thinking) = value
+            .pointer("/choices/0/delta/reasoning_content")
+            .or_else(|| value.pointer("/choices/0/delta/reasoning"))
+            .and_then(Value::as_str)
+            .filter(|content| !content.is_empty())
+        {
+            events.push(Ok(AiUpstreamEvent::Thinking(thinking.to_string())));
+        }
         if let Some(content) = value
             .pointer("/choices/0/delta/content")
             .and_then(Value::as_str)
@@ -148,18 +167,12 @@ fn upstream_http_error(status: reqwest::StatusCode) -> AppError {
     }
 }
 
-fn endpoint(provider: &AiProvider) -> String {
-    format!(
-        "{}/chat/completions",
-        provider.base_url.trim_end_matches('/')
-    )
-}
-
 fn request_payload(
     provider: &AiProvider,
     messages: &[AiPromptMessage],
     stream: bool,
     max_output_tokens: i32,
+    reasoning_effort: Option<AiReasoningEffort>,
 ) -> Value {
     let mut payload = json!({
         "model": provider.model,
@@ -167,6 +180,9 @@ fn request_payload(
         "stream": stream,
     });
     payload[provider.max_tokens_field.as_str()] = json!(max_output_tokens);
+    if let Some(effort) = reasoning_effort {
+        payload["reasoning_effort"] = json!(effort.as_str());
+    }
     if stream && provider.stream_usage {
         payload["stream_options"] = json!({ "include_usage": true });
     }
@@ -178,26 +194,63 @@ pub async fn test_connection(
     provider: &AiProvider,
     api_key: &str,
 ) -> AppResult<AiProviderTestResult> {
+    let safe_base_url =
+        normalize_provider_base_url(&provider.base_url, provider.allow_private_base_url).await?;
     let started = Instant::now();
     let messages = vec![AiPromptMessage::new("user", "Reply with OK.")];
-    let payload = request_payload(provider, &messages, false, 16);
-    let response = http
-        .post(endpoint(provider))
-        .bearer_auth(api_key)
-        .json(&payload)
-        .timeout(Duration::from_secs(provider.timeout_secs as u64))
-        .send()
-        .await
-        .map_err(|_| AppError::business(502, 50214, "无法连接 AI 供应商或请求超时"))?;
+    // Reasoning models using `max_completion_tokens` consume reasoning tokens from the same budget;
+    // keep the test budget small yet sufficient so valid models do not return empty content.
+    let test_max_tokens = provider.max_output_tokens.min(
+        if provider.max_tokens_field == "max_completion_tokens" {
+            256
+        } else {
+            64
+        },
+    );
+    let payload = request_payload(provider, &messages, false, test_max_tokens, None);
+    let total_timeout = Duration::from_secs(provider.timeout_secs as u64);
+    let mut response = tokio::time::timeout(
+        total_timeout,
+        http.post(format!("{safe_base_url}/chat/completions"))
+            .bearer_auth(api_key)
+            .json(&payload)
+            .send(),
+    )
+    .await
+    .map_err(|_| AppError::business(504, 50401, "AI 供应商测试连接超时"))?
+    .map_err(|_| AppError::business(502, 50214, "无法连接 AI 供应商或请求超时"))?;
     if !response.status().is_success() {
         return Err(upstream_http_error(response.status()));
     }
-    let value: Value = response
-        .json()
-        .await
+    let mut body = Vec::new();
+    while let Some(chunk) = tokio::time::timeout(
+        total_timeout.saturating_sub(started.elapsed()).max(Duration::from_secs(1)),
+        response.chunk(),
+    )
+    .await
+    .map_err(|_| AppError::business(504, 50401, "读取 AI 测试响应超时"))?
+    .map_err(|_| AppError::business(502, 50215, "AI 供应商返回了无效的测试响应"))?
+    {
+        if body.len().saturating_add(chunk.len()) > MAX_TEST_RESPONSE_BYTES {
+            return Err(AppError::business(502, 50215, "AI 供应商测试响应体积过大"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let value: Value = serde_json::from_slice(&body)
         .map_err(|_| AppError::business(502, 50215, "AI 供应商返回了无效的测试响应"))?;
-    if value.pointer("/choices/0/message/content").is_none() {
-        return Err(AppError::business(502, 50215, "AI 供应商响应缺少聊天内容"));
+    if value.get("error").is_some() {
+        return Err(AppError::business(502, 50215, "AI 供应商返回了错误响应"));
+    }
+    let has_text_content = value
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .is_some_and(|text| !text.trim().is_empty());
+    let has_reasoning_content = value
+        .pointer("/choices/0/message/reasoning_content")
+        .and_then(Value::as_str)
+        .is_some_and(|text| !text.trim().is_empty());
+    if !has_text_content && !has_reasoning_content {
+        return Err(AppError::business(502, 50215, "AI 供应商响应缺少有效聊天内容"));
     }
     Ok(AiProviderTestResult {
         model: provider.model.clone(),
@@ -210,12 +263,23 @@ pub async fn stream_chat(
     provider: AiProvider,
     api_key: String,
     messages: Vec<AiPromptMessage>,
+    reasoning_effort: Option<AiReasoningEffort>,
 ) -> AppResult<mpsc::Receiver<AppResult<AiUpstreamEvent>>> {
-    let payload = request_payload(&provider, &messages, true, provider.max_output_tokens);
+    // Re-validate outbound URL & DNS right before dialing to mitigate DNS rebinding after save.
+    let safe_base_url =
+        normalize_provider_base_url(&provider.base_url, provider.allow_private_base_url).await?;
+    let endpoint = format!("{safe_base_url}/chat/completions");
     let idle_timeout = Duration::from_secs(provider.timeout_secs as u64);
-    let response = tokio::time::timeout(
+    let payload = request_payload(
+        &provider,
+        &messages,
+        true,
+        provider.max_output_tokens,
+        reasoning_effort,
+    );
+    let mut response = tokio::time::timeout(
         idle_timeout,
-        http.post(endpoint(&provider))
+        http.post(&endpoint)
             .bearer_auth(&api_key)
             .json(&payload)
             .send(),
@@ -223,6 +287,29 @@ pub async fn stream_chat(
     .await
     .map_err(|_| AppError::business(504, 50401, "AI 供应商响应超时"))?
     .map_err(|_| AppError::business(502, 50216, "无法连接 AI 供应商"))?;
+
+    // Non-reasoning OpenAI-compatible models may reject `reasoning_effort` with 400/422;
+    // gracefully fall back once without `reasoning_effort` so standard chat models keep working.
+    if reasoning_effort.is_some()
+        && matches!(
+            response.status(),
+            reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::UNPROCESSABLE_ENTITY
+        )
+    {
+        let fallback_payload =
+            request_payload(&provider, &messages, true, provider.max_output_tokens, None);
+        response = tokio::time::timeout(
+            idle_timeout,
+            http.post(&endpoint)
+                .bearer_auth(&api_key)
+                .json(&fallback_payload)
+                .send(),
+        )
+        .await
+        .map_err(|_| AppError::business(504, 50401, "AI 供应商响应超时"))?
+        .map_err(|_| AppError::business(502, 50216, "无法连接 AI 供应商"))?;
+    }
+
     if !response.status().is_success() {
         return Err(upstream_http_error(response.status()));
     }

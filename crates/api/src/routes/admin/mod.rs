@@ -280,3 +280,7 @@ pub fn admin_openapi_router() -> OpenApiRouter<AppState> {
         .merge(user_content::router())
         .merge(ai::router())
 }
+
+pub fn admin_long_running_openapi_router() -> OpenApiRouter<AppState> {
+    ai::long_running_router()
+}

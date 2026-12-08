@@ -1,3 +1,23 @@
+import {
+  ScrollArea,
+  Sidebar,
+  SidebarContent,
+  SidebarFooter,
+  SidebarGroup,
+  SidebarGroupContent,
+  SidebarHeader,
+  SidebarInset,
+  SidebarMenu,
+  SidebarMenuButton,
+  SidebarMenuItem,
+  SidebarProvider,
+  SidebarSeparator,
+  SidebarTrigger,
+  Spinner,
+  Toolbar,
+  ToolbarTitle,
+  useSidebar,
+} from 'glisse';
 import { useQuery } from '@tanstack/react-query';
 import { Link, Outlet, useNavigate, useRouterState } from '@tanstack/react-router';
 import {
@@ -6,25 +26,24 @@ import {
   CreditCard,
   Gift,
   LayoutDashboard,
-  Loader2,
   LogOut,
-  Menu,
   MessageSquare,
   Receipt,
   Server,
   UserCog,
   Users,
-  Wallet,
-  X,
 } from 'lucide-react';
-import { Suspense, useState } from 'react';
+import { Suspense, useEffect, useRef } from 'react';
 import { apiClient, unwrapEnvelope } from '@/api/client';
-import { Button } from '@/components/ui/button';
+import { AppBackdrop } from '@/components/ui/backdrop';
 import { formatCents } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { useAuth } from '@/providers/auth';
 import { useI18n } from '@/providers/i18n';
 import { TopControls } from './TopControls';
+
+/** Height of the glass toolbar the content scrolls under (keep in sync with `AiAssistantPage`). */
+const TOOLBAR_DEPTH = 64;
 
 function BrandLogo() {
   return (
@@ -49,11 +68,21 @@ function BrandLogo() {
 }
 
 export function AppShell() {
+  return (
+    <SidebarProvider className="xb-app" breakpoint={1024}>
+      <AppBackdrop />
+      <AppShellFrame />
+    </SidebarProvider>
+  );
+}
+
+function AppShellFrame() {
   const { t } = useI18n();
   const { logout } = useAuth();
   const navigate = useNavigate();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
-  const [mobileOpen, setMobileOpen] = useState(false);
+  const { isMobile, setOpenMobile } = useSidebar();
+  const scrollRef = useRef<HTMLDivElement>(null);
 
   const userQuery = useQuery({
     queryKey: ['user', 'info'],
@@ -88,186 +117,127 @@ export function AppShell() {
     ],
   ] as const;
 
-  const flatNavItems = navGroups.flat();
+  const isActivePath = (target: string) =>
+    pathname === target || pathname.startsWith(`${target}/`);
+  const isAiFullBleed = isActivePath('/ai');
+  const activeNav = navGroups.flat().find((item) => isActivePath(item.to));
+
+  // The window no longer scrolls (the inset does), so start each page at its top.
+  useEffect(() => {
+    scrollRef.current?.scrollTo({ top: 0 });
+  }, [pathname]);
+
+  const closeOnMobile = () => {
+    if (isMobile) setOpenMobile(false);
+  };
 
   const handleLogout = () => {
     logout();
     void navigate({ to: '/login' });
   };
 
-  const isActivePath = (target: string) =>
-    pathname === target || pathname.startsWith(`${target}/`);
-
-  const activeNav = flatNavItems.find((item) => isActivePath(item.to));
   const userEmail = userQuery.data?.email ?? '';
   const avatarInitial = userEmail ? userEmail.charAt(0).toUpperCase() : 'U';
 
-  const renderNavigation = (onNavigate?: () => void) => (
-    <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-4">
-      {navGroups.map((group, groupIdx) => (
-        <div
-          key={group[0].to}
-          className={cn('space-y-1', groupIdx > 0 && 'border-t border-border/65 pt-4')}
-        >
-          {group.map((item) => {
-            const Icon = item.icon;
-            const active = isActivePath(item.to);
-            return (
-              <Link
-                key={item.to}
-                to={item.to}
-                onClick={onNavigate}
-                className={cn(
-                  'group relative flex items-center gap-3 rounded-xl px-3.5 py-2.5 text-sm font-medium transition-[background-color,color] duration-180 ease-[cubic-bezier(0.22,1,0.36,1)]',
-                  active
-                    ? 'bg-brand-soft text-brand font-semibold'
-                    : 'text-secondary hover:bg-subtle/80 hover:text-foreground',
-                )}
-              >
-                {active && (
-                  <span className="absolute start-0 top-1/2 h-5 w-1 -translate-y-1/2 rounded-e-full bg-brand" />
-                )}
-                <Icon
-                  className={cn(
-                    'h-4.5 w-4.5 shrink-0 transition-colors duration-180',
-                    active ? 'text-brand' : 'text-muted group-hover:text-foreground',
-                  )}
-                />
-                <span>{item.label}</span>
-              </Link>
-            );
-          })}
-        </div>
-      ))}
-    </nav>
-  );
-
   return (
-    <div className="min-h-dvh flex bg-background text-foreground">
-      {/* Desktop Sidebar */}
-      <aside className="hidden lg:sticky lg:top-0 lg:h-dvh lg:flex lg:w-64 lg:shrink-0 lg:flex-col border-e border-border/85 bg-surface/90 backdrop-blur-md">
-        <div className="flex h-16 items-center gap-3 border-b border-border/75 px-5">
-          <BrandLogo />
-          <span className="font-[var(--font-display)] text-lg font-bold tracking-tight text-foreground">
-            Xboard
-          </span>
-        </div>
-
-        {renderNavigation()}
-
-        <div className="border-t border-border/75 p-3.5 space-y-2">
-          {userQuery.data && (
-            <Link
-              to="/profile"
-              className="flex items-center gap-3 rounded-xl bg-subtle/65 px-3 py-2.5 hover:bg-subtle transition-colors duration-150"
-            >
-              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-brand/15 text-xs font-semibold text-brand">
-                {avatarInitial}
-              </div>
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-xs font-medium text-foreground">{userEmail}</p>
-                <p className="text-xs text-secondary tabular-nums">
-                  {formatCents(userQuery.data.balance, currencySymbol)}
-                </p>
-              </div>
-            </Link>
-          )}
-          <button
-            type="button"
-            onClick={handleLogout}
-            className="flex w-full items-center gap-3 rounded-xl px-3.5 py-2 text-sm font-medium text-secondary hover:bg-danger/10 hover:text-danger transition-colors duration-150 cursor-pointer"
-          >
-            <LogOut className="h-4 w-4" />
-            <span>{t('nav.logout')}</span>
-          </button>
-        </div>
-      </aside>
-
-      {/* Mobile Drawer */}
-      {mobileOpen && (
-        <div className="fixed inset-0 z-50 lg:hidden">
-          <div
-            className="fixed inset-0 bg-slate-950/55 backdrop-blur-xs"
-            onClick={() => setMobileOpen(false)}
-          />
-          <aside className="fixed inset-y-0 start-0 z-50 flex w-72 flex-col border-e border-border bg-surface shadow-2xl">
-            <div className="flex h-15 items-center justify-between border-b border-border px-4">
-              <div className="flex items-center gap-2.5">
-                <BrandLogo />
-                <span className="font-[var(--font-display)] text-base font-bold">Xboard</span>
-              </div>
-              <Button variant="ghost" size="icon" onClick={() => setMobileOpen(false)}>
-                <X className="h-4 w-4" />
-              </Button>
-            </div>
-            {renderNavigation(() => setMobileOpen(false))}
-            <div className="border-t border-border p-3.5">
-              <button
-                type="button"
-                onClick={handleLogout}
-                className="flex w-full items-center gap-3 rounded-xl px-3.5 py-2.5 text-sm font-medium text-secondary hover:bg-danger/10 hover:text-danger transition-colors duration-150"
-              >
-                <LogOut className="h-4 w-4" />
-                <span>{t('nav.logout')}</span>
-              </button>
-            </div>
-          </aside>
-        </div>
-      )}
-
-      {/* Main Content Area */}
-      <div className="flex flex-1 flex-col min-w-0">
-        <header className="sticky top-0 z-30 flex h-16 items-center justify-between border-b border-border/75 bg-surface/80 backdrop-blur-md px-4 sm:px-7">
-          <div className="flex items-center gap-3">
-            <Button
-              variant="ghost"
-              size="icon"
-              className="lg:hidden"
-              onClick={() => setMobileOpen(true)}
-              aria-label="Open navigation"
-            >
-              <Menu className="h-5 w-5" />
-            </Button>
-            <div className="flex items-center gap-2.5 lg:hidden">
-              <BrandLogo />
-              <span className="font-[var(--font-display)] text-base font-bold">Xboard</span>
-            </div>
-            {activeNav && (
-              <span className="hidden lg:inline-block text-sm font-semibold text-foreground">
-                {activeNav.label}
-              </span>
-            )}
+    <>
+      <Sidebar aria-label="Xboard">
+        <SidebarHeader>
+          <div className="flex items-center gap-3 px-2 py-1.5">
+            <BrandLogo />
+            <span className="font-[var(--font-display)] text-lg font-bold tracking-tight">Xboard</span>
           </div>
+        </SidebarHeader>
 
-          <div className="flex items-center gap-2.5">
+        <SidebarContent>
+          {navGroups.map((group, groupIdx) => (
+            <SidebarGroup key={group[0].to}>
+              {groupIdx > 0 && <SidebarSeparator />}
+              <SidebarGroupContent>
+                <SidebarMenu>
+                  {group.map((item) => {
+                    const Icon = item.icon;
+                    return (
+                      <SidebarMenuItem key={item.to}>
+                        <SidebarMenuButton
+                          isActive={isActivePath(item.to)}
+                          tooltip={item.label}
+                          render={<Link to={item.to} onClick={closeOnMobile} />}
+                        >
+                          <Icon aria-hidden="true" />
+                          <span>{item.label}</span>
+                        </SidebarMenuButton>
+                      </SidebarMenuItem>
+                    );
+                  })}
+                </SidebarMenu>
+              </SidebarGroupContent>
+            </SidebarGroup>
+          ))}
+        </SidebarContent>
+
+        <SidebarFooter>
+          <SidebarMenu>
             {userQuery.data && (
-              <Link
-                to="/invites"
-                className="hidden sm:inline-flex items-center gap-2 rounded-xl border border-border/90 bg-subtle/60 px-3.5 py-1.5 text-xs font-medium text-foreground tabular-nums hover:border-brand/40 hover:bg-subtle transition-colors duration-150"
-              >
-                <Wallet className="h-3.5 w-3.5 text-brand" />
-                <span className="text-secondary">{t('common.balance')}</span>
-                <span className="font-semibold text-foreground">
-                  {formatCents(userQuery.data.balance, currencySymbol)}
-                </span>
-              </Link>
+              <SidebarMenuItem>
+                <SidebarMenuButton
+                  size="lg"
+                  isActive={false}
+                  render={<Link to="/profile" onClick={closeOnMobile} />}
+                >
+                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-brand/15 text-xs font-semibold text-brand">
+                    {avatarInitial}
+                  </span>
+                  <span className="min-w-0 flex-1 text-start">
+                    <span className="block truncate text-xs font-medium">{userEmail}</span>
+                    <span className="block text-xs text-secondary tabular-nums">
+                      {formatCents(userQuery.data.balance, currencySymbol)}
+                    </span>
+                  </span>
+                </SidebarMenuButton>
+              </SidebarMenuItem>
             )}
-            <TopControls />
-          </div>
-        </header>
+            <SidebarMenuItem>
+              <SidebarMenuButton onClick={handleLogout}>
+                <LogOut aria-hidden="true" />
+                <span>{t('nav.logout')}</span>
+              </SidebarMenuButton>
+            </SidebarMenuItem>
+          </SidebarMenu>
+        </SidebarFooter>
+      </Sidebar>
 
-        <main className="flex-1 mx-auto w-full max-w-6xl px-4 py-6 sm:px-7 sm:py-8">
-          <Suspense
-            fallback={
-              <div className="flex justify-center py-16">
-                <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
-              </div>
-            }
+      <SidebarInset>
+        <Toolbar
+          aria-label={activeNav?.label ?? 'Xboard'}
+          className="px-3 sm:px-5"
+          style={{ position: 'absolute', inset: '0 0 auto', height: TOOLBAR_DEPTH, zIndex: 1 }}
+          items={[
+            <SidebarTrigger key="trigger" aria-label="Toggle navigation" />,
+            <ToolbarTitle key="title" title={activeNav?.label ?? 'Xboard'} />,
+            'spacer',
+            <TopControls key="controls" />,
+          ]}
+        />
+        <ScrollArea ref={scrollRef} bar={TOOLBAR_DEPTH} className="xb-app-scroll">
+          <div
+            className={cn(
+              'w-full',
+              isAiFullBleed ? 'flex min-h-0 flex-col' : 'mx-auto max-w-6xl px-4 pt-2 pb-8 sm:px-7',
+            )}
           >
-            <Outlet />
-          </Suspense>
-        </main>
-      </div>
-    </div>
+            <Suspense
+              fallback={
+                <div className="flex justify-center py-16">
+                  <Spinner aria-label={t('common.loading')} />
+                </div>
+              }
+            >
+              <Outlet />
+            </Suspense>
+          </div>
+        </ScrollArea>
+      </SidebarInset>
+    </>
   );
 }

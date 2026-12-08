@@ -6,15 +6,9 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { ApiRequestError, apiClient, type Schemas, unwrapEnvelope } from '@/api/client';
 import { Button } from '@/components/ui/button';
-import { SegmentedControl } from '@/components/ui/controls';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
-import { Input } from '@/components/ui/input';
+import { Card, SegmentedControl } from '@/components/ui/controls';
+import { Modal } from '@/components/ui/dialog';
+import { Input, Select } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import {
   formatBytes,
@@ -22,9 +16,10 @@ import {
   PLAN_PERIOD_KEYS,
   type PlanPeriodKey,
 } from '@/lib/format';
-import { cn } from '@/lib/utils';
 import { useI18n } from '@/providers/i18n';
 import { useToast } from '@/providers/toast';
+import { Glass, RadioGroup } from "glisse";
+
 
 interface AvailablePeriod {
   key: PlanPeriodKey;
@@ -183,29 +178,41 @@ export function PlansPage() {
 
   return (
     <div className="space-y-7">
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+      <div className="space-y-4">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-foreground">{t('plan.title')}</h1>
           <p className="mt-1 text-sm text-secondary">{t('plan.subtitle')}</p>
         </div>
 
-        {tagOptions.length > 0 && (
-          <SegmentedControl
-            options={tagOptions}
-            value={selectedTag}
-            onChange={setSelectedTag}
-          />
-        )}
+        {tagOptions.length > 0 &&
+          (tagOptions.length <= 5 ? (
+            <div className="xb-segmented-scroll">
+              <SegmentedControl
+                aria-label={t('plan.title')}
+                items={tagOptions}
+                value={selectedTag}
+                onValueChange={setSelectedTag}
+              />
+            </div>
+          ) : (
+            <Select
+              aria-label={t('plan.title')}
+              className="w-full sm:w-72"
+              items={tagOptions}
+              value={selectedTag}
+              onValueChange={(next) => setSelectedTag(next ?? 'ALL')}
+            />
+          ))}
       </div>
 
       {plansQuery.isLoading ? (
-        <div className="xb-surface rounded-2xl p-8 text-sm text-secondary">
+        <Card className="rounded-2xl p-8 text-sm text-secondary">
           {t('common.loading')}
-        </div>
+        </Card>
       ) : filteredPlans.length === 0 ? (
-        <div className="xb-surface rounded-2xl p-10 text-center text-sm text-secondary">
+        <Card className="rounded-2xl p-10 text-center text-sm text-secondary">
           {t('common.empty')}
-        </div>
+        </Card>
       ) : (
         <div className="grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3">
           {filteredPlans.map((plan) => {
@@ -218,9 +225,9 @@ export function PlansPage() {
               periods.length === 0;
 
             return (
-              <div
+              <Card
                 key={plan.id}
-                className="xb-surface-interactive flex flex-col justify-between rounded-2xl p-6 sm:p-7"
+                className="flex flex-col justify-between rounded-2xl p-6 sm:p-7"
               >
                 <div>
                   <div>
@@ -284,126 +291,122 @@ export function PlansPage() {
                     {isSoldOut ? t('plan.soldOut') : t('plan.selectPlan')}
                   </Button>
                 </div>
-              </div>
+              </Card>
             );
           })}
         </div>
       )}
 
       {/* Billing Cycle & Coupon Trial Modal */}
-      <Dialog
+      <Modal
         open={checkoutPlan !== null}
         onOpenChange={(open) => {
           if (!open) setCheckoutPlan(null);
         }}
+        width="lg"
+        title={t('plan.checkoutTitle')}
+        footer={
+          <Button
+            type="button"
+            className="w-full"
+            loading={createOrderMutation.isPending}
+            onClick={() => createOrderMutation.mutate()}
+          >
+            {t('plan.createOrderBtn')}
+          </Button>
+        }
       >
-        <DialogContent className="max-w-lg">
-          {checkoutPlan && (
-            <>
-              <DialogHeader>
-                <DialogTitle>{t('plan.checkoutTitle')}</DialogTitle>
-                <DialogDescription>{checkoutPlan.name}</DialogDescription>
-              </DialogHeader>
+        {checkoutPlan && (
+          <div className="space-y-5">
+            <p className="text-sm text-secondary">{checkoutPlan.name}</p>
 
-              <div className="space-y-5">
-                <div className="space-y-2.5">
-                  <Label>{t('plan.choosePeriod')}</Label>
-                  <div className="grid grid-cols-2 gap-2.5">
-                    {modalPeriods.map((period) => {
-                      const active = period.key === selectedPeriod;
-                      return (
-                        <button
-                          key={period.key}
-                          type="button"
-                          onClick={() => {
-                            setSelectedPeriod(period.key);
-                            if (
-                              appliedCoupon?.limit_period &&
-                              appliedCoupon.limit_period.length > 0 &&
-                              !appliedCoupon.limit_period.includes(period.key)
-                            ) {
-                              setAppliedCoupon(null);
-                            }
-                          }}
-                          className={cn(
-                            'flex items-center justify-between rounded-xl border px-3.5 py-3 text-start text-sm transition-[border-color,background-color,color] duration-180 cursor-pointer tabular-nums',
-                            active
-                              ? 'border-brand bg-brand-soft text-brand font-semibold'
-                              : 'border-border bg-surface text-foreground hover:bg-subtle/60',
-                          )}
-                        >
-                          <span>{t(`plan.period.${period.key}`)}</span>
-                          <span className="font-semibold">
-                            {formatCents(period.priceCents, currencySymbol)}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
+            <div className="space-y-2.5">
+              <Label>{t('plan.choosePeriod')}</Label>
+              <RadioGroup
+                aria-label={t('plan.choosePeriod')}
+                name="billing_period"
+                className="grid grid-cols-2 gap-2.5"
+                items={modalPeriods.map((period) => ({
+                  value: period.key,
+                  label: (
+                    <span className="flex flex-1 items-center justify-between gap-3">
+                      <span>{t(`plan.period.${period.key}`)}</span>
+                      <span className="font-semibold">
+                        {formatCents(period.priceCents, currencySymbol)}
+                      </span>
+                    </span>
+                  ),
+                }))}
+                value={selectedPeriod}
+                onValueChange={(next) => {
+                  const period = modalPeriods.find((item) => item.key === next);
+                  if (!period) return;
+                  setSelectedPeriod(period.key);
+                  if (
+                    appliedCoupon?.limit_period &&
+                    appliedCoupon.limit_period.length > 0 &&
+                    !appliedCoupon.limit_period.includes(period.key)
+                  ) {
+                    setAppliedCoupon(null);
+                  }
+                }}
+              />
+            </div>
 
-                <div className="space-y-2">
-                  <Label htmlFor="coupon-input">{t('plan.couponLabel')}</Label>
-                  <div className="flex items-center gap-2">
-                    <Input
-                      id="coupon-input"
-                      value={couponInput}
-                      onChange={(e) => {
-                        setCouponInput(e.target.value);
-                        if (appliedCoupon && e.target.value.trim() !== appliedCoupon.code) {
-                          setAppliedCoupon(null);
-                        }
-                      }}
-                      placeholder={t('plan.couponPlaceholder')}
-                    />
-                    <Button
-                      type="button"
-                      variant="outline"
-                      disabled={!couponInput.trim() || couponMutation.isPending}
-                      onClick={() => couponMutation.mutate()}
-                    >
-                      <Tag className="h-4 w-4" />
-                      <span>{t('plan.verifyCoupon')}</span>
-                    </Button>
-                  </div>
-                  {appliedCoupon && (
-                    <p className="inline-flex items-center gap-1.5 text-xs font-medium text-success">
-                      <Check className="h-3.5 w-3.5" />
-                      <span>{t('plan.couponApplied', { name: appliedCoupon.name })}</span>
-                    </p>
-                  )}
-                </div>
-
-                <div className="space-y-2 rounded-xl bg-subtle/65 p-4 text-sm tabular-nums">
-                  <div className="flex items-center justify-between text-secondary">
-                    <span>{t('plan.subtotal')}</span>
-                    <span>{formatCents(basePriceCents, currencySymbol)}</span>
-                  </div>
-                  {discountCents > 0 && (
-                    <div className="flex items-center justify-between text-success">
-                      <span>{t('plan.discount')}</span>
-                      <span>-{formatCents(discountCents, currencySymbol)}</span>
-                    </div>
-                  )}
-                  <div className="flex items-center justify-between border-t border-border/80 pt-2.5 text-base font-bold text-foreground">
-                    <span>{t('plan.estimatedTotal')}</span>
-                    <span>{formatCents(estimatedTotalCents, currencySymbol)}</span>
-                  </div>
-                </div>
-
+            <div className="space-y-2">
+              <Label htmlFor="coupon-input">{t('plan.couponLabel')}</Label>
+              <div className="flex items-center gap-2">
+                <Input
+                  id="coupon-input"
+                  size="lg"
+                  className="flex-1"
+                  value={couponInput}
+                  onValueChange={(value) => {
+                    setCouponInput(value);
+                    if (appliedCoupon && value.trim() !== appliedCoupon.code) {
+                      setAppliedCoupon(null);
+                    }
+                  }}
+                  placeholder={t('plan.couponPlaceholder')}
+                />
                 <Button
                   type="button"
-                  className="w-full"
-                  disabled={createOrderMutation.isPending}
-                  onClick={() => createOrderMutation.mutate()}
+                  variant="outline"
+                  icon={<Tag />}
+                  loading={couponMutation.isPending}
+                  disabled={!couponInput.trim()}
+                  onClick={() => couponMutation.mutate()}
                 >
-                  {t('plan.createOrderBtn')}
+                  {t('plan.verifyCoupon')}
                 </Button>
               </div>
-            </>
-          )}
-        </DialogContent>
-      </Dialog>
+              {appliedCoupon && (
+                <p className="inline-flex items-center gap-1.5 text-xs font-medium text-success">
+                  <Check className="h-3.5 w-3.5" />
+                  <span>{t('plan.couponApplied', { name: appliedCoupon.name })}</span>
+                </p>
+              )}
+            </div>
+
+            <Glass variant="regular" className="space-y-2 rounded-xl p-4 text-sm tabular-nums">
+              <div className="flex items-center justify-between text-secondary">
+                <span>{t('plan.subtotal')}</span>
+                <span>{formatCents(basePriceCents, currencySymbol)}</span>
+              </div>
+              {discountCents > 0 && (
+                <div className="flex items-center justify-between text-success">
+                  <span>{t('plan.discount')}</span>
+                  <span>-{formatCents(discountCents, currencySymbol)}</span>
+                </div>
+              )}
+              <div className="flex items-center justify-between border-t border-border/80 pt-2.5 text-base font-bold text-foreground">
+                <span>{t('plan.estimatedTotal')}</span>
+                <span>{formatCents(estimatedTotalCents, currencySymbol)}</span>
+              </div>
+            </Glass>
+          </div>
+        )}
+      </Modal>
     </div>
   );
 }

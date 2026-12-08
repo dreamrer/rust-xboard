@@ -12,6 +12,7 @@ import {
   tableFeatures,
   useTable,
 } from '@tanstack/react-table';
+import { Glass } from 'glisse';
 import { ArrowDown, ArrowUp, ArrowUpDown, ChevronLeft, ChevronRight } from 'lucide-react';
 import { useState } from 'react';
 import { Button } from '@/components/ui/button';
@@ -89,7 +90,7 @@ export function DataTable<TData extends RowData>({
     : 1;
 
   return (
-    <div className="xb-surface overflow-hidden rounded-2xl">
+    <Glass variant="regular" className="overflow-hidden rounded-2xl">
       <div className="overflow-x-auto">
         <table className="w-full text-left text-sm">
           <thead>
@@ -170,7 +171,7 @@ export function DataTable<TData extends RowData>({
       </div>
 
       {pagination && (
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border/80 bg-subtle/25 px-4 py-3 text-xs text-secondary tabular-nums">
+        <Glass variant="regular" className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs text-secondary tabular-nums">
           <span>
             共 <strong className="font-semibold text-foreground">{pagination.total}</strong> 条记录 · 第{' '}
             {pagination.page} / {totalPages} 页
@@ -197,8 +198,8 @@ export function DataTable<TData extends RowData>({
               <ChevronRight className="h-3.5 w-3.5" />
             </Button>
           </div>
-        </div>
+        </Glass>
       )}
-    </div>
+    </Glass>
   );
 }

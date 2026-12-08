@@ -21,8 +21,7 @@ export default defineConfig({
           if (
             id.includes('node_modules/react/') ||
             id.includes('node_modules/react-dom/') ||
-            id.includes('node_modules/@tanstack/') ||
-            id.includes('node_modules/@radix-ui/')
+            id.includes('node_modules/@tanstack/')
           ) {
             return 'vendor';
           }
@@ -38,7 +37,7 @@ export default defineConfig({
         target: process.env.VITE_API_PROXY_TARGET ?? 'http://127.0.0.1:8080',
         changeOrigin: true,
       },
-      '/s': {
+      '/s/': {
         target: process.env.VITE_API_PROXY_TARGET ?? 'http://127.0.0.1:8080',
         changeOrigin: true,
       },

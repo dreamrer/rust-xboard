@@ -26,6 +26,7 @@ import {
   type Schemas,
   unwrapEnvelope,
 } from '@/api/client';
+import { ActionToolbar } from '@/components/ui/action-toolbar';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/controls';
 import {
@@ -35,7 +36,7 @@ import {
   DialogTitle,
   DrawerContent,
 } from '@/components/ui/dialog';
-import { Input, Select, Textarea } from '@/components/ui/input';
+import { FormSelect, Input, Textarea } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import {
   centsToYuanString,
@@ -45,6 +46,8 @@ import {
   parseYuanToCents,
 } from '@/lib/format';
 import { useToast } from '@/providers/toast';
+import { Glass } from "glisse";
+
 
 const planFormSchema = z.object({
   name: z.string().trim().min(1, '请输入套餐名称'),
@@ -93,14 +96,16 @@ function SortablePlanRow({
       className="hover:bg-subtle/35 transition-colors duration-150"
     >
       <td className="px-3 py-3 w-10">
-        <button
+        <Button
           type="button"
-          className="text-muted hover:text-foreground cursor-grab active:cursor-grabbing"
+          variant="ghost"
+          size="icon"
+          icon={<GripVertical />}
+          aria-label="拖拽排序"
+          className="cursor-grab active:cursor-grabbing"
           {...attributes}
           {...listeners}
-        >
-          <GripVertical className="h-4 w-4" />
-        </button>
+        />
       </td>
       <td className="px-3 py-3 font-mono text-xs text-secondary">#{plan.id}</td>
       <td className="px-3 py-3">
@@ -136,14 +141,13 @@ function SortablePlanRow({
         />
       </td>
       <td className="px-3 py-3 text-right">
-        <div className="inline-flex items-center gap-1">
-          <Button type="button" variant="ghost" size="icon" onClick={() => onEdit(plan)}>
-            <Edit3 className="h-3.5 w-3.5" />
-          </Button>
-          <Button type="button" variant="ghost" size="icon" onClick={() => onDelete(plan.id)}>
-            <Trash2 className="h-3.5 w-3.5 text-danger" />
-          </Button>
-        </div>
+        <ActionToolbar
+          label={`套餐 ${plan.name} 操作`}
+          items={[
+            { label: '编辑套餐', icon: <Edit3 />, onSelect: () => onEdit(plan) },
+            { label: '删除套餐', icon: <Trash2 className="text-danger" />, onSelect: () => onDelete(plan.id) },
+          ]}
+        />
       </td>
     </tr>
   );
@@ -372,7 +376,7 @@ export function PlansPage() {
         </Button>
       </div>
 
-      <div className="overflow-hidden rounded-xl border border-border bg-surface">
+      <Glass variant="regular" className="overflow-hidden rounded-xl">
         <div className="overflow-x-auto">
           <DndContext
             sensors={sensors}
@@ -421,7 +425,7 @@ export function PlansPage() {
             </table>
           </DndContext>
         </div>
-      </div>
+      </Glass>
 
       <Dialog open={drawerOpen} onOpenChange={setDrawerOpen}>
         <DrawerContent className="max-w-2xl">
@@ -442,14 +446,14 @@ export function PlansPage() {
 
               <div className="space-y-1.5">
                 <Label>绑定节点权限组</Label>
-                <Select {...form.register('groupId')}>
+                <FormSelect control={form.control} name="groupId">
                   <option value="">请选择权限组</option>
                   {(groupsQuery.data ?? []).map((g) => (
                     <option key={g.id} value={String(g.id)}>
                       {g.name}
                     </option>
                   ))}
-                </Select>
+                </FormSelect>
               </div>
 
               <div className="space-y-1.5">
@@ -459,14 +463,14 @@ export function PlansPage() {
 
               <div className="space-y-1.5">
                 <Label>流量重置策略</Label>
-                <Select {...form.register('resetTrafficMethod')}>
+                <FormSelect control={form.control} name="resetTrafficMethod">
                   <option value="">跟随系统全局设置</option>
                   <option value="0">每月 1 号重置</option>
                   <option value="1">按订单日按月重置</option>
                   <option value="2">不重置流量（一次性）</option>
                   <option value="3">每年 1 月 1 日重置</option>
                   <option value="4">按订单日按年重置</option>
-                </Select>
+                </FormSelect>
               </div>
 
               <div className="grid grid-cols-3 gap-2 sm:col-span-2">

@@ -1,0 +1,16 @@
+diff --git a/dist/index.js b/dist/index.js
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -1759,3 +1759,3 @@
+-const drawsWhole = (source) => MEDIA.test(source.tagName) && !!stage$1();
++const drawsWhole = (source) => MEDIA.test(source.tagName) && !!stage$1() && document.documentElement.getAttribute("data-glisse-renderer") !== "svg";
+ /** Whether there's WebGL 2 to draw glass with at all. */
+ const drawsGlass = () => !!stage$1();
+diff --git a/dist/index.cjs b/dist/index.cjs
+--- a/dist/index.cjs
++++ b/dist/index.cjs
+@@ -1760,3 +1760,3 @@
+-const drawsWhole = (source) => MEDIA.test(source.tagName) && !!stage$1();
++const drawsWhole = (source) => MEDIA.test(source.tagName) && !!stage$1() && document.documentElement.getAttribute("data-glisse-renderer") !== "svg";
+ /** Whether there's WebGL 2 to draw glass with at all. */
+ const drawsGlass = () => !!stage$1();

@@ -11,6 +11,7 @@ import {
   type Schemas,
   unwrapEnvelope,
 } from '@/api/client';
+import { ActionToolbar } from '@/components/ui/action-toolbar';
 import { Button } from '@/components/ui/button';
 import { type ColumnDef, DataTable } from '@/components/ui/data-table';
 import {
@@ -129,24 +130,13 @@ export function NodeGroupsPage() {
         header: '操作',
         enableSorting: false,
         cell: ({ row }) => (
-          <div className="inline-flex items-center gap-1">
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              onClick={() => openModal(row.original)}
-            >
-              <Edit3 className="h-3.5 w-3.5" />
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              onClick={() => dropMutation.mutate(row.original.id)}
-            >
-              <Trash2 className="h-3.5 w-3.5 text-danger" />
-            </Button>
-          </div>
+          <ActionToolbar
+            label={`权限组 ${row.original.name} 操作`}
+            items={[
+              { label: '编辑权限组', icon: <Edit3 />, onSelect: () => openModal(row.original) },
+              { label: '删除权限组', icon: <Trash2 className="text-danger" />, onSelect: () => dropMutation.mutate(row.original.id) },
+            ]}
+          />
         ),
       },
     ],

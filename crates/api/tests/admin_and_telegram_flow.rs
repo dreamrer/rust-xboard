@@ -3395,3 +3395,104 @@ async fn admin_manual_mark_paid_separates_flag_from_gateway_callback_no_across_s
         );
     }
 }
+
+#[tokio::test]
+async fn admin_generic_config_save_rejects_case_insensitive_ai_setting_keys() {
+    let (app, h, admin_jwt, _member_jwt) = build_test_app();
+
+    for payload in [
+        json!({ "AI_ENABLE": true }),
+        json!({ " Ai_User_Daily_Token_Quota ": -1 }),
+        json!({ "AI_GLOBAL_DAILY_TOKEN_QUOTA": 999_999_999 }),
+        json!({ "AI_USER_DAILY_REQUEST_QUOTA": 999_999 }),
+        json!({ "AI_USER_RATE_PER_MINUTE": 100 }),
+        json!({ "AI_RETENTION_DAYS": 9999 }),
+    ] {
+        let (status, body) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/secret-admin-x9/config/save",
+            Some(&admin_jwt),
+            Some(payload.clone()),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "generic config/save must reject {payload}, got {status}: {body}"
+        );
+    }
+
+    let settings = h.settings.lock().unwrap();
+    for forbidden in [
+        "ai_enable",
+        "AI_ENABLE",
+        "ai_user_daily_token_quota",
+        " Ai_User_Daily_Token_Quota ",
+        "ai_global_daily_token_quota",
+        "ai_user_daily_request_quota",
+        "AI_USER_DAILY_REQUEST_QUOTA",
+        "ai_user_rate_per_minute",
+        "ai_retention_days",
+        "AI_RETENTION_DAYS",
+    ] {
+        assert!(
+            !settings.contains_key(forbidden),
+            "forbidden AI config key {forbidden} must not be persisted via generic config/save"
+        );
+    }
+}
+
+#[tokio::test]
+async fn admin_ai_provider_test_long_running_route_enforces_secure_path_and_admin_auth() {
+    let (app, h, admin_jwt, member_jwt) = build_test_app();
+    let sample_body = json!({
+        "name": "Test",
+        "base_url": "https://api.openai.com/v1",
+        "model": "gpt-4o-mini",
+        "api_key": "sk-super-secret-do-not-audit"
+    });
+
+    // Wrong secure_path must be rejected with 404 by admin_secure_path_and_audit_middleware.
+    let (st_wrong_path, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v2/wrong-path/ai/provider/test",
+        Some(&admin_jwt),
+        Some(sample_body.clone()),
+    )
+    .await;
+    assert_eq!(st_wrong_path, StatusCode::NOT_FOUND);
+
+    // Non-admin user must be rejected with 403.
+    let (st_member, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v2/secret-admin-x9/ai/provider/test",
+        Some(&member_jwt),
+        Some(sample_body.clone()),
+    )
+    .await;
+    assert_eq!(st_member, StatusCode::FORBIDDEN);
+
+    // Admin user reaches the mounted long-running handler (500 in in-memory harness where ai_service is None, not 404).
+    let (st_admin, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v2/secret-admin-x9/ai/provider/test",
+        Some(&admin_jwt),
+        Some(sample_body),
+    )
+    .await;
+    assert_eq!(st_admin, StatusCode::INTERNAL_SERVER_ERROR);
+
+    // Verify audit middleware ran on the long-running route and redacted api_key.
+    let logs = h.audit_logs.lock().unwrap();
+    for log in logs.iter() {
+        let serialized = serde_json::to_string(log).unwrap();
+        assert!(
+            !serialized.contains("sk-super-secret-do-not-audit"),
+            "audit log leaked api_key: {serialized}"
+        );
+    }
+}

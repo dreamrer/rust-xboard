@@ -39,6 +39,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     } else {
       root.classList.remove('dark');
     }
+    root.setAttribute('data-theme', theme);
     try {
       window.localStorage.setItem(THEME_STORAGE_KEY, theme);
     } catch {

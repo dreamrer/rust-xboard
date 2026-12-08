@@ -12,7 +12,10 @@ import { Button } from '@/components/ui/button';
 import { Switch, Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/controls';
 import { Input, Select, Textarea } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { cn } from '@/lib/utils';
 import { useToast } from '@/providers/toast';
+import { Glass } from "glisse";
+
 
 type ConfigRecord = Record<string, unknown>;
 
@@ -262,29 +265,30 @@ export function SettingsPage() {
       </div>
 
       {/* Optional Redis Cache Live Toggle */}
-      <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-border bg-surface px-5 py-4">
-        <div className="flex items-start gap-3">
-          <div className="mt-0.5 rounded-lg bg-brand-soft p-2 text-brand">
+      <Glass variant="regular" className="flex flex-col items-start gap-4 rounded-xl px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex min-w-0 items-start gap-3">
+          <div className="mt-0.5 shrink-0 rounded-lg bg-brand-soft p-2 text-brand">
             <Database className="h-4 w-4" />
           </div>
-          <div className="space-y-1">
+          <div className="min-w-0 space-y-1">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-sm font-semibold text-foreground">启用 Redis 缓存</span>
               <span
-                className={
+                className={cn(
+                  'max-w-full rounded-lg px-2.5 py-0.5 text-xs font-medium wrap-anywhere',
                   redisCacheQuery.data?.state === 'active'
-                    ? 'inline-flex items-center rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-xs font-medium text-emerald-600 dark:text-emerald-400'
+                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
                     : redisCacheQuery.data?.state === 'fallback'
-                      ? 'inline-flex items-center rounded-full bg-amber-500/15 px-2.5 py-0.5 text-xs font-medium text-amber-600 dark:text-amber-400'
-                      : 'inline-flex items-center rounded-full bg-muted px-2.5 py-0.5 text-xs font-medium text-secondary'
-                }
+                      ? 'bg-amber-500/15 text-amber-800 dark:text-amber-400'
+                      : 'bg-subtle text-secondary',
+                )}
               >
                 {toggleRedisCacheMutation.isPending
                   ? '正在测试 Redis 连接...'
                   : (redisCacheQuery.data?.message ?? '加载状态中...')}
               </span>
             </div>
-            <p className="text-xs text-secondary">
+            <p className="text-xs wrap-anywhere text-secondary">
               {redisCacheQuery.data?.state === 'fallback' && redisCacheQuery.data.last_error
                 ? `最近错误：${redisCacheQuery.data.last_error}`
                 : `开启前将自动测试部署环境变量 ${redisCacheQuery.data?.cluster ? 'REDIS_NODES' : 'REDIS_URL'}；若 Redis 临时断开将自动回退 PostgreSQL，恢复后自动重连。`}
@@ -292,22 +296,24 @@ export function SettingsPage() {
           </div>
         </div>
         <Switch
+          aria-label="启用 Redis 缓存"
+          className="self-end sm:self-auto"
           checked={Boolean(redisCacheQuery.data?.enabled)}
           disabled={toggleRedisCacheMutation.isPending || redisCacheQuery.isLoading}
           onCheckedChange={(checked) => toggleRedisCacheMutation.mutate({ enabled: checked })}
         />
-      </div>
+      </Glass>
 
       {/* Standalone vs Redis Cluster live switch */}
-      <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-border bg-surface px-5 py-4">
-        <div className="flex items-start gap-3">
-          <div className="mt-0.5 rounded-lg bg-brand-soft p-2 text-brand">
+      <Glass variant="regular" className="flex flex-col items-start gap-4 rounded-xl px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex min-w-0 items-start gap-3">
+          <div className="mt-0.5 shrink-0 rounded-lg bg-brand-soft p-2 text-brand">
             <Database className="h-4 w-4" />
           </div>
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-sm font-semibold text-foreground">使用 Redis Cluster</span>
-              <span className="inline-flex items-center rounded-full bg-muted px-2.5 py-0.5 text-xs font-medium text-secondary">
+              <span className="rounded-full bg-subtle px-2.5 py-0.5 text-xs font-medium text-secondary">
                 {redisCacheQuery.data?.cluster ? 'Cluster 模式' : '单节点模式'}
               </span>
             </div>
@@ -319,6 +325,8 @@ export function SettingsPage() {
           </div>
         </div>
         <Switch
+          aria-label="使用 Redis Cluster"
+          className="self-end sm:self-auto"
           checked={Boolean(redisCacheQuery.data?.cluster)}
           disabled={
             toggleRedisCacheMutation.isPending ||
@@ -332,7 +340,7 @@ export function SettingsPage() {
             })
           }
         />
-      </div>
+      </Glass>
 
       <Tabs defaultValue="site" className="space-y-5">
         <TabsList>
@@ -346,7 +354,7 @@ export function SettingsPage() {
         </TabsList>
 
         {/* 1. Site */}
-        <TabsContent value="site" className="rounded-xl border border-border bg-surface p-6 space-y-5">
+        <TabsContent value="site" className="rounded-xl p-6 space-y-5">
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div className="space-y-1.5">
               <Label>站点名称 (app_name)</Label>
@@ -479,7 +487,7 @@ export function SettingsPage() {
         </TabsContent>
 
         {/* 2. Security & Captcha */}
-        <TabsContent value="safe" className="rounded-xl border border-border bg-surface p-6 space-y-5">
+        <TabsContent value="safe" className="rounded-xl p-6 space-y-5">
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div className="space-y-1.5">
               <Label>管理后台安全入口路径 (secure_path)</Label>
@@ -606,7 +614,7 @@ export function SettingsPage() {
 
         {/* 3. Email & Templates */}
         <TabsContent value="email" className="space-y-5">
-          <div className="rounded-xl border border-border bg-surface p-6 space-y-5">
+          <Glass variant="regular" className="rounded-xl p-6 space-y-5">
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
               <div className="space-y-1.5">
                 <Label>SMTP 服务器地址</Label>
@@ -699,10 +707,10 @@ export function SettingsPage() {
                 </Button>
               </div>
             </div>
-          </div>
+          </Glass>
 
           {/* Mail Template Editor */}
-          <div className="rounded-xl border border-border bg-surface p-6 space-y-4">
+          <Glass variant="regular" className="rounded-xl p-6 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h3 className="text-sm font-semibold text-foreground">邮件 HTML 模板定制</h3>
@@ -758,13 +766,13 @@ export function SettingsPage() {
                 <span>保存邮件模板</span>
               </Button>
             </div>
-          </div>
+          </Glass>
         </TabsContent>
 
         {/* 4. Subscribe & Templates */}
         <TabsContent
           value="subscribe"
-          className="rounded-xl border border-border bg-surface p-6 space-y-5"
+          className="rounded-xl p-6 space-y-5"
         >
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div className="space-y-1.5">
@@ -869,7 +877,7 @@ export function SettingsPage() {
         {/* 5. Server Node Sync */}
         <TabsContent
           value="server"
-          className="rounded-xl border border-border bg-surface p-6 space-y-5"
+          className="rounded-xl p-6 space-y-5"
         >
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div className="space-y-1.5 sm:col-span-2">
@@ -938,7 +946,7 @@ export function SettingsPage() {
         {/* 6. Invite & Commission */}
         <TabsContent
           value="invite"
-          className="rounded-xl border border-border bg-surface p-6 space-y-5"
+          className="rounded-xl p-6 space-y-5"
         >
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
             <div className="space-y-1.5">
@@ -1031,7 +1039,7 @@ export function SettingsPage() {
         {/* 7. Telegram Bot */}
         <TabsContent
           value="telegram"
-          className="rounded-xl border border-border bg-surface p-6 space-y-5"
+          className="rounded-xl p-6 space-y-5"
         >
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div className="space-y-1.5">

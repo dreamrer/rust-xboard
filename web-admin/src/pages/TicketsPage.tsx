@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Lock, Search, Send } from 'lucide-react';
+import { Lock, Send } from 'lucide-react';
 import { type FormEvent, useEffect, useState } from 'react';
 import {
   ApiRequestError,
@@ -9,10 +9,12 @@ import {
   unwrapEnvelope,
 } from '@/api/client';
 import { Button } from '@/components/ui/button';
-import { Input, Select, Textarea } from '@/components/ui/input';
+import { SearchField, Select, Textarea } from '@/components/ui/input';
 import { formatDateTime } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { useToast } from '@/providers/toast';
+import { Glass } from "glisse";
+
 
 interface AdminTicketMessage {
   id: number;
@@ -203,14 +205,15 @@ export function TicketsPage() {
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
-          <div className="relative w-56">
-            <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-muted" />
-            <Input
+        <search className="flex items-center gap-2">
+          <div className="w-56">
+            <SearchField
+              aria-label="按用户邮箱筛选工单"
+              name="ticket_email"
+              enterKeyHint="search"
               placeholder="按用户邮箱筛选..."
               value={emailSearch}
-              onChange={(e) => setEmailSearch(e.target.value)}
-              className="pl-9"
+              onValueChange={setEmailSearch}
             />
           </div>
           <Select
@@ -222,12 +225,12 @@ export function TicketsPage() {
             <option value="1">已结单</option>
             <option value="ALL">全部工单</option>
           </Select>
-        </div>
+        </search>
       </div>
 
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
         {/* Left Ticket Queue */}
-        <aside className="rounded-xl border border-border bg-surface overflow-hidden lg:col-span-4">
+        <Glass variant="regular" className="rounded-xl overflow-hidden lg:col-span-4">
           {tickets.length === 0 ? (
             <div className="p-8 text-center text-sm text-secondary">当前队列暂无工单</div>
           ) : (
@@ -270,10 +273,10 @@ export function TicketsPage() {
               })}
             </div>
           )}
-        </aside>
+        </Glass>
 
         {/* Right Conversation Workbench */}
-        <section className="flex flex-col rounded-xl border border-border bg-surface overflow-hidden lg:col-span-8 min-h-112">
+        <Glass variant="regular" className="flex flex-col rounded-xl overflow-hidden lg:col-span-8 min-h-112">
           {!detail ? (
             <div className="flex flex-1 items-center justify-center p-8 text-sm text-secondary">
               请在左侧选择一条工单开始处理
@@ -320,16 +323,16 @@ export function TicketsPage() {
                         <span>{isAdminReply ? '管理员' : '用户'}</span>
                         <span>{formatDateTime(msg.created_at)}</span>
                       </div>
-                      <div
+                      <Glass variant="regular"
                         className={cn(
-                          'rounded-xl px-4 py-2.5 text-sm whitespace-pre-wrap break-words leading-relaxed',
+                          "rounded-xl px-4 py-2.5 text-sm whitespace-pre-wrap break-words leading-relaxed",
                           isAdminReply
-                            ? 'bg-brand text-brand-fg'
-                            : 'border border-border bg-subtle/60 text-foreground',
+                            ? "bg-brand text-brand-fg"
+                            : "text-foreground",
                         )}
                       >
                         {msg.message}
-                      </div>
+                      </Glass>
                     </div>
                   );
                 })}
@@ -358,7 +361,7 @@ export function TicketsPage() {
               )}
             </>
           )}
-        </section>
+        </Glass>
       </div>
     </div>
   );

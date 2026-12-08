@@ -31,6 +31,7 @@ impl AiService {
     ) -> AppResult<Self> {
         let http = reqwest::Client::builder()
             .user_agent(concat!("Xboard-AI/", env!("CARGO_PKG_VERSION")))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|err| AppError::Internal(anyhow::anyhow!(err)))?;
         Ok(Self {
@@ -74,6 +75,11 @@ impl AiService {
         validate_provider_request(req)?;
         let ai_enabled = self.get_settings().await?.enabled;
         let mut tx = self.db.begin().await?;
+        // Serialize provider mutations (first-provider default assignment, default switching,
+        // deletion, and key clearing) to eliminate TOCTOU races and unique-default collisions.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('v2_ai_provider'))")
+            .execute(&mut *tx)
+            .await?;
         let existing = if let Some(id) = req.id {
             Some(
                 sqlx::query_as::<_, AiProvider>(
@@ -106,6 +112,14 @@ impl AiService {
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty());
+        if let Some(ref existing_row) = existing {
+            ensure_saved_key_reuse_allowed(
+                &existing_row.base_url,
+                &base_url,
+                existing_row.api_key_ciphertext.is_some(),
+                new_key.is_some(),
+            )?;
+        }
         let encrypted = if let Some(key) = new_key {
             Some(self.crypto()?.encrypt(key)?)
         } else {
@@ -203,20 +217,42 @@ impl AiService {
     }
 
     pub async fn delete_provider(&self, id: i64) -> AppResult<bool> {
-        let provider = self.provider_by_id(id).await?;
+        let mut tx = self.db.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('v2_ai_provider'))")
+            .execute(&mut *tx)
+            .await?;
+        let provider = sqlx::query_as::<_, AiProvider>(
+            "SELECT * FROM v2_ai_provider WHERE id = $1 FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AppError::NotFound("AI 供应商配置不存在".into()))?;
         if provider.is_default {
             return Err(AppError::validation("请先设置其他默认供应商，再删除该配置"));
         }
         let result = sqlx::query("DELETE FROM v2_ai_provider WHERE id = $1")
             .bind(id)
-            .execute(&self.db)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(result.rows_affected() == 1)
     }
 
     pub async fn clear_provider_key(&self, id: i64) -> AppResult<AiProviderDto> {
-        let provider = self.provider_by_id(id).await?;
-        if provider.is_default && self.get_settings().await?.enabled {
+        let ai_enabled = self.get_settings().await?.enabled;
+        let mut tx = self.db.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('v2_ai_provider'))")
+            .execute(&mut *tx)
+            .await?;
+        let provider = sqlx::query_as::<_, AiProvider>(
+            "SELECT * FROM v2_ai_provider WHERE id = $1 FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AppError::NotFound("AI 供应商配置不存在".into()))?;
+        if provider.is_default && ai_enabled {
             return Err(AppError::validation("请先关闭 AI，再清除默认供应商 Key"));
         }
         let row = sqlx::query_as::<_, AiProvider>(
@@ -227,8 +263,9 @@ impl AiService {
             "#,
         )
         .bind(id)
-        .fetch_one(&self.db)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(AiProviderDto::from(row))
     }
 
@@ -250,6 +287,14 @@ impl AiService {
                     defaults.global_daily_token_quota,
                 )
                 .await?,
+            user_daily_request_quota: self
+                .settings
+                .get_i64(
+                    "ai_user_daily_request_quota",
+                    i64::from(defaults.user_daily_request_quota),
+                )
+                .await?
+                .clamp(1, 100_000) as i32,
             user_rate_per_minute: self
                 .settings
                 .get_i64(
@@ -281,6 +326,10 @@ impl AiService {
             (
                 "ai_global_daily_token_quota".into(),
                 json!(settings.global_daily_token_quota),
+            ),
+            (
+                "ai_user_daily_request_quota".into(),
+                json!(settings.user_daily_request_quota),
             ),
             (
                 "ai_user_rate_per_minute".into(),
@@ -335,6 +384,14 @@ impl AiService {
             .as_deref()
             .map(str::trim)
             .filter(|v| !v.is_empty());
+        if let Some(ref existing_row) = existing {
+            ensure_saved_key_reuse_allowed(
+                &existing_row.base_url,
+                &base_url,
+                existing_row.api_key_ciphertext.is_some(),
+                supplied_key.is_some(),
+            )?;
+        }
         let (ciphertext, nonce, version) = if supplied_key.is_some() {
             (None, None, None)
         } else {
@@ -373,6 +430,23 @@ impl AiService {
         };
         Ok((provider, key))
     }
+}
+
+pub fn ensure_saved_key_reuse_allowed(
+    existing_base_url: &str,
+    new_base_url: &str,
+    has_saved_key: bool,
+    has_supplied_key: bool,
+) -> AppResult<()> {
+    if has_saved_key
+        && !has_supplied_key
+        && existing_base_url.trim().trim_end_matches('/') != new_base_url.trim().trim_end_matches('/')
+    {
+        return Err(AppError::validation(
+            "修改 Base URL 时请重新填写 API Key，避免已保存密钥发送到新地址",
+        ));
+    }
+    Ok(())
 }
 
 pub fn validate_provider_request(req: &AiProviderSaveRequest) -> AppResult<()> {
@@ -417,6 +491,9 @@ pub fn validate_ai_settings(settings: &AiSettings) -> AppResult<()> {
         || settings.global_daily_token_quota > 1_000_000_000_000
     {
         return Err(AppError::validation("每日 Token 额度超出允许范围"));
+    }
+    if !(1..=100_000).contains(&settings.user_daily_request_quota) {
+        return Err(AppError::validation("每用户每日可用次数须为 1～100,000"));
     }
     if !(1..=120).contains(&settings.user_rate_per_minute) {
         return Err(AppError::validation("用户每分钟请求数须为 1～120"));

@@ -7,6 +7,8 @@ import { Switch } from '@/components/ui/controls';
 import { Input, Select } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
 import { useToast } from '@/providers/toast';
+import { Glass } from "glisse";
+
 
 type Provider = Schemas['AiProviderDto'];
 type ProviderForm = Schemas['AiProviderSaveRequest'];
@@ -72,6 +74,7 @@ export function AiSettingsPage() {
     enabled: false,
     user_daily_token_quota: 20_000,
     global_daily_token_quota: 200_000,
+    user_daily_request_quota: 50,
     user_rate_per_minute: 6,
     retention_days: 30,
   });
@@ -205,11 +208,11 @@ export function AiSettingsPage() {
         <p className="mt-1 text-sm text-secondary">配置通用 OpenAI 兼容模型；不读取知识库，不查询或操作用户账户。</p>
       </div>
 
-      <section className="rounded-2xl border border-border bg-surface p-5" aria-labelledby="ai-global-title">
+      <Glass variant="regular" className="rounded-2xl p-5" aria-labelledby="ai-global-title">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <h2 id="ai-global-title" className="text-sm font-semibold">全局开关与成本限制</h2>
-            <p className="mt-1 text-xs text-secondary">默认关闭。启用前需要已启用、已配置 Key 的默认供应商。</p>
+            <p className="mt-1 text-xs text-secondary">默认关闭。可统一配置全部用户每日 Token 额度、每日可用次数及速率限制；启用前需有已配置 Key 的默认供应商。</p>
           </div>
           <label className="flex min-h-10 items-center gap-2 text-sm font-medium">
             <Switch
@@ -229,9 +232,9 @@ export function AiSettingsPage() {
             void settingsMutation.mutateAsync(settings);
           }}
         >
-          <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
+          <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-5">
             <label className="space-y-1.5 text-xs font-medium text-secondary">
-            用户每日 Token 额度
+            每用户每日 Token 额度
             <Input
               name="user_daily_token_quota"
               type="number"
@@ -240,6 +243,19 @@ export function AiSettingsPage() {
               max={1_000_000_000}
               value={settings.user_daily_token_quota}
               onChange={(event) => setSettings((current) => ({ ...current, user_daily_token_quota: Number(event.target.value) }))}
+              className="text-base"
+            />
+            </label>
+            <label className="space-y-1.5 text-xs font-medium text-secondary">
+            每用户每日可用次数
+            <Input
+              name="user_daily_request_quota"
+              type="number"
+              required
+              min={1}
+              max={100_000}
+              value={settings.user_daily_request_quota}
+              onChange={(event) => setSettings((current) => ({ ...current, user_daily_request_quota: Number(event.target.value) }))}
               className="text-base"
             />
             </label>
@@ -288,10 +304,10 @@ export function AiSettingsPage() {
             保存全局设置
           </Button>
         </form>
-      </section>
+      </Glass>
 
       <div className="grid items-start gap-5 xl:grid-cols-[22rem_minmax(0,1fr)]">
-        <section className="rounded-2xl border border-border bg-surface p-4" aria-labelledby="ai-provider-list-title">
+        <Glass variant="regular" className="rounded-2xl p-4" aria-labelledby="ai-provider-list-title">
           <div className="mb-4 flex items-center justify-between">
             <h2 id="ai-provider-list-title" className="text-sm font-semibold">供应商配置</h2>
             <Button type="button" variant="outline" size="sm" onClick={() => { setForm(emptyProvider()); setTestResult(null); }}>
@@ -301,7 +317,7 @@ export function AiSettingsPage() {
           <div className="space-y-2">
             {providersQuery.data?.map((provider) => (
               <article key={provider.id} className={cn('rounded-xl border p-3', provider.id === form.id ? 'border-brand/40 bg-brand-soft/40' : 'border-border')}>
-                <button type="button" className="w-full text-start" onClick={() => { setForm(providerForm(provider)); setTestResult(null); }}>
+                <Button type="button" variant="ghost" className="w-full text-start" onClick={() => { setForm(providerForm(provider)); setTestResult(null); }}>
                   <span className="flex items-center justify-between gap-2">
                     <span className="truncate text-sm font-medium">{provider.name}</span>
                     {provider.is_default && <span className="rounded-md bg-brand-soft px-2 py-0.5 text-xs text-brand">默认</span>}
@@ -310,7 +326,7 @@ export function AiSettingsPage() {
                   <span className="mt-2 block text-xs text-muted">
                     {provider.enabled ? '已启用' : '已停用'} · {provider.has_key ? 'Key 已配置' : 'Key 未配置'}
                   </span>
-                </button>
+                </Button>
                 {!provider.is_default && (
                   <Button
                     type="button"
@@ -331,9 +347,9 @@ export function AiSettingsPage() {
             ))}
             {providersQuery.data?.length === 0 && <p className="py-8 text-center text-sm text-muted">尚未配置供应商</p>}
           </div>
-        </section>
+        </Glass>
 
-        <section className="rounded-2xl border border-border bg-surface p-5" aria-labelledby="ai-provider-editor-title">
+        <Glass variant="regular" className="rounded-2xl p-5" aria-labelledby="ai-provider-editor-title">
           <div className="mb-5 flex items-start gap-3">
             <div className="rounded-xl bg-brand-soft p-2 text-brand"><Bot className="h-5 w-5" /></div>
             <div>
@@ -363,6 +379,7 @@ export function AiSettingsPage() {
                       base_url: preset.baseUrl,
                       max_tokens_field: preset.maxTokensField,
                     }));
+                    setTestResult(null);
                   }}
                   className="text-base"
                 >
@@ -439,7 +456,7 @@ export function AiSettingsPage() {
               <div className="grid gap-4 md:grid-cols-2">
                 <label className="space-y-1.5 text-xs font-medium text-secondary">
                   上下文 Token 上限
-                  <Input name="context_window" type="number" required min={1_024} max={1_000_000} step={1_024} value={form.context_window} onChange={(event) => update('context_window', Number(event.target.value))} className="text-base" />
+                  <Input name="context_window" type="number" required min={1_024} max={1_000_000} step={1} value={form.context_window} onChange={(event) => update('context_window', Number(event.target.value))} className="text-base" />
                 </label>
                 <label className="space-y-1.5 text-xs font-medium text-secondary">
                   最大输出 Token
@@ -490,7 +507,7 @@ export function AiSettingsPage() {
               </Button>
             </div>
           </form>
-        </section>
+        </Glass>
       </div>
     </div>
   );

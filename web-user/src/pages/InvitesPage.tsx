@@ -3,18 +3,15 @@ import { ArrowLeftRight, Copy, Landmark, Plus } from 'lucide-react';
 import { type FormEvent, useEffect, useState } from 'react';
 import { ApiRequestError, apiClient, unwrapEnvelope, unwrapRaw } from '@/api/client';
 import { Button } from '@/components/ui/button';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
-import { Input } from '@/components/ui/input';
+import { Card } from '@/components/ui/controls';
+import { Modal } from '@/components/ui/dialog';
+import { Input, Select } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { formatCents, formatDateTime, parseYuanToCents } from '@/lib/format';
 import { useI18n } from '@/providers/i18n';
 import { useToast } from '@/providers/toast';
+import { Glass } from "glisse";
+
 
 const PAGE_SIZE = 10;
 
@@ -167,13 +164,13 @@ export function InvitesPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <Button type="button" onClick={() => setTransferOpen(true)}>
-            <ArrowLeftRight className="h-4 w-4" />
-            <span>{t('invite.transferBtn')}</span>
+          <Button type="button" icon={<ArrowLeftRight />} onClick={() => setTransferOpen(true)}>
+            {t('invite.transferBtn')}
           </Button>
           <Button
             type="button"
             variant="outline"
+            icon={<Landmark />}
             onClick={() => {
               if (withdrawDisabled) {
                 toast.error(t('invite.withdrawClosed'));
@@ -182,59 +179,60 @@ export function InvitesPage() {
               setWithdrawOpen(true);
             }}
           >
-            <Landmark className="h-4 w-4" />
-            <span>{t('invite.withdrawBtn')}</span>
+            {t('invite.withdrawBtn')}
           </Button>
         </div>
       </div>
 
       {/* 5 Commission Metrics */}
       <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 lg:grid-cols-5">
-        <div className="xb-surface rounded-2xl p-4.5">
+        <Card className="rounded-2xl p-4.5">
           <p className="text-xs text-secondary">{t('invite.availableCommission')}</p>
           <p className="mt-1.5 font-[var(--font-display)] text-xl font-bold text-brand tabular-nums">
             {formatCents(availableCommissionCents, currencySymbol)}
           </p>
-        </div>
-        <div className="xb-surface rounded-2xl p-4.5">
+        </Card>
+        <Card className="rounded-2xl p-4.5">
           <p className="text-xs text-secondary">{t('invite.settledCommission')}</p>
           <p className="mt-1.5 font-[var(--font-display)] text-xl font-bold text-foreground tabular-nums">
             {formatCents(settledCommissionCents, currencySymbol)}
           </p>
-        </div>
-        <div className="xb-surface rounded-2xl p-4.5">
+        </Card>
+        <Card className="rounded-2xl p-4.5">
           <p className="text-xs text-secondary">{t('invite.pendingCommission')}</p>
           <p className="mt-1.5 font-[var(--font-display)] text-xl font-bold text-foreground tabular-nums">
             {formatCents(pendingCommissionCents, currencySymbol)}
           </p>
-        </div>
-        <div className="xb-surface rounded-2xl p-4.5">
+        </Card>
+        <Card className="rounded-2xl p-4.5">
           <p className="text-xs text-secondary">{t('invite.commissionRate')}</p>
           <p className="mt-1.5 font-[var(--font-display)] text-xl font-bold text-foreground tabular-nums">
             {commissionRatePct}%
           </p>
-        </div>
-        <div className="xb-surface rounded-2xl p-4.5 col-span-2 sm:col-span-1">
+        </Card>
+        <Card className="rounded-2xl p-4.5 col-span-2 sm:col-span-1">
           <p className="text-xs text-secondary">{t('invite.registeredCount')}</p>
           <p className="mt-1.5 font-[var(--font-display)] text-xl font-bold text-foreground tabular-nums">
             {registeredCount}
           </p>
-        </div>
+        </Card>
       </div>
 
       {/* Invitation Codes Section */}
-      <section className="xb-surface rounded-2xl p-6">
+      <Card role="region" aria-labelledby="invite-codes-heading" className="rounded-2xl p-6">
         <div className="mb-4 flex items-center justify-between gap-3">
-          <h2 className="text-base font-bold text-foreground">{t('invite.myCodes')}</h2>
+          <h2 id="invite-codes-heading" className="text-base font-bold text-foreground">
+            {t('invite.myCodes')}
+          </h2>
           <Button
             type="button"
             variant="outline"
             size="sm"
-            disabled={generateCodeMutation.isPending}
+            icon={<Plus />}
+            loading={generateCodeMutation.isPending}
             onClick={() => generateCodeMutation.mutate()}
           >
-            <Plus className="h-4 w-4" />
-            <span>{t('invite.generateCode')}</span>
+            {t('invite.generateCode')}
           </Button>
         </div>
 
@@ -266,10 +264,10 @@ export function InvitesPage() {
                         type="button"
                         variant="ghost"
                         size="sm"
+                        icon={<Copy />}
                         onClick={() => void handleCopyInviteUrl(item.code)}
                       >
-                        <Copy className="h-3.5 w-3.5" />
-                        <span>{t('invite.copyLink')}</span>
+                        {t('invite.copyLink')}
                       </Button>
                     </td>
                   </tr>
@@ -278,11 +276,11 @@ export function InvitesPage() {
             </table>
           </div>
         )}
-      </section>
+      </Card>
 
       {/* Commission History Section */}
-      <section className="xb-surface rounded-2xl p-6">
-        <h2 className="mb-4 text-base font-bold text-foreground">
+      <Card role="region" aria-labelledby="invite-logs-heading" className="rounded-2xl p-6">
+        <h2 id="invite-logs-heading" className="mb-4 text-base font-bold text-foreground">
           {t('invite.commissionLogs')}
         </h2>
 
@@ -348,97 +346,105 @@ export function InvitesPage() {
             )}
           </>
         )}
-      </section>
+      </Card>
 
       {/* Transfer Commission to Balance Modal */}
-      <Dialog open={transferOpen} onOpenChange={setTransferOpen}>
-        <DialogContent className="max-w-md">
-          <DialogHeader>
-            <DialogTitle>{t('invite.transferDialogTitle')}</DialogTitle>
-            <DialogDescription>{t('invite.transferDialogDesc')}</DialogDescription>
-          </DialogHeader>
-
-          <form onSubmit={handleTransferSubmit} className="space-y-4">
-            <div className="flex items-center justify-between rounded-lg bg-subtle px-3.5 py-2.5 text-xs">
-              <span className="text-secondary">{t('invite.availableCommission')}</span>
-              <span className="font-semibold text-foreground tabular-nums">
-                {formatCents(availableCommissionCents, currencySymbol)}
-              </span>
-            </div>
-
-            <div className="space-y-1.5">
-              <Label htmlFor="transfer-amount">{t('invite.amountYuan')}</Label>
-              <Input
-                id="transfer-amount"
-                inputMode="decimal"
-                required
-                value={transferAmountInput}
-                onChange={(e) => setTransferAmountInput(e.target.value)}
-                placeholder="10.00"
-                className="tabular-nums"
-              />
-            </div>
-
+      <Modal
+        open={transferOpen}
+        onOpenChange={setTransferOpen}
+        width="md"
+        title={t('invite.transferDialogTitle')}
+        footer={
+          <>
+            <Button type="button" variant="outline" onClick={() => setTransferOpen(false)}>
+              {t('common.cancel')}
+            </Button>
             <Button
               type="submit"
-              className="w-full"
-              disabled={transferMutation.isPending || !transferAmountInput.trim()}
+              form="invite-transfer-form"
+              loading={transferMutation.isPending}
+              disabled={!transferAmountInput.trim()}
             >
               {t('common.confirm')}
             </Button>
-          </form>
-        </DialogContent>
-      </Dialog>
+          </>
+        }
+      >
+        <p className="text-sm text-secondary">{t('invite.transferDialogDesc')}</p>
+
+        <form id="invite-transfer-form" onSubmit={handleTransferSubmit} className="mt-4 space-y-4">
+          <Glass variant="regular" className="flex items-center justify-between rounded-lg px-3.5 py-2.5 text-xs">
+            <span className="text-secondary">{t('invite.availableCommission')}</span>
+            <span className="font-semibold text-foreground tabular-nums">
+              {formatCents(availableCommissionCents, currencySymbol)}
+            </span>
+          </Glass>
+
+          <div className="space-y-1.5">
+            <Label htmlFor="transfer-amount">{t('invite.amountYuan')}</Label>
+            <Input
+              id="transfer-amount"
+              inputMode="decimal"
+              required
+              value={transferAmountInput}
+              onValueChange={setTransferAmountInput}
+              placeholder="10.00"
+              className="tabular-nums"
+            />
+          </div>
+        </form>
+      </Modal>
 
       {/* Commission Withdrawal Modal */}
-      <Dialog open={withdrawOpen} onOpenChange={setWithdrawOpen}>
-        <DialogContent className="max-w-md">
-          <DialogHeader>
-            <DialogTitle>{t('invite.withdrawDialogTitle')}</DialogTitle>
-            <DialogDescription className="tabular-nums">
-              {t('invite.availableCommission')}:{' '}
-              {formatCents(availableCommissionCents, currencySymbol)}
-            </DialogDescription>
-          </DialogHeader>
-
-          <form onSubmit={handleWithdrawSubmit} className="space-y-4">
-            <div className="space-y-1.5">
-              <Label htmlFor="withdraw-method">{t('invite.withdrawMethod')}</Label>
-              <select
-                id="withdraw-method"
-                value={withdrawMethod}
-                onChange={(e) => setWithdrawMethod(e.target.value)}
-                className="h-10 w-full rounded-lg border border-border bg-surface px-3 text-sm text-foreground focus:border-brand focus:outline-none"
-              >
-                {withdrawMethods.map((method) => (
-                  <option key={method} value={method}>
-                    {method}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="space-y-1.5">
-              <Label htmlFor="withdraw-account">{t('invite.withdrawAccount')}</Label>
-              <Input
-                id="withdraw-account"
-                required
-                value={withdrawAccount}
-                onChange={(e) => setWithdrawAccount(e.target.value)}
-                placeholder="USDT-TRC20 / Alipay / PayPal..."
-              />
-            </div>
-
+      <Modal
+        open={withdrawOpen}
+        onOpenChange={setWithdrawOpen}
+        width="md"
+        title={t('invite.withdrawDialogTitle')}
+        footer={
+          <>
+            <Button type="button" variant="outline" onClick={() => setWithdrawOpen(false)}>
+              {t('common.cancel')}
+            </Button>
             <Button
               type="submit"
-              className="w-full"
-              disabled={withdrawMutation.isPending || !withdrawAccount.trim()}
+              form="invite-withdraw-form"
+              loading={withdrawMutation.isPending}
+              disabled={!withdrawAccount.trim()}
             >
               {t('common.submit')}
             </Button>
-          </form>
-        </DialogContent>
-      </Dialog>
+          </>
+        }
+      >
+        <p className="text-sm text-secondary tabular-nums">
+          {t('invite.availableCommission')}:{' '}
+          {formatCents(availableCommissionCents, currencySymbol)}
+        </p>
+
+        <form id="invite-withdraw-form" onSubmit={handleWithdrawSubmit} className="mt-4 space-y-4">
+          <div className="space-y-1.5">
+            <Label htmlFor="withdraw-method">{t('invite.withdrawMethod')}</Label>
+            <Select
+              id="withdraw-method"
+              value={withdrawMethod}
+              onValueChange={(next) => setWithdrawMethod(next ?? '')}
+              items={withdrawMethods.map((method) => ({ value: method, label: method }))}
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <Label htmlFor="withdraw-account">{t('invite.withdrawAccount')}</Label>
+            <Input
+              id="withdraw-account"
+              required
+              value={withdrawAccount}
+              onValueChange={setWithdrawAccount}
+              placeholder="USDT-TRC20 / Alipay / PayPal..."
+            />
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 }

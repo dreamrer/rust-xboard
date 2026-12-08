@@ -733,7 +733,7 @@
         },
         "responses": {
           "200": {
-            "description": "Server-sent events: delta, done, error",
+            "description": "Server-sent events: thinking, delta, done, error",
             "content": {
               "text/event-stream": {
                 "schema": {
@@ -10369,6 +10369,10 @@
             "format": "int64",
             "nullable": true
           },
+          "reasoning_content": {
+            "type": "string",
+            "nullable": true
+          },
           "reply_to_message_id": {
             "type": "integer",
             "format": "int64",
@@ -10568,13 +10572,20 @@
           "enabled",
           "daily_token_quota",
           "used_tokens",
-          "remaining_tokens"
+          "remaining_tokens",
+          "daily_request_quota",
+          "used_requests",
+          "remaining_requests"
         ],
         "properties": {
           "context_window": {
             "type": "integer",
             "format": "int32",
             "nullable": true
+          },
+          "daily_request_quota": {
+            "type": "integer",
+            "format": "int32"
           },
           "daily_token_quota": {
             "type": "integer",
@@ -10587,7 +10598,15 @@
             "type": "string",
             "nullable": true
           },
+          "remaining_requests": {
+            "type": "integer",
+            "format": "int64"
+          },
           "remaining_tokens": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "used_requests": {
             "type": "integer",
             "format": "int64"
           },
@@ -10596,6 +10615,14 @@
             "format": "int64"
           }
         }
+      },
+      "AiReasoningEffort": {
+        "type": "string",
+        "enum": [
+          "low",
+          "medium",
+          "high"
+        ]
       },
       "AiSendRequest": {
         "type": "object",
@@ -10611,6 +10638,14 @@
           },
           "content": {
             "type": "string"
+          },
+          "reasoning_effort": {
+            "nullable": true,
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/AiReasoningEffort"
+              }
+            ]
           },
           "session_id": {
             "type": "string",
@@ -10698,6 +10733,10 @@
             "type": "integer",
             "format": "int32"
           },
+          "user_daily_request_quota": {
+            "type": "integer",
+            "format": "int32"
+          },
           "user_daily_token_quota": {
             "type": "integer",
             "format": "int64"
@@ -10710,6 +10749,29 @@
       },
       "AiStreamEvent": {
         "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "message_id",
+              "content",
+              "type"
+            ],
+            "properties": {
+              "content": {
+                "type": "string"
+              },
+              "message_id": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "thinking"
+                ]
+              }
+            }
+          },
           {
             "type": "object",
             "required": [
@@ -11216,13 +11278,20 @@
               "enabled",
               "daily_token_quota",
               "used_tokens",
-              "remaining_tokens"
+              "remaining_tokens",
+              "daily_request_quota",
+              "used_requests",
+              "remaining_requests"
             ],
             "properties": {
               "context_window": {
                 "type": "integer",
                 "format": "int32",
                 "nullable": true
+              },
+              "daily_request_quota": {
+                "type": "integer",
+                "format": "int32"
               },
               "daily_token_quota": {
                 "type": "integer",
@@ -11235,7 +11304,15 @@
                 "type": "string",
                 "nullable": true
               },
+              "remaining_requests": {
+                "type": "integer",
+                "format": "int64"
+              },
               "remaining_tokens": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "used_requests": {
                 "type": "integer",
                 "format": "int64"
               },
@@ -11335,6 +11412,10 @@
                 "format": "int64"
               },
               "retention_days": {
+                "type": "integer",
+                "format": "int32"
+              },
+              "user_daily_request_quota": {
                 "type": "integer",
                 "format": "int32"
               },
@@ -15035,6 +15116,10 @@
                 "prompt_tokens": {
                   "type": "integer",
                   "format": "int64",
+                  "nullable": true
+                },
+                "reasoning_content": {
+                  "type": "string",
                   "nullable": true
                 },
                 "reply_to_message_id": {

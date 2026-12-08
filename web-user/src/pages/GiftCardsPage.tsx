@@ -3,17 +3,14 @@ import { CheckCircle2, Eye, Gift, Search, XCircle } from 'lucide-react';
 import { useState } from 'react';
 import { ApiRequestError, apiClient, type Schemas, unwrapEnvelope, unwrapRaw } from '@/api/client';
 import { Button } from '@/components/ui/button';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
+import { Card } from '@/components/ui/controls';
+import { Modal } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { formatBytes, formatCents, formatDateTime } from '@/lib/format';
 import { useI18n } from '@/providers/i18n';
 import { useToast } from '@/providers/toast';
+import { Glass } from "glisse";
+
 
 function formatRewardPairs(
   rewards: Schemas['GiftCardCheckResponse']['reward_preview'],
@@ -132,47 +129,46 @@ export function GiftCardsPage() {
       </div>
 
       {/* Redemption Box */}
-      <section className="xb-surface rounded-2xl p-6 space-y-5">
+      <Card className="rounded-2xl p-6 space-y-5">
         <div className="flex flex-col gap-2.5 sm:flex-row">
           <Input
+            aria-label={t('gift.inputPlaceholder')}
             value={code}
-            onChange={(e) => {
-              setCode(e.target.value);
-              if (preview && e.target.value.trim() !== preview.code_info.code) {
+            onValueChange={(value) => {
+              setCode(value);
+              if (preview && value.trim() !== preview.code_info.code) {
                 setPreview(null);
               }
             }}
             placeholder={t('gift.inputPlaceholder')}
-            className="flex-1 font-mono placeholder:font-sans"
+            className="flex-1 font-mono"
           />
           <div className="flex items-center gap-2">
             <Button
               type="button"
               variant="outline"
-              disabled={!code.trim() || checkMutation.isPending}
+              icon={<Search />}
+              loading={checkMutation.isPending}
+              disabled={!code.trim()}
               onClick={() => checkMutation.mutate()}
             >
-              <Search className="h-4 w-4" />
-              <span>{t('gift.previewBtn')}</span>
+              {t('gift.previewBtn')}
             </Button>
             <Button
               type="button"
-              disabled={
-                !code.trim() ||
-                redeemMutation.isPending ||
-                (preview !== null && !preview.can_redeem)
-              }
+              icon={<Gift />}
+              loading={redeemMutation.isPending}
+              disabled={!code.trim() || (preview !== null && !preview.can_redeem)}
               onClick={() => redeemMutation.mutate()}
             >
-              <Gift className="h-4 w-4" />
-              <span>{t('gift.redeemBtn')}</span>
+              {t('gift.redeemBtn')}
             </Button>
           </div>
         </div>
 
         {/* Preview Panel */}
         {preview && (
-          <div className="rounded-lg border border-border bg-subtle/40 p-4 space-y-3">
+          <Glass variant="regular" className="rounded-xl p-4 space-y-3">
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div>
                 <p className="text-xs text-secondary">{t('gift.checkFirst')}</p>
@@ -221,13 +217,15 @@ export function GiftCardsPage() {
                 </span>
               ))}
             </div>
-          </div>
+          </Glass>
         )}
-      </section>
+      </Card>
 
       {/* Redemption History */}
-      <section className="xb-surface rounded-2xl p-6">
-        <h2 className="mb-4 text-base font-bold text-foreground">{t('gift.historyTitle')}</h2>
+      <Card role="region" aria-labelledby="gift-history-heading" className="rounded-2xl p-6">
+        <h2 id="gift-history-heading" className="mb-4 text-base font-bold text-foreground">
+          {t('gift.historyTitle')}
+        </h2>
 
         {historyQuery.isLoading ? (
           <p className="py-6 text-sm text-secondary">{t('common.loading')}</p>
@@ -265,10 +263,10 @@ export function GiftCardsPage() {
                           type="button"
                           variant="ghost"
                           size="sm"
+                          icon={<Eye />}
                           onClick={() => setDetailId(rec.id)}
                         >
-                          <Eye className="h-3.5 w-3.5" />
-                          <span>{t('dash.viewNotice')}</span>
+                          {t('dash.viewNotice')}
                         </Button>
                       </td>
                     </tr>
@@ -309,56 +307,51 @@ export function GiftCardsPage() {
             )}
           </>
         )}
-      </section>
+      </Card>
 
       {/* Usage Record Detail Modal */}
-      <Dialog
+      <Modal
         open={detailId !== null}
         onOpenChange={(open) => {
           if (!open) setDetailId(null);
         }}
+        width="md"
+        title={t('gift.detailTitle')}
       >
-        <DialogContent className="max-w-md">
-          <DialogHeader>
-            <DialogTitle>{t('gift.detailTitle')}</DialogTitle>
-            <DialogDescription className="font-mono">
-              {detailQuery.data?.code ?? ''}
-            </DialogDescription>
-          </DialogHeader>
+        <p className="font-mono text-sm text-secondary">{detailQuery.data?.code ?? ''}</p>
 
-          {detailQuery.isLoading || !detailQuery.data ? (
-            <p className="py-4 text-sm text-secondary">{t('common.loading')}</p>
-          ) : (
-            <div className="space-y-4 text-sm">
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <span className="text-xs text-secondary">{t('gift.title')}</span>
-                  <p className="mt-0.5 font-medium text-foreground">
-                    {detailQuery.data.template.name}
-                  </p>
-                </div>
-                <div>
-                  <span className="text-xs text-secondary">{t('order.createdAt')}</span>
-                  <p className="mt-0.5 text-foreground tabular-nums">
-                    {formatDateTime(detailQuery.data.created_at)}
-                  </p>
-                </div>
+        {detailQuery.isLoading || !detailQuery.data ? (
+          <p className="py-4 text-sm text-secondary">{t('common.loading')}</p>
+        ) : (
+          <div className="mt-4 space-y-4 text-sm">
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <span className="text-xs text-secondary">{t('gift.title')}</span>
+                <p className="mt-0.5 font-medium text-foreground">
+                  {detailQuery.data.template.name}
+                </p>
               </div>
-
-              <div className="flex flex-wrap gap-2 border-t border-border pt-3">
-                {formatRewardPairs(detailQuery.data.rewards_given, currencySymbol).map((pair) => (
-                  <span
-                    key={pair.label}
-                    className="rounded-md bg-brand-soft px-2.5 py-1 text-xs font-medium text-brand tabular-nums"
-                  >
-                    {pair.label}: {pair.value}
-                  </span>
-                ))}
+              <div>
+                <span className="text-xs text-secondary">{t('order.createdAt')}</span>
+                <p className="mt-0.5 text-foreground tabular-nums">
+                  {formatDateTime(detailQuery.data.created_at)}
+                </p>
               </div>
             </div>
-          )}
-        </DialogContent>
-      </Dialog>
+
+            <div className="flex flex-wrap gap-2 border-t border-border pt-3">
+              {formatRewardPairs(detailQuery.data.rewards_given, currencySymbol).map((pair) => (
+                <span
+                  key={pair.label}
+                  className="rounded-md bg-brand-soft px-2.5 py-1 text-xs font-medium text-brand tabular-nums"
+                >
+                  {pair.label}: {pair.value}
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+      </Modal>
     </div>
   );
 }

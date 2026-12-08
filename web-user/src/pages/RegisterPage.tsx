@@ -4,7 +4,7 @@ import { type FormEvent, useEffect, useMemo, useState } from 'react';
 import { ApiRequestError, apiClient, unwrapEnvelope } from '@/api/client';
 import { AuthShell } from '@/components/layout/AuthShell';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
+import { Input, Select } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { useAuth } from '@/providers/auth';
 import { useI18n } from '@/providers/i18n';
@@ -140,21 +140,18 @@ export function RegisterPage() {
                 id="reg-email"
                 required
                 value={emailInput}
-                onChange={(e) => setEmailInput(e.target.value.replace(/@.*/, ''))}
+                onValueChange={(value) => setEmailInput(value.replace(/@.*/, ''))}
                 placeholder="username"
                 className="flex-1"
               />
-              <select
+              <Select
+                aria-label={t('auth.email')}
                 value={selectedSuffix}
-                onChange={(e) => setSelectedSuffix(e.target.value)}
-                className="h-10.5 rounded-xl border border-border bg-surface px-3 text-sm text-foreground focus:border-brand focus:outline-none focus:ring-3 focus:ring-brand/15"
-              >
-                {whitelistSuffixes.map((suffix) => (
-                  <option key={suffix} value={suffix}>
-                    @{suffix}
-                  </option>
-                ))}
-              </select>
+                onValueChange={(next) => setSelectedSuffix(next ?? '')}
+                items={whitelistSuffixes.map((suffix) => ({ value: suffix, label: `@${suffix}` }))}
+                className="shrink-0"
+                style={{ width: 'auto' }}
+              />
             </div>
           ) : (
             <Input
@@ -163,7 +160,7 @@ export function RegisterPage() {
               autoComplete="email"
               required
               value={emailInput}
-              onChange={(e) => setEmailInput(e.target.value)}
+              onValueChange={setEmailInput}
               placeholder={t('auth.emailPlaceholder')}
             />
           )}
@@ -177,14 +174,15 @@ export function RegisterPage() {
                 id="reg-code"
                 required
                 value={emailCode}
-                onChange={(e) => setEmailCode(e.target.value)}
+                onValueChange={setEmailCode}
                 placeholder={t('auth.emailCodePlaceholder')}
                 className="flex-1 tabular-nums"
               />
               <Button
                 type="button"
                 variant="outline"
-                disabled={!resolvedEmail || cooldown > 0 || sendCodeMutation.isPending}
+                loading={sendCodeMutation.isPending}
+                disabled={!resolvedEmail || cooldown > 0}
                 onClick={() => sendCodeMutation.mutate()}
                 className="shrink-0 tabular-nums"
               >
@@ -200,10 +198,9 @@ export function RegisterPage() {
             id="reg-password"
             type="password"
             autoComplete="new-password"
-            minLength={8}
             required
             value={password}
-            onChange={(e) => setPassword(e.target.value)}
+            onValueChange={setPassword}
             placeholder={t('auth.passwordPlaceholder')}
           />
         </div>
@@ -214,10 +211,9 @@ export function RegisterPage() {
             id="reg-confirm"
             type="password"
             autoComplete="new-password"
-            minLength={8}
             required
             value={confirmPassword}
-            onChange={(e) => setConfirmPassword(e.target.value)}
+            onValueChange={setConfirmPassword}
             placeholder={t('auth.passwordPlaceholder')}
           />
         </div>
@@ -230,7 +226,7 @@ export function RegisterPage() {
             id="reg-invite"
             required={isInviteForce}
             value={inviteCode}
-            onChange={(e) => setInviteCode(e.target.value)}
+            onValueChange={setInviteCode}
             placeholder={t('auth.inviteCode')}
           />
         </div>
@@ -238,7 +234,7 @@ export function RegisterPage() {
         <Button
           type="submit"
           className="w-full"
-          disabled={registerMutation.isPending}
+          loading={registerMutation.isPending}
         >
           {t('auth.registerBtn')}
         </Button>

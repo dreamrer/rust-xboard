@@ -9,7 +9,7 @@
   --border: #dce4f0;
   --fg: #0a1222;
   --secondary: #475569;
-  --muted: #64748b;
+  --muted: #475569;
   --brand: #2563eb;
   --brand-hover: #1d4ed8;
   --brand-fg: #ffffff;
@@ -28,7 +28,7 @@
   --border: #1e2b45;
   --fg: #f1f5f9;
   --secondary: #94a3b8;
-  --muted: #64748b;
+  --muted: #94a3b8;
   --brand: #60a5fa;
   --brand-hover: #93c5fd;
   --brand-fg: #061325;
@@ -141,12 +141,184 @@
   margin-bottom: 0.75rem;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
+
+
+/* Glisse material and layout integration. Component state is driven by props, not custom CSS. */
+:root {
+  --lg-fill: var(--brand);
+  --lg-on: var(--brand);
+  --lg-destructive: var(--danger);
+  --lg-sidebar-width: 16rem;
+  --lg-modal-width: 32rem;
+}
+
+.xb-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  pointer-events: none;
+  user-select: none;
+}
+
+.xb-field.lg-input,
+.xb-field.lg-combobox,
+.xb-field.lg-select,
+.xb-field.lg-segmented,
+.xb-field.lg-progress {
+  max-width: none;
+  width: 100%;
+}
+
+.xb-field.lg-select > select {
+  width: 100%;
+}
+
+.xb-tabs-list {
+  container: admin-tabs / inline-size;
+}
+
+.xb-tabs-list > .xb-tabs-segments.lg-segmented {
+  --lg-tab-width: 8.5rem;
+  white-space: nowrap;
+}
+
+.xb-tabs-list[data-many] > .xb-tabs-segments.lg-segmented {
+  --lg-tab-width: 7.5rem;
+}
+
+.xb-tabs-list > .xb-tabs-select.lg-select {
+  display: none;
+  width: min(100%, 20rem);
+}
+
+/* Keep the whole selector reachable when the segment row cannot fit. */
+@container admin-tabs (width < 53rem) {
+  .xb-tabs-list[data-many] > .xb-tabs-segments.lg-segmented { display: none; }
+  .xb-tabs-list[data-many] > .xb-tabs-select.lg-select { display: inline-flex; }
+}
+
+@container admin-tabs (width < 17rem) {
+  .xb-tabs-list > .xb-tabs-segments.lg-segmented { display: none; }
+  .xb-tabs-list > .xb-tabs-select.lg-select { display: inline-flex; }
+}
+
+.xb-glass-link:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+
+.xb-glass-link > .lg-glass {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  width: 100%;
+  border-radius: 999px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.xb-glass-link[data-size="sm"] > .lg-glass { height: 32px; padding: 0 14px; font-size: 13px; }
+.xb-glass-link[data-size="md"] > .lg-glass { height: 32px; padding: 0 14px; font-size: 13px; }
+.xb-glass-link[data-size="lg"] > .lg-glass { height: 40px; padding: 0 16px; font-size: 14px; }
+.xb-glass-link[data-variant="filled"] > .lg-glass { color: #fff; }
+.xb-glass-link > .lg-glass svg { width: 1rem; height: 1rem; flex: none; }
+
+@layer components {
+  .xb-card {
+    border-radius: 1.25rem;
   }
+
+  .xb-glass-link {
+    display: inline-flex;
+    border-radius: 999px;
+    text-decoration: none;
+    color: inherit;
+  }
+
+  .xb-textarea {
+    display: flex;
+    border-radius: 1.25rem;
+  }
+
+  .xb-textarea:focus-within {
+    outline: 2px solid color-mix(in srgb, var(--brand) 55%, transparent);
+    outline-offset: 1px;
+  }
+
+  .xb-textarea > textarea {
+    flex: 1;
+    width: 100%;
+    min-height: 6rem;
+    padding: 0.75rem 1rem;
+    border: 0;
+    background: transparent;
+    color: var(--fg);
+    font-size: 0.875rem;
+    line-height: 1.6;
+    resize: vertical;
+    outline: none;
+  }
+
+  .xb-textarea > textarea::placeholder {
+    color: var(--muted);
+  }
+
+  .xb-toast {
+    border-radius: 1rem;
+  }
+}
+
+.xb-action-toolbar .lg-toolbar-item {
+  min-width: 28px;
+}
+
+.xb-app.lg-sidebar-wrapper {
+  height: 100dvh;
+  min-height: 0;
+}
+
+.xb-app > .lg-sidebar-inset {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.xb-admin-viewport {
+  position: relative;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.xb-admin-viewport > .xb-app-scroll {
+  height: 100%;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.xb-app-scroll {
+  min-height: 0;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.28) transparent;
+}
+
+.xb-app-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.xb-app-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.xb-app-scroll::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.28);
+  border-radius: 999px;
+}
+
+.xb-app-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.48);
 }

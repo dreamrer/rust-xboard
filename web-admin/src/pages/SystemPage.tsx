@@ -3,8 +3,10 @@ import { useMemo, useState } from 'react';
 import { adminPathParams, apiClient, type Schemas, unwrapEnvelope } from '@/api/client';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/controls';
 import { type ColumnDef, DataTable } from '@/components/ui/data-table';
-import { Input } from '@/components/ui/input';
+import { SearchField } from '@/components/ui/input';
 import { formatBytes, formatDateTime } from '@/lib/format';
+import { Glass } from "glisse";
+
 
 export function SystemPage() {
   const [auditPage, setAuditPage] = useState(1);
@@ -178,19 +180,19 @@ export function SystemPage() {
 
       {/* Runtime Cards */}
       <div className="grid grid-cols-2 gap-4 sm:grid-cols-5">
-        <div className="rounded-xl border border-border bg-surface p-4">
+        <Glass variant="regular" className="rounded-xl p-4">
           <span className="text-xs text-secondary">Cron 调度器状态</span>
           <p className="mt-1 text-lg font-semibold text-foreground">
             {statusQuery.data?.schedule ? '正常运行' : '未就绪'}
           </p>
-        </div>
-        <div className="rounded-xl border border-border bg-surface p-4">
+        </Glass>
+        <Glass variant="regular" className="rounded-xl p-4">
           <span className="text-xs text-secondary">异步队列消费者</span>
           <p className="mt-1 text-lg font-semibold text-foreground">
             {queueQuery.data?.status ? '在线运行' : '待机'}
           </p>
-        </div>
-        <div className="rounded-xl border border-border bg-surface p-4">
+        </Glass>
+        <Glass variant="regular" className="rounded-xl p-4">
           <span className="text-xs text-secondary">Redis 缓存状态</span>
           <p
             className={
@@ -207,19 +209,19 @@ export function SystemPage() {
                 ? '已回退 PG'
                 : '未启用（仅 PG）'}
           </p>
-        </div>
-        <div className="rounded-xl border border-border bg-surface p-4 tabular-nums">
+        </Glass>
+        <Glass variant="regular" className="rounded-xl p-4 tabular-nums">
           <span className="text-xs text-secondary">近期已处理任务</span>
           <p className="mt-1 text-lg font-semibold text-foreground">
             {queueQuery.data?.recentJobs ?? 0}
           </p>
-        </div>
-        <div className="rounded-xl border border-border bg-surface p-4 tabular-nums">
+        </Glass>
+        <Glass variant="regular" className="rounded-xl p-4 tabular-nums">
           <span className="text-xs text-secondary">异常失败任务</span>
           <p className="mt-1 text-lg font-semibold text-danger">
             {queueQuery.data?.failedJobs ?? 0}
           </p>
-        </div>
+        </Glass>
       </div>
 
       <Tabs defaultValue="audit" className="space-y-4">
@@ -229,16 +231,19 @@ export function SystemPage() {
         </TabsList>
 
         <TabsContent value="audit" className="space-y-4">
-          <div className="w-72">
-            <Input
+          <search className="w-72">
+            <SearchField
+              aria-label="搜索审计日志"
+              name="audit_keyword"
+              enterKeyHint="search"
               placeholder="搜索审计动作或请求路径..."
               value={auditKeyword}
-              onChange={(e) => {
-                setAuditKeyword(e.target.value);
+              onValueChange={(next) => {
+                setAuditKeyword(next);
                 setAuditPage(1);
               }}
             />
-          </div>
+          </search>
 
           <DataTable
             columns={auditColumns}

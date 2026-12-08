@@ -4,7 +4,7 @@ import { ArrowRight, XCircle } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { ApiRequestError, apiClient, unwrapEnvelope } from '@/api/client';
 import { Button } from '@/components/ui/button';
-import { SegmentedControl } from '@/components/ui/controls';
+import { Card, SegmentedControl } from '@/components/ui/controls';
 import { formatCents, formatDateTime } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { useI18n } from '@/providers/i18n';
@@ -86,23 +86,26 @@ export function OrdersPage() {
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <h1 className="text-2xl font-bold tracking-tight text-foreground">{t('order.title')}</h1>
 
-        <SegmentedControl
-          options={statusOptions}
-          value={statusFilter}
-          onChange={setStatusFilter}
-        />
+        <div className="xb-segmented-scroll">
+          <SegmentedControl
+            aria-label={t('order.status')}
+            items={statusOptions}
+            value={statusFilter}
+            onValueChange={setStatusFilter}
+          />
+        </div>
       </div>
 
       {ordersQuery.isLoading ? (
-        <div className="xb-surface rounded-2xl p-8 text-sm text-secondary">
+        <Card className="rounded-2xl p-8 text-sm text-secondary">
           {t('common.loading')}
-        </div>
+        </Card>
       ) : orders.length === 0 ? (
-        <div className="xb-surface rounded-2xl p-10 text-center text-sm text-secondary">
+        <Card className="rounded-2xl p-10 text-center text-sm text-secondary">
           {t('common.empty')}
-        </div>
+        </Card>
       ) : (
-        <div className="xb-surface overflow-hidden rounded-2xl">
+        <Card className="overflow-hidden rounded-2xl">
           <div className="overflow-x-auto">
             <table className="w-full text-start text-sm">
               <thead>
@@ -160,19 +163,19 @@ export function OrdersPage() {
                             params={{ tradeNo: order.trade_no }}
                           >
                             <span>{t('order.viewDetail')}</span>
-                            <ArrowRight className="h-3.5 w-3.5 rtl:rotate-180" />
+                            <ArrowRight className="rtl:rotate-180" />
                           </Link>
                         </Button>
                         {order.status === 0 && (
                           <Button
                             type="button"
-                            variant="ghost"
+                            variant="outline"
                             size="sm"
+                            icon={<XCircle />}
                             disabled={cancelMutation.isPending}
                             onClick={() => cancelMutation.mutate(order.trade_no)}
                           >
-                            <XCircle className="h-3.5 w-3.5" />
-                            <span>{t('order.cancelOrder')}</span>
+                            {t('order.cancelOrder')}
                           </Button>
                         )}
                       </div>
@@ -182,7 +185,7 @@ export function OrdersPage() {
               </tbody>
             </table>
           </div>
-        </div>
+        </Card>
       )}
     </div>
   );

@@ -124,7 +124,6 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
         "reset-password" | "reset:password" => {
             let email = args
                 .get(1)
-                .filter(|s| !s.starts_with('-'))
                 .ok_or_else(|| "Usage: xboard-cli reset-password <email> [password]".to_string())?
                 .clone();
             let password = args.get(2).cloned();
@@ -316,6 +315,31 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credential_commands_preserve_leading_dashes_and_password_characters() {
+        let email = "-root+ops@internal";
+        let password = "-6空 格!";
+        let install_args = ["install", "--email", email, "--password", password].map(str::to_owned);
+        assert_eq!(
+            parse_cli_args(&install_args).expect("parse install credentials"),
+            CliCommand::Install {
+                email: Some(email.to_owned()),
+                password: Some(password.to_owned()),
+                secure_path: None,
+                server_token: None,
+            }
+        );
+
+        let reset_args = ["reset-password", email, password].map(str::to_owned);
+        assert_eq!(
+            parse_cli_args(&reset_args).expect("parse reset credentials"),
+            CliCommand::ResetPassword {
+                email: email.to_owned(),
+                password: Some(password.to_owned()),
+            }
+        );
+    }
 
     #[test]
     fn cli_parser_supports_all_subcommands_and_legacy_aliases() {

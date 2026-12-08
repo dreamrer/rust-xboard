@@ -125,6 +125,16 @@ pub fn validate_and_normalize_email(raw: &str) -> Option<String> {
     }
 }
 
+/// Normalizes an administrator-provisioned account address, including private email domains.
+pub(crate) fn normalize_provisioned_email(raw: &str) -> Option<String> {
+    let normalized = normalize_email(raw);
+    let (local, domain) = normalized.rsplit_once('@')?;
+    if local.trim().is_empty() || domain.is_empty() {
+        return None;
+    }
+    Some(normalized)
+}
+
 /// Normalizes a domain suffix via IDNA UTS-46 ASCII (`App\Utils\Helper::emailSuffixVerify`).
 pub fn normalize_domain_suffix(domain: &str) -> String {
     let trimmed = domain.trim().trim_start_matches('@');

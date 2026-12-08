@@ -2081,6 +2081,8 @@ fn make_server(
 
 #[tokio::test]
 async fn full_stack_closed_loop_e2e() {
+    const ADMIN_EMAIL: &str = "operations+standalone-panel-migration-team@corp-internal-deployment";
+    const ADMIN_PASSWORD: &str = "473019";
     let stack = assemble_full_stack().await;
 
     // -------------------------------------------------------------------------
@@ -2089,8 +2091,8 @@ async fn full_stack_closed_loop_e2e() {
     let install_res = stack
         .ops_cli
         .install(InstallOptions {
-            email: Some("admin@xboard.io".to_string()),
-            password: Some("AdminPass#2026".to_string()),
+            email: Some(ADMIN_EMAIL.to_string()),
+            password: Some(ADMIN_PASSWORD.to_string()),
             secure_path: Some("admin".to_string()),
             server_token: Some("node_secret_token_e2e_001".to_string()),
         })
@@ -2099,7 +2101,7 @@ async fn full_stack_closed_loop_e2e() {
 
     assert!(stack.harness.db.lock().await.migrations_ran);
     assert!(install_res.created_new_admin);
-    assert_eq!(install_res.admin_email, "admin@xboard.io");
+    assert_eq!(install_res.admin_email, ADMIN_EMAIL);
     assert_eq!(install_res.secure_path, "admin");
     assert_eq!(install_res.server_token, "node_secret_token_e2e_001");
 
@@ -2359,8 +2361,8 @@ async fn full_stack_closed_loop_e2e() {
                 .header(CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "email": "admin@xboard.io",
-                        "password": "AdminPass#2026"
+                        "email": ADMIN_EMAIL.to_ascii_uppercase(),
+                        "password": ADMIN_PASSWORD
                     })
                     .to_string(),
                 ))

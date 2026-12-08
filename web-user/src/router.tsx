@@ -103,20 +103,10 @@ const ordersRoute = createRoute({
   component: lazyRouteComponent(() => import('@/pages/OrdersPage'), 'OrdersPage'),
 });
 
-const OrderDetailPage = lazyRouteComponent(
-  () => import('@/pages/OrderDetailPage'),
-  'OrderDetailPage',
-);
-
-function OrderDetailRouteView() {
-  const { tradeNo } = orderDetailRoute.useParams();
-  return <OrderDetailPage tradeNo={tradeNo} />;
-}
-
 const orderDetailRoute = createRoute({
   getParentRoute: () => appLayoutRoute,
   path: '/orders/$tradeNo',
-  component: OrderDetailRouteView,
+  component: lazyRouteComponent(() => import('@/pages/OrderDetailPage'), 'OrderDetailPage'),
 });
 
 const nodesRoute = createRoute({
@@ -143,21 +133,10 @@ const ticketsRoute = createRoute({
   component: lazyRouteComponent(() => import('@/pages/TicketsPage'), 'TicketsPage'),
 });
 
-const TicketDetailPage = lazyRouteComponent(
-  () => import('@/pages/TicketDetailPage'),
-  'TicketDetailPage',
-);
-
-function TicketDetailRouteView() {
-  const { ticketId } = ticketDetailRoute.useParams();
-  const parsed = Number.parseInt(ticketId, 10);
-  return <TicketDetailPage ticketId={Number.isFinite(parsed) ? parsed : 0} />;
-}
-
 const ticketDetailRoute = createRoute({
   getParentRoute: () => appLayoutRoute,
   path: '/tickets/$ticketId',
-  component: TicketDetailRouteView,
+  component: lazyRouteComponent(() => import('@/pages/TicketDetailPage'), 'TicketDetailPage'),
 });
 
 const knowledgeRoute = createRoute({

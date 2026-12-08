@@ -1,16 +1,22 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Link } from '@tanstack/react-router';
+import { Link, useParams } from '@tanstack/react-router';
 import { ArrowLeft, Lock, Send } from 'lucide-react';
 import { type FormEvent, useEffect, useRef, useState } from 'react';
 import { ApiRequestError, apiClient, unwrapEnvelope } from '@/api/client';
 import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/controls';
 import { Textarea } from '@/components/ui/input';
 import { formatDateTime } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { useI18n } from '@/providers/i18n';
 import { useToast } from '@/providers/toast';
+import { Glass } from "glisse";
 
-export function TicketDetailPage({ ticketId }: { ticketId: number }) {
+
+export function TicketDetailPage({ ticketId: ticketIdProp }: { ticketId?: number } = {}) {
+  const params = useParams({ strict: false });
+  const parsedParam = Number.parseInt(params.ticketId ?? '', 10);
+  const ticketId = ticketIdProp ?? (Number.isFinite(parsedParam) ? parsedParam : 0);
   const { t } = useI18n();
   const toast = useToast();
   const queryClient = useQueryClient();
@@ -91,9 +97,8 @@ export function TicketDetailPage({ ticketId }: { ticketId: number }) {
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3 min-w-0">
-          <Button asChild variant="ghost" size="sm">
+          <Button asChild variant="ghost" size="sm" icon={<ArrowLeft className="rtl:rotate-180" />}>
             <Link to="/tickets">
-              <ArrowLeft className="h-4 w-4 rtl:rotate-180" />
               <span>{t('common.back')}</span>
             </Link>
           </Button>
@@ -110,23 +115,21 @@ export function TicketDetailPage({ ticketId }: { ticketId: number }) {
         {ticket?.status === 0 && (
           <Button
             type="button"
-            variant="outline"
+            variant="danger"
             size="sm"
-            disabled={closeMutation.isPending}
+            icon={<Lock />}
+            loading={closeMutation.isPending}
             onClick={() => closeMutation.mutate()}
           >
-            <Lock className="h-3.5 w-3.5" />
             <span>{t('ticket.closeTicket')}</span>
           </Button>
         )}
       </div>
 
       {ticketQuery.isLoading || !ticket ? (
-        <div className="xb-surface rounded-2xl p-8 text-sm text-secondary">
-          {t('common.loading')}
-        </div>
+        <Card className="rounded-2xl p-8 text-sm text-secondary">{t('common.loading')}</Card>
       ) : (
-        <div className="xb-surface flex flex-col rounded-2xl overflow-hidden">
+        <Card className="flex flex-col rounded-2xl">
           {/* Conversation Stream */}
           <div className="max-h-[62dvh] min-h-80 space-y-4 overflow-y-auto p-5 sm:p-6">
             {messages.length === 0 ? (
@@ -146,16 +149,16 @@ export function TicketDetailPage({ ticketId }: { ticketId: number }) {
                     </span>
                     <span>{formatDateTime(msg.created_at)}</span>
                   </div>
-                  <div
+                  <Glass variant="regular"
                     className={cn(
-                      'rounded-2xl px-4 py-2.5 text-sm whitespace-pre-wrap break-words leading-relaxed shadow-xs',
+                      "rounded-2xl px-4 py-2.5 text-sm whitespace-pre-wrap break-words leading-relaxed",
                       msg.is_me
-                        ? 'bg-brand text-brand-fg rounded-br-md'
-                        : 'border border-border bg-subtle/65 text-foreground rounded-bl-md',
+                        ? "bg-brand text-brand-fg rounded-br-md"
+                        : "text-foreground rounded-bl-md",
                     )}
                   >
                     {msg.message}
-                  </div>
+                  </Glass>
                 </div>
               ))
             )}
@@ -163,7 +166,7 @@ export function TicketDetailPage({ ticketId }: { ticketId: number }) {
           </div>
 
           {/* Composer or Closed Notice */}
-          <div className="border-t border-border/80 bg-subtle/35 p-4">
+          <Glass variant="regular" className="rounded-b-2xl p-4">
             {ticket.status === 0 ? (
               <form onSubmit={handleReply} className="flex flex-col gap-3 sm:flex-row sm:items-end">
                 <Textarea
@@ -172,14 +175,16 @@ export function TicketDetailPage({ ticketId }: { ticketId: number }) {
                   value={replyText}
                   onChange={(e) => setReplyText(e.target.value)}
                   placeholder={t('ticket.messagePlaceholder')}
-                  className="flex-1"
+                  aria-label={t('ticket.messagePlaceholder')}
+                  containerClassName="flex-1"
                 />
                 <Button
                   type="submit"
-                  disabled={!replyText.trim() || replyMutation.isPending}
+                  icon={<Send />}
+                  loading={replyMutation.isPending}
+                  disabled={!replyText.trim()}
                   className="sm:shrink-0"
                 >
-                  <Send className="h-4 w-4" />
                   <span>{t('ticket.sendReply')}</span>
                 </Button>
               </form>
@@ -188,8 +193,8 @@ export function TicketDetailPage({ ticketId }: { ticketId: number }) {
                 {t('ticket.closedBanner')}
               </p>
             )}
-          </div>
-        </div>
+          </Glass>
+        </Card>
       )}
     </div>
   );

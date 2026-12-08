@@ -1,4 +1,6 @@
 import type { ReactNode } from 'react';
+import { AppBackdrop } from '@/components/ui/backdrop';
+import { Card } from '@/components/ui/controls';
 import { useI18n } from '@/providers/i18n';
 import { TopControls } from './TopControls';
 
@@ -43,7 +45,8 @@ export function AuthShell({
   const { t } = useI18n();
 
   return (
-    <div className="min-h-dvh grid grid-cols-1 lg:grid-cols-12 bg-background text-foreground">
+    <div className="min-h-dvh grid grid-cols-1 lg:grid-cols-12 text-foreground">
+      <AppBackdrop />
       {/* Left Architectural Showcase Stage (Desktop) */}
       <aside className="relative hidden lg:flex lg:col-span-5 xl:col-span-6 flex-col justify-between overflow-hidden bg-[#060d1b] p-10 xl:p-14 text-slate-100">
         {/* Bespoke Geodesic Network Artwork */}
@@ -114,7 +117,7 @@ export function AuthShell({
       </aside>
 
       {/* Right Authentication Workspace */}
-      <div className="flex min-h-dvh flex-col justify-between lg:col-span-7 xl:col-span-6 bg-background lg:bg-surface">
+      <div className="flex min-h-dvh flex-col justify-between lg:col-span-7 xl:col-span-6">
         <header className="flex w-full items-center justify-between px-5 py-5 sm:px-8">
           <div className="flex items-center gap-2.5 lg:invisible">
             {logo ? (
@@ -146,9 +149,7 @@ export function AuthShell({
         </header>
 
         <main className="flex flex-1 items-center justify-center px-4 py-6 sm:px-8">
-          <div className="w-full max-w-[420px] rounded-2xl border border-border bg-surface p-6 sm:p-8 shadow-[var(--shadow-card)] lg:border-0 lg:bg-transparent lg:p-2 lg:shadow-none">
-            {children}
-          </div>
+          <Card className="w-full max-w-[440px] p-6 sm:p-8">{children}</Card>
         </main>
 
         <footer className="px-6 py-5 text-center text-xs text-muted lg:text-start lg:px-10">

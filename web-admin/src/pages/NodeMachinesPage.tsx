@@ -20,6 +20,7 @@ import {
   type Schemas,
   unwrapEnvelope,
 } from '@/api/client';
+import { ActionToolbar } from '@/components/ui/action-toolbar';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/controls';
 import { type ColumnDef, DataTable } from '@/components/ui/data-table';
@@ -227,44 +228,19 @@ export function NodeMachinesPage() {
         header: '操作',
         enableSorting: false,
         cell: ({ row }) => (
-          <div className="inline-flex items-center gap-1">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() =>
-                setInstallModal({ machineId: row.original.id, name: row.original.name })
-              }
-            >
-              <Terminal className="h-3.5 w-3.5" />
-              <span>部署指令</span>
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              onClick={() => setHistoryModal(row.original)}
-              title="查看负载趋势"
-            >
-              <Activity className="h-3.5 w-3.5" />
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              onClick={() => openEdit(row.original)}
-            >
-              <Edit3 className="h-3.5 w-3.5" />
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              onClick={() => dropMutation.mutate(row.original.id)}
-            >
-              <Trash2 className="h-3.5 w-3.5 text-danger" />
-            </Button>
-          </div>
+          <ActionToolbar
+            label={`机器 ${row.original.name} 操作`}
+            items={[
+              {
+                label: '部署指令',
+                icon: <span className="inline-flex items-center gap-1.5"><Terminal className="h-3.5 w-3.5" /><span>部署指令</span></span>,
+                onSelect: () => setInstallModal({ machineId: row.original.id, name: row.original.name }),
+              },
+              { label: '查看负载趋势', icon: <Activity />, onSelect: () => setHistoryModal(row.original) },
+              { label: '编辑机器', icon: <Edit3 />, onSelect: () => openEdit(row.original) },
+              { label: '删除机器', icon: <Trash2 className="text-danger" />, onSelect: () => dropMutation.mutate(row.original.id) },
+            ]}
+          />
         ),
       },
     ],

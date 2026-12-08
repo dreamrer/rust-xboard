@@ -120,11 +120,17 @@ pub struct AiProviderIdRequest {
     pub id: i64,
 }
 
+fn default_user_daily_request_quota() -> i32 {
+    50
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct AiSettings {
     pub enabled: bool,
     pub user_daily_token_quota: i64,
     pub global_daily_token_quota: i64,
+    #[serde(default = "default_user_daily_request_quota")]
+    pub user_daily_request_quota: i32,
     pub user_rate_per_minute: i32,
     pub retention_days: i32,
 }
@@ -135,6 +141,7 @@ impl Default for AiSettings {
             enabled: false,
             user_daily_token_quota: 20_000,
             global_daily_token_quota: 200_000,
+            user_daily_request_quota: default_user_daily_request_quota(),
             user_rate_per_minute: 6,
             retention_days: 30,
         }
@@ -202,6 +209,7 @@ pub struct AiMessage {
     pub client_request_id: Option<Uuid>,
     pub role: String,
     pub content: String,
+    pub reasoning_content: Option<String>,
     pub status: String,
     pub model: Option<String>,
     pub prompt_tokens: Option<i64>,
@@ -220,6 +228,7 @@ pub struct AiMessageDto {
     pub reply_to_message_id: Option<i64>,
     pub role: String,
     pub content: String,
+    pub reasoning_content: Option<String>,
     pub status: String,
     pub model: Option<String>,
     pub prompt_tokens: Option<i64>,
@@ -238,6 +247,7 @@ impl From<AiMessage> for AiMessageDto {
             reply_to_message_id: row.reply_to_message_id,
             role: row.role,
             content: row.content,
+            reasoning_content: row.reasoning_content,
             status: row.status,
             model: row.model,
             prompt_tokens: row.prompt_tokens,
@@ -250,11 +260,31 @@ impl From<AiMessage> for AiMessageDto {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum AiReasoningEffort {
+    Low,
+    Medium,
+    High,
+}
+
+impl AiReasoningEffort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct AiSendRequest {
     pub session_id: Uuid,
     pub content: String,
     pub client_request_id: Uuid,
+    #[serde(default)]
+    pub reasoning_effort: Option<AiReasoningEffort>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -277,11 +307,18 @@ pub struct AiPublicConfig {
     pub daily_token_quota: i64,
     pub used_tokens: i64,
     pub remaining_tokens: i64,
+    pub daily_request_quota: i32,
+    pub used_requests: i64,
+    pub remaining_requests: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AiStreamEvent {
+    Thinking {
+        message_id: i64,
+        content: String,
+    },
     Delta {
         message_id: i64,
         content: String,

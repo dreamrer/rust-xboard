@@ -1,34 +1,58 @@
-import type { InputHTMLAttributes, TextareaHTMLAttributes } from 'react';
+import { Combobox as GlassSelect, Glass, Input as GlassInput, SearchField as GlassSearchField } from 'glisse';
+import {
+  forwardRef,
+  type ComponentPropsWithoutRef,
+  type TextareaHTMLAttributes,
+} from 'react';
 import { cn } from '@/lib/utils';
 
-export function Input({
-  className,
-  type = 'text',
-  ...props
-}: InputHTMLAttributes<HTMLInputElement>) {
-  return (
-    <input
-      type={type}
-      className={cn(
-        'flex h-10.5 w-full rounded-xl border border-border bg-surface px-3.5 py-2 text-sm text-foreground shadow-[0_1px_2px_rgba(10,18,34,0.02)] placeholder:text-muted transition-[border-color,box-shadow,background-color] duration-180 ease-[cubic-bezier(0.22,1,0.36,1)] hover:border-muted/50 focus-visible:border-brand focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-brand/15 disabled:cursor-not-allowed disabled:opacity-50',
-        className,
-      )}
-      {...props}
-    />
-  );
+/**
+ * Glisse text field. Note there is no `onChange`: use `onValueChange(value)`, which receives the
+ * new string rather than an event. `xb-field` lets it fill its container (Glisse caps it at 360px).
+ */
+export type InputProps = ComponentPropsWithoutRef<typeof GlassInput>;
+
+export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
+  { className, ...props },
+  ref,
+) {
+  return <GlassInput ref={ref} className={cn('xb-field', className)} {...props} />;
+});
+
+export type SearchFieldProps = ComponentPropsWithoutRef<typeof GlassSearchField>;
+
+export const SearchField = forwardRef<HTMLInputElement, SearchFieldProps>(function SearchField(
+  { className, ...props },
+  ref,
+) {
+  return <GlassSearchField ref={ref} className={cn('xb-field', className)} {...props} />;
+});
+
+/** Glisse Combobox with a glass option panel. Options go in `items`; use `onValueChange`. */
+export type SelectProps = ComponentPropsWithoutRef<typeof GlassSelect>;
+
+export const Select = forwardRef<HTMLInputElement, SelectProps>(function Select(
+  { className, ...props },
+  ref,
+) {
+  return <GlassSelect ref={ref} className={cn('xb-field', className)} {...props} />;
+});
+
+/**
+ * Glisse has no textarea, so the native element sits on a pane of regular glass.
+ * `className` styles the textarea itself; `containerClassName` places the glass.
+ */
+export interface TextareaProps extends TextareaHTMLAttributes<HTMLTextAreaElement> {
+  containerClassName?: string;
 }
 
-export function Textarea({
-  className,
-  ...props
-}: TextareaHTMLAttributes<HTMLTextAreaElement>) {
+export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(function Textarea(
+  { className, containerClassName, ...props },
+  ref,
+) {
   return (
-    <textarea
-      className={cn(
-        'flex min-h-24 w-full rounded-xl border border-border bg-surface px-3.5 py-2.5 text-sm text-foreground shadow-[0_1px_2px_rgba(10,18,34,0.02)] placeholder:text-muted transition-[border-color,box-shadow,background-color] duration-180 ease-[cubic-bezier(0.22,1,0.36,1)] hover:border-muted/50 focus-visible:border-brand focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-brand/15 disabled:cursor-not-allowed disabled:opacity-50',
-        className,
-      )}
-      {...props}
-    />
+    <Glass variant="regular" className={cn('xb-textarea', containerClassName)}>
+      <textarea ref={ref} className={className} {...props} />
+    </Glass>
   );
-}
+});

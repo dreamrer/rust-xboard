@@ -48,8 +48,9 @@ use crate::services::traffic_reset_admin::{
     UserTrafficResetHistoryResponse, format_traffic_bytes,
 };
 use crate::services::{
-    DEFAULT_EMAIL_WHITELIST_SUFFIXES, DEFAULT_WITHDRAW_METHODS, parse_decimal_str_scaled,
-    parse_yuan_value_to_cents, random_alphanum, random_hex_32, random_upper_alphanum,
+    DEFAULT_EMAIL_WHITELIST_SUFFIXES, DEFAULT_WITHDRAW_METHODS, normalize_provisioned_email,
+    parse_decimal_str_scaled, parse_yuan_value_to_cents, random_alphanum, random_hex_32,
+    random_upper_alphanum,
     validate_and_normalize_email,
 };
 use crate::settings::SettingService;
@@ -467,7 +468,11 @@ impl AdminService {
         let mut redis_toggle_req: Option<bool> = None;
         let mut redis_cluster_req: Option<bool> = None;
 
-        for (k, v) in payload {
+        for (raw_k, v) in payload {
+            let k = raw_k.trim().to_ascii_lowercase();
+            if k.is_empty() {
+                continue;
+            }
             match k.as_str() {
                 "redis_cache_enable" | "redis_cluster_enable" => {
                     let parsed = match &v {
@@ -552,7 +557,8 @@ impl AdminService {
                     settings_batch.insert(k, v);
                 }
                 "ai_enable" | "ai_user_daily_token_quota" | "ai_global_daily_token_quota"
-                | "ai_user_rate_per_minute" | "ai_retention_days" => {
+                | "ai_user_daily_request_quota" | "ai_user_rate_per_minute"
+                | "ai_retention_days" => {
                     return Err(AppError::validation("AI 设置请使用专用 AI 配置接口保存"));
                 }
                 _ => {
@@ -1747,8 +1753,8 @@ impl AdminService {
         };
 
         if let Some(ref raw_email) = req.email {
-            let norm = validate_and_normalize_email(raw_email)
-                .ok_or_else(|| AppError::validation("邮箱格式不正确"))?;
+            let norm = normalize_provisioned_email(raw_email)
+                .ok_or_else(|| AppError::validation("邮箱需要包含本地部分和域名"))?;
             if let Some(other) = self.store.find_user_by_email(&norm).await?
                 && other.id != existing.user.id
             {

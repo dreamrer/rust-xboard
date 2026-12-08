@@ -1,6 +1,7 @@
 import { zodResolver } from '@hookform/resolvers/zod';
 import { useMutation } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
+import { Glass } from 'glisse';
 import { Moon, Sun } from 'lucide-react';
 import { useForm } from 'react-hook-form';
 import { z } from 'zod';
@@ -11,6 +12,7 @@ import {
   setSecurePath,
   unwrapEnvelope,
 } from '@/api/client';
+import { AppBackdrop } from '@/components/ui/backdrop';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -19,8 +21,8 @@ import { useTheme } from '@/providers/theme';
 import { useToast } from '@/providers/toast';
 
 const loginSchema = z.object({
-  email: z.string().trim().email('请输入有效的管理员邮箱'),
-  password: z.string().min(6, '密码长度至少 6 位'),
+  email: z.string().trim().min(1, '请输入管理员邮箱'),
+  password: z.string().min(1, '请输入管理员密码'),
   securePath: z.string().trim().min(1, '安全路径不能为空'),
 });
 
@@ -72,7 +74,8 @@ export function LoginPage() {
   });
 
   return (
-    <div className="min-h-dvh grid grid-cols-1 lg:grid-cols-12 bg-background text-foreground">
+    <div className="min-h-dvh grid grid-cols-1 lg:grid-cols-12 text-foreground">
+      <AppBackdrop />
       {/* Left Engineering Showcase Stage */}
       <aside className="relative hidden lg:flex lg:col-span-5 xl:col-span-6 flex-col justify-between overflow-hidden bg-[#060b18] p-10 xl:p-14 text-slate-100">
         <svg
@@ -138,7 +141,7 @@ export function LoginPage() {
       </aside>
 
       {/* Right Login Form */}
-      <div className="flex min-h-dvh flex-col justify-between lg:col-span-7 xl:col-span-6 bg-background lg:bg-surface p-5 sm:p-8">
+      <Glass variant="regular" className="flex min-h-dvh flex-col justify-between lg:col-span-7 xl:col-span-6 p-5 sm:p-8">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2.5 lg:invisible">
             <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-brand text-brand-fg">
@@ -167,7 +170,7 @@ export function LoginPage() {
           </Button>
         </div>
 
-        <div className="mx-auto w-full max-w-[410px] rounded-2xl border border-border bg-surface p-6 sm:p-8 shadow-[var(--shadow-card)] lg:border-0 lg:bg-transparent lg:p-2 lg:shadow-none">
+        <Glass variant="regular" className="mx-auto w-full max-w-[410px] rounded-2xl p-6 sm:p-8 lg:border-0 lg:bg-transparent lg:p-2 lg:shadow-none">
           <h1 className="text-2xl font-bold tracking-tight text-foreground">管理员身份认证</h1>
           <p className="mt-1.5 text-sm text-secondary">
             请使用具备管理员权限的账号登录系统运维与财务后台。
@@ -181,8 +184,10 @@ export function LoginPage() {
               <Label htmlFor="admin-email">管理员邮箱</Label>
               <Input
                 id="admin-email"
-                type="email"
-                autoComplete="email"
+                type="text"
+                inputMode="email"
+                autoComplete="username"
+                autoCapitalize="none"
                 placeholder="admin@example.com"
                 {...form.register('email')}
               />
@@ -224,12 +229,12 @@ export function LoginPage() {
               {loginMutation.isPending ? '正在验证权限...' : '进入管理后台'}
             </Button>
           </form>
-        </div>
+        </Glass>
 
         <div className="text-center text-xs text-muted lg:text-left lg:px-2">
           Xboard Admin Console
         </div>
-      </div>
+      </Glass>
     </div>
   );
 }

@@ -11,6 +11,7 @@ import {
   type Schemas,
   unwrapEnvelope,
 } from '@/api/client';
+import { ActionToolbar } from '@/components/ui/action-toolbar';
 import { Button } from '@/components/ui/button';
 import { type ColumnDef, DataTable } from '@/components/ui/data-table';
 import {
@@ -20,7 +21,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
-import { Input, Select, Textarea } from '@/components/ui/input';
+import { FormSelect, Input, Textarea } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { formatDateTime } from '@/lib/format';
 import { useToast } from '@/providers/toast';
@@ -160,24 +161,13 @@ export function NodeRoutesPage() {
         header: '操作',
         enableSorting: false,
         cell: ({ row }) => (
-          <div className="inline-flex items-center gap-1">
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              onClick={() => openModal(row.original)}
-            >
-              <Edit3 className="h-3.5 w-3.5" />
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              onClick={() => dropMutation.mutate(row.original.id)}
-            >
-              <Trash2 className="h-3.5 w-3.5 text-danger" />
-            </Button>
-          </div>
+          <ActionToolbar
+            label={`路由 ${row.original.remarks} 操作`}
+            items={[
+              { label: '编辑路由', icon: <Edit3 />, onSelect: () => openModal(row.original) },
+              { label: '删除路由', icon: <Trash2 className="text-danger" />, onSelect: () => dropMutation.mutate(row.original.id) },
+            ]}
+          />
         ),
       },
     ],
@@ -225,12 +215,12 @@ export function NodeRoutesPage() {
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
                 <Label>执行动作</Label>
-                <Select {...form.register('action')}>
+                <FormSelect control={form.control} name="action">
                   <option value="block">阻断连接 (block)</option>
                   <option value="dns">指定 DNS 解析 (dns)</option>
                   <option value="direct">服务端直连 (direct)</option>
                   <option value="proxy">指定出站代理 (proxy)</option>
-                </Select>
+                </FormSelect>
               </div>
 
               <div className="space-y-1.5">

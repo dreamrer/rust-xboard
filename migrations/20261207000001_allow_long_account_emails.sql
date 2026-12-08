@@ -1,0 +1,2 @@
+ALTER TABLE v2_user
+    ALTER COLUMN email TYPE TEXT COLLATE "C";

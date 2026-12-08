@@ -8,7 +8,6 @@ import {
   Mail,
   Plus,
   RotateCcw,
-  Search,
   Trash2,
   UserPlus,
 } from 'lucide-react';
@@ -21,6 +20,7 @@ import {
   type Schemas,
   unwrapEnvelope,
 } from '@/api/client';
+import { ActionToolbar } from '@/components/ui/action-toolbar';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/controls';
 import { type ColumnDef, DataTable, type SortingState } from '@/components/ui/data-table';
@@ -32,7 +32,7 @@ import {
   DialogTitle,
   DrawerContent,
 } from '@/components/ui/dialog';
-import { Input, Select, Textarea } from '@/components/ui/input';
+import { Input, SearchField, Select, Textarea } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import {
   bytesToGiBNumber,
@@ -178,7 +178,7 @@ export function UsersPage() {
           body: {
             id: editingUser.id,
             email: editEmail.trim(),
-            ...(editPassword.trim() ? { password: editPassword.trim() } : {}),
+            ...(editPassword ? { password: editPassword } : {}),
             balance: editBalanceYuan.trim() || '0',
             commission_balance: editCommYuan.trim() || '0',
             commission_rate: editCommRate.trim() ? Number.parseInt(editCommRate, 10) : null,
@@ -413,44 +413,15 @@ export function UsersPage() {
         header: '操作',
         enableSorting: false,
         cell: ({ row }) => (
-          <div className="inline-flex items-center gap-1">
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              onClick={() => openEditUser(row.original)}
-              title="编辑详情与配额"
-            >
-              <Edit3 className="h-3.5 w-3.5" />
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              onClick={() => resetTrafficMutation.mutate(row.original.id)}
-              title="清零已用流量"
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              onClick={() => resetSecretMutation.mutate(row.original.id)}
-              title="重置订阅密钥与 UUID"
-            >
-              <KeyRound className="h-3.5 w-3.5" />
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              onClick={() => destroyUserMutation.mutate(row.original.id)}
-              title="删除用户"
-            >
-              <Trash2 className="h-3.5 w-3.5 text-danger" />
-            </Button>
-          </div>
+          <ActionToolbar
+            label={`用户 ${row.original.email} 操作`}
+            items={[
+              { label: '编辑详情与配额', icon: <Edit3 />, onSelect: () => openEditUser(row.original) },
+              { label: '清零已用流量', icon: <RotateCcw />, onSelect: () => resetTrafficMutation.mutate(row.original.id) },
+              { label: '重置订阅密钥与 UUID', icon: <KeyRound />, onSelect: () => resetSecretMutation.mutate(row.original.id) },
+              { label: '删除用户', icon: <Trash2 className="text-danger" />, onSelect: () => destroyUserMutation.mutate(row.original.id) },
+            ]}
+          />
         ),
       },
     ],
@@ -496,18 +467,19 @@ export function UsersPage() {
 
       {/* Search & Filter Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="relative w-full sm:w-72">
-          <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-muted" />
-          <Input
+        <search className="w-full sm:w-72">
+          <SearchField
+            aria-label="按邮箱检索用户"
+            name="quick_email"
+            enterKeyHint="search"
             placeholder="快速按邮箱检索..."
             value={quickEmail}
-            onChange={(e) => {
-              setQuickEmail(e.target.value);
+            onValueChange={(next) => {
+              setQuickEmail(next);
               setPage(1);
             }}
-            className="pl-9"
           />
-        </div>
+        </search>
 
         <div className="flex items-center gap-2">
           {appliedFilters.length > 0 && (

@@ -19,7 +19,7 @@ use crate::db::{
     pg_kv_del, pg_kv_get, pg_kv_incr_with_ttl, pg_kv_set, pg_kv_set_nx, pg_kv_take,
 };
 use crate::error::{AppError, AppResult};
-use crate::models::{Plan, User};
+use crate::models::{Plan, User, normalize_email};
 use crate::security::{sanitize_relative_redirect, validate_public_http_url};
 use crate::services::captcha::{CaptchaPayload, CaptchaService};
 use crate::services::guest::{get_email_whitelist_suffixes, plan_transfer_to_bytes};
@@ -920,7 +920,10 @@ impl PassportService {
         req: &LoginRequest,
         client_ip: Option<&str>,
     ) -> AppResult<AuthDataResponse> {
-        let email = Self::validate_email_input(&req.email)?;
+        let email = normalize_email(&req.email);
+        if email.is_empty() {
+            return Err(AppError::validation("Email can not be empty"));
+        }
         validate_login_password(&req.password)?;
 
         // Per-IP login failure rate limit (`H1`)

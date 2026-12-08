@@ -3,9 +3,9 @@ import { Link, useNavigate } from '@tanstack/react-router';
 import { type FormEvent, useEffect, useState } from 'react';
 import { ApiRequestError, apiClient, unwrapEnvelope } from '@/api/client';
 import { LoginShell } from '@/components/layout/LoginShell';
-import { ArrowRight, Eye, EyeOff, LockKeyhole, Mail } from 'lucide-react';
+import { Eye, EyeOff, LockKeyhole, Mail } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/controls';
+import { SegmentedControl } from '@/components/ui/controls';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { useAuth } from '@/providers/auth';
@@ -22,6 +22,7 @@ export function LoginPage() {
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [magicEmail, setMagicEmail] = useState('');
+  const [mode, setMode] = useState<'password' | 'magic'>('password');
 
   const guestConfig = useQuery({
     queryKey: ['guest', 'comm', 'config'],
@@ -114,29 +115,35 @@ export function LoginPage() {
         <p className="mt-1.5 text-sm text-secondary leading-relaxed">{t('auth.signInSubtitle')}</p>
       </div>
 
-      <Tabs defaultValue="password" className="w-full">
-        <TabsList className="grid w-full grid-cols-2 mb-6">
-          <TabsTrigger value="password">{t('auth.passwordTab')}</TabsTrigger>
-          <TabsTrigger value="magic">{t('auth.magicLinkTab')}</TabsTrigger>
-        </TabsList>
+      <SegmentedControl
+        aria-label={t('auth.signInTitle')}
+        size="lg"
+        className="xb-field mb-6"
+        items={[
+          { value: 'password', label: t('auth.passwordTab') },
+          { value: 'magic', label: t('auth.magicLinkTab') },
+        ]}
+        value={mode}
+        onValueChange={setMode}
+      />
 
-        <TabsContent value="password">
+      {mode === 'password' ? (
           <form onSubmit={handlePasswordSubmit} className="space-y-4">
             <div className="space-y-1.5">
               <Label htmlFor="login-email">{t('auth.email')}</Label>
-              <div className="login-field">
-                <Mail aria-hidden="true" />
-                <Input
+              <Input
                 id="login-email"
-                type="email"
-                autoComplete="email"
+                size="lg"
+                type="text"
+                inputMode="email"
+                autoComplete="username"
+                autoCapitalize="none"
                 required
+                icon={<Mail aria-hidden="true" />}
                 value={email}
-                onChange={(e) => setEmail(e.target.value)}
+                onValueChange={setEmail}
                 placeholder={t('auth.emailPlaceholder')}
               />
-
-              </div>
             </div>
 
             <div className="space-y-1.5">
@@ -149,62 +156,61 @@ export function LoginPage() {
                   {t('auth.forgotLink')}
                 </Link>
               </div>
-              <div className="login-field">
-                <LockKeyhole aria-hidden="true" />
-                <Input
+              <Input
                 id="login-password"
-                type={showPassword ? "text" : "password"}
+                size="lg"
+                type={showPassword ? 'text' : 'password'}
                 autoComplete="current-password"
                 required
+                icon={<LockKeyhole aria-hidden="true" />}
+                trailing={
+                  <Button
+                    type="button"
+                    variant="ghost" size="icon"
+                    aria-label={t('login.showPassword')}
+                    aria-pressed={showPassword}
+                    onClick={() => setShowPassword(!showPassword)}
+                  >
+                    {showPassword ? <EyeOff aria-hidden="true" /> : <Eye aria-hidden="true" />}
+                  </Button>
+                }
                 value={password}
-                onChange={(e) => setPassword(e.target.value)}
+                onValueChange={setPassword}
                 placeholder={t('auth.passwordPlaceholder')}
               />
-                <button type="button" className="login-reveal" aria-label={t('login.showPassword')} aria-pressed={showPassword} onClick={() => setShowPassword(!showPassword)}>
-                  {showPassword ? <EyeOff /> : <Eye />}
-                </button>
-              </div>
             </div>
 
-            <Button
-              type="submit"
-              className="w-full"
-              disabled={loginMutation.isPending}
-            >
-              {t('auth.signInBtn')} <ArrowRight size={20} aria-hidden="true" />
+            <Button type="submit" size="lg" className="mt-2 w-full" loading={loginMutation.isPending}>
+              {t('auth.signInBtn')}
             </Button>
           </form>
-        </TabsContent>
-
-        <TabsContent value="magic">
+      ) : (
           <form onSubmit={handleMagicSubmit} className="space-y-4">
             <div className="space-y-1.5">
               <Label htmlFor="magic-email">{t('auth.email')}</Label>
-              <div className="login-field">
-                <Mail aria-hidden="true" />
-                <Input
+              <Input
                 id="magic-email"
+                size="lg"
                 type="email"
                 autoComplete="email"
                 required
+                icon={<Mail aria-hidden="true" />}
                 value={magicEmail}
-                onChange={(e) => setMagicEmail(e.target.value)}
+                onValueChange={setMagicEmail}
                 placeholder={t('auth.emailPlaceholder')}
               />
-
-              </div>
             </div>
 
             <Button
               type="submit"
-              className="w-full"
-              disabled={magicLinkMutation.isPending}
+              size="lg"
+              className="mt-2 w-full"
+              loading={magicLinkMutation.isPending}
             >
               {t('auth.sendMagicLinkBtn')}
             </Button>
           </form>
-        </TabsContent>
-      </Tabs>
+      )}
 
       <div className="mt-6 border-t border-border pt-5 text-center text-sm text-secondary">
         <span>{t('auth.noAccount')} </span>

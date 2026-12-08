@@ -8,8 +8,8 @@ use tokio::sync::Semaphore;
 use crate::crypto::constant_time_eq_str;
 use crate::error::{AppError, AppResult};
 
-/// Maximum allowed plaintext password byte length to prevent CPU/memory DoS (`H9` / `L13`).
-pub const MAX_PASSWORD_BYTES: usize = 128;
+// Preserve the previous input range for existing bcrypt hashes, which truncate long inputs.
+const LEGACY_BCRYPT_MAX_BYTES: usize = 128;
 
 /// Resolves the password hashing concurrency cap from `PASSWORD_HASH_MAX_CONCURRENCY` or host CPU parallelism.
 pub fn resolve_password_hash_max_concurrency() -> usize {
@@ -57,35 +57,15 @@ static DUMMY_ARGON2_HASH: LazyLock<String> = LazyLock::new(|| {
         .unwrap_or_default()
 });
 
-/// Validates a new or updated password (`8..=128` chars and `<= 128` UTF-8 bytes) (`L13`).
+/// Requires a password when setting or updating credentials.
 pub fn validate_new_password(password: &str) -> AppResult<()> {
-    if password.is_empty() {
-        return Err(AppError::validation("Password can not be empty"));
-    }
-    let char_count = password.chars().count();
-    if char_count < 8 {
-        return Err(AppError::validation(
-            "Password must be at least 8 characters",
-        ));
-    }
-    if char_count > MAX_PASSWORD_BYTES || password.len() > MAX_PASSWORD_BYTES {
-        return Err(AppError::validation(
-            "Password must not exceed 128 characters",
-        ));
-    }
-    Ok(())
+    validate_login_password(password)
 }
 
-/// Validates a login password input without blocking legacy `< 8` char accounts (`L14`),
-/// while still enforcing `<= 128` bytes to block oversized DoS inputs (`H9`).
+/// Requires a password and leaves its bytes intact for verification.
 pub fn validate_login_password(password: &str) -> AppResult<()> {
     if password.is_empty() {
         return Err(AppError::validation("Password can not be empty"));
-    }
-    if password.len() > MAX_PASSWORD_BYTES {
-        return Err(AppError::validation(
-            "Password must not exceed 128 characters",
-        ));
     }
     Ok(())
 }
@@ -102,11 +82,6 @@ pub struct PasswordVerifyOutcome {
 
 /// Hashes a new or upgraded password synchronously using Argon2id PHC string format (`$argon2id$v=19$...`).
 pub fn hash_password_argon2(password: &str) -> AppResult<String> {
-    if password.len() > MAX_PASSWORD_BYTES {
-        return Err(AppError::validation(
-            "Password must not exceed 128 characters",
-        ));
-    }
     Argon2::default()
         .hash_password(password.as_bytes())
         .map(|h| h.to_string())
@@ -115,11 +90,6 @@ pub fn hash_password_argon2(password: &str) -> AppResult<String> {
 
 /// Non-blocking Argon2id hashing executed on Tokio's blocking threadpool under a bounded semaphore (`H9`).
 pub async fn hash_password_argon2_async(password: &str) -> AppResult<String> {
-    if password.len() > MAX_PASSWORD_BYTES {
-        return Err(AppError::validation(
-            "Password must not exceed 128 characters",
-        ));
-    }
     let owned = password.to_string();
     run_blocking_with_permit(Arc::clone(&PASSWORD_CPU_SEMAPHORE), move || {
         hash_password_argon2(&owned)
@@ -148,12 +118,6 @@ pub fn verify_password(
     password_algo: Option<&str>,
     password_salt: Option<&str>,
 ) -> AppResult<PasswordVerifyOutcome> {
-    if password.len() > MAX_PASSWORD_BYTES {
-        return Ok(PasswordVerifyOutcome {
-            valid: false,
-            needs_rehash: false,
-        });
-    }
     let algo = password_algo.map(str::trim).filter(|s| !s.is_empty());
 
     match algo {
@@ -211,12 +175,6 @@ pub async fn verify_password_async(
     password_algo: Option<&str>,
     password_salt: Option<&str>,
 ) -> AppResult<PasswordVerifyOutcome> {
-    if password.len() > MAX_PASSWORD_BYTES {
-        return Ok(PasswordVerifyOutcome {
-            valid: false,
-            needs_rehash: false,
-        });
-    }
     let pw = password.to_string();
     let hash = stored_hash.to_string();
     let algo = password_algo.map(str::to_string);
@@ -230,13 +188,8 @@ pub async fn verify_password_async(
 /// Performs a dummy Argon2id verification on `spawn_blocking` when a user email is not found,
 /// preventing timing-based account enumeration (`H1`).
 pub async fn dummy_verify_password_async(password: &str) {
-    let sample = if password.len() > MAX_PASSWORD_BYTES {
-        &password[..MAX_PASSWORD_BYTES]
-    } else {
-        password
-    };
     let dummy_hash = DUMMY_ARGON2_HASH.clone();
-    let _ = verify_password_async(sample, &dummy_hash, None, None).await;
+    let _ = verify_password_async(password, &dummy_hash, None, None).await;
 }
 
 fn verify_modern_password(password: &str, stored_hash: &str) -> AppResult<PasswordVerifyOutcome> {
@@ -257,7 +210,8 @@ fn verify_modern_password(password: &str, stored_hash: &str) -> AppResult<Passwo
         || stored_hash.starts_with("$2b$")
         || stored_hash.starts_with("$2a$")
     {
-        let valid = bcrypt::verify(password, stored_hash).unwrap_or(false);
+        let valid = password.len() <= LEGACY_BCRYPT_MAX_BYTES
+            && bcrypt::verify(password, stored_hash).unwrap_or(false);
         return Ok(PasswordVerifyOutcome {
             valid,
             needs_rehash: false,
@@ -318,17 +272,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn async_argon2_and_length_bounds_work() {
-        assert!(validate_new_password("short").is_err());
-        assert!(validate_new_password(&"a".repeat(129)).is_err());
-        assert!(validate_login_password("short6").is_ok());
-        assert!(validate_login_password(&"a".repeat(129)).is_err());
-
-        let hash = hash_password_argon2_async("AsyncSafePass#123").await.unwrap();
-        let outcome = verify_password_async("AsyncSafePass#123", &hash, None, None)
+    async fn argon2_accepts_nonempty_passwords_without_length_or_character_rules() {
+        assert!(validate_new_password("").is_err());
+        assert!(validate_login_password("").is_err());
+        let long_password = format!(" {} ! ", "密码🔐".repeat(30));
+        for password in ["123456", long_password.as_str()] {
+            assert!(validate_new_password(password).is_ok());
+            assert!(validate_login_password(password).is_ok());
+            let hash = hash_password_argon2_async(password).await.unwrap();
+            let outcome = verify_password_async(password, &hash, None, None)
+                .await
+                .unwrap();
+            assert!(outcome.valid);
+        }
+        let hash = hash_password_argon2_async(&long_password).await.unwrap();
+        assert!(!verify_password_async(long_password.trim(), &hash, None, None)
             .await
-            .unwrap();
-        assert!(outcome.valid);
+            .unwrap()
+            .valid);
+        dummy_verify_password_async(&long_password).await;
     }
 
     #[tokio::test]

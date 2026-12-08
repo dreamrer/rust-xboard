@@ -8,10 +8,10 @@
   --bg-subtle: #edf2f7;
   --fg-primary: #0a1222;
   --fg-secondary: #475569;
-  --fg-muted: #64748b;
+  --fg-muted: #475569;
   --border-hairline: #dce4f0;
-  --brand: #0284c7;
-  --brand-hover: #0369a1;
+  --brand: #0369a1;
+  --brand-hover: #075985;
   --brand-soft: rgba(2, 132, 199, 0.1);
   --brand-fg: #ffffff;
   --danger: #dc2626;
@@ -27,7 +27,7 @@
   --bg-subtle: #152036;
   --fg-primary: #f1f5f9;
   --fg-secondary: #94a3b8;
-  --fg-muted: #64748b;
+  --fg-muted: #94a3b8;
   --border-hairline: #1e2b45;
   --brand: #38bdf8;
   --brand-hover: #7dd3fc;
@@ -105,30 +105,210 @@
   }
 }
 
-.xb-surface {
-  background-color: var(--bg-surface);
-  border: 1px solid var(--border-hairline);
-  box-shadow: var(--shadow-card);
-}
-
-.xb-surface-interactive {
-  background-color: var(--bg-surface);
-  border: 1px solid var(--border-hairline);
-  box-shadow: var(--shadow-card);
-  transition: border-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
-    box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1),
-    transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.xb-surface-interactive:hover {
-  border-color: color-mix(in srgb, var(--brand) 42%, var(--border-hairline));
-  box-shadow: var(--shadow-elevated);
-  transform: translateY(-1px);
-}
-
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
+
+/*
+ * Glisse (Liquid Glass) integration.
+ * Glisse's stylesheet is unlayered, so it wins over Tailwind's layered utilities when both set the
+ * same property. Everything below is deliberately unlayered too, and only uses Glisse's public
+ * --lg-* custom properties or layout properties (width, radius) — never the glass material itself.
+ */
+:root {
+  --lg-fill: var(--brand);
+  --lg-on: var(--brand);
+  --lg-destructive: var(--danger);
+  --lg-sidebar-width: 15.5rem;
+  --lg-modal-width: 32rem;
+}
+
+/* Full-viewport same-origin backdrop image that Liquid Glass bends and frosts. */
+.xb-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  pointer-events: none;
+  user-select: none;
+}
+
+/* Form controls fill their container instead of Glisse's 360px default cap. */
+.xb-field.lg-input,
+.xb-field.lg-combobox,
+.xb-field.lg-select,
+.xb-field.lg-segmented,
+.xb-field.lg-progress {
+  max-width: none;
+  width: 100%;
+}
+
+.xb-field.lg-select > select {
+  width: 100%;
+}
+
+.lg-select select {
+  appearance: none;
+  -webkit-appearance: none;
+  line-height: var(--lg-control-size, 40px);
+}
+
+.lg-select select::picker-icon {
+  display: none;
+}
+
+.lg-segmented .lg-tab-text {
+  white-space: nowrap;
+}
+
+/* Scroll container for horizontal SegmentedControls: padding absorbs Glisse's lens bleed
+   (-.lg-room-x / -.lg-room-y) so native scrollbars never appear inside the pill track. */
+.xb-segmented-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+  padding: 16px 20px;
+  margin: -16px -20px;
+  scrollbar-width: none;
+}
+
+.xb-segmented-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+/* Links that look like buttons: an anchor wrapping interactive glass. */
+.xb-glass-link:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+
+.xb-glass-link > .lg-glass {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  width: 100%;
+  border-radius: 999px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.xb-glass-link[data-size="sm"] > .lg-glass {
+  height: 28px;
+  padding: 0 12px;
+  font-size: 12px;
+}
+
+.xb-glass-link[data-size="md"] > .lg-glass {
+  height: 32px;
+  padding: 0 14px;
+  font-size: 13px;
+}
+
+.xb-glass-link[data-size="lg"] > .lg-glass {
+  height: 40px;
+  padding: 0 16px;
+  font-size: 14px;
+}
+
+.xb-glass-link[data-variant="filled"] > .lg-glass {
+  color: #fff;
+}
+
+.xb-glass-link > .lg-glass svg {
+  width: 1rem;
+  height: 1rem;
+  flex: none;
+}
+
+/*
+ * Layered defaults: Glisse never sets these properties, so they live in the components layer
+ * where a page's own Tailwind utilities (rounded-*, min-h-*, p-*) can still override them.
+ */
+@layer components {
+  /* Content cards are regular glass; Glass takes its shape from border-radius. */
+  .xb-card {
+    border-radius: 1.25rem;
+  }
+
+  .xb-glass-link {
+    display: inline-flex;
+    border-radius: 999px;
+    text-decoration: none;
+    color: inherit;
+  }
+
+  /* Textareas have no Glisse counterpart: the native element sits on a pane of glass. */
+  .xb-textarea {
+    display: flex;
+    border-radius: 1.25rem;
+  }
+
+  .xb-textarea:focus-within {
+    outline: 2px solid color-mix(in srgb, var(--brand) 55%, transparent);
+    outline-offset: 1px;
+  }
+
+  .xb-textarea > textarea {
+    flex: 1;
+    width: 100%;
+    min-height: 6rem;
+    padding: 0.75rem 1rem;
+    border: 0;
+    background: transparent;
+    color: var(--fg-primary);
+    font-size: 0.875rem;
+    line-height: 1.6;
+    resize: vertical;
+    outline: none;
+  }
+
+  .xb-textarea > textarea::placeholder {
+    color: var(--fg-muted);
+  }
+
+  .xb-toast {
+    border-radius: 1rem;
+  }
+}
+
+/* App shell: the window is fixed to the viewport; content scrolls inside a Glisse ScrollArea
+   that runs under the toolbar. */
+.xb-app.lg-sidebar-wrapper {
+  height: 100dvh;
+  min-height: 0;
+}
+
+.xb-app > .lg-sidebar-inset {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.xb-app-scroll.lg-scroll-area {
+  min-height: 0;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.28) transparent;
+}
+
+.xb-app-scroll.lg-scroll-area::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.xb-app-scroll.lg-scroll-area::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.xb-app-scroll.lg-scroll-area::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.28);
+  border-radius: 999px;
+}
+
+.xb-app-scroll.lg-scroll-area::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.48);
+}
+
 
 /* Markdown documentation & announcement typography */
 .xb-markdown {
@@ -222,17 +402,153 @@
   text-align: start;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
-    scroll-behavior: auto !important;
-  }
+/* Ins-tech minimalist glass AI workspace tokens (light gallery mist & dark obsidian aurora) */
+.xb-ai-stage {
+  --ai-bg: #f6f8fc;
+  --ai-aurora: radial-gradient(ellipse 68% 360px at 52% -90px, rgba(99, 102, 241, 0.1), rgba(56, 189, 248, 0.05) 48%, transparent 74%);
+  --ai-rail: rgba(255, 255, 255, 0.78);
+  --ai-surface: rgba(255, 255, 255, 0.92);
+  --ai-glass-soft: rgba(241, 245, 255, 0.72);
+  --ai-hover: rgba(99, 102, 241, 0.08);
+  --ai-user-bubble: rgba(238, 242, 255, 0.92);
+  --ai-user-border: rgba(99, 102, 241, 0.16);
+  --ai-fg: #0f172a;
+  --ai-secondary: #475569;
+  --ai-muted: #475569;
+  --ai-border: rgba(148, 163, 184, 0.24);
+  --ai-accent: #6366f1;
+  --ai-accent-end: #8b5cf6;
+  --ai-accent-soft: rgba(99, 102, 241, 0.11);
 
-  .xb-surface-interactive:hover {
-    transform: none;
-  }
+}
+
+.dark .xb-ai-stage {
+  --ai-bg: #080b12;
+  --ai-aurora: radial-gradient(ellipse 66% 380px at 52% -110px, rgba(99, 102, 241, 0.16), rgba(56, 189, 248, 0.06) 46%, transparent 74%);
+  --ai-rail: rgba(13, 17, 28, 0.78);
+  --ai-surface: rgba(18, 23, 36, 0.86);
+  --ai-glass-soft: rgba(255, 255, 255, 0.035);
+  --ai-hover: rgba(129, 140, 248, 0.11);
+  --ai-user-bubble: rgba(99, 102, 241, 0.15);
+  --ai-user-border: rgba(129, 140, 248, 0.26);
+  --ai-fg: #f8fafc;
+  --ai-secondary: #94a3b8;
+  --ai-muted: #93a1b5;
+  --ai-border: rgba(148, 163, 184, 0.15);
+  --ai-accent: #818cf8;
+  --ai-accent-end: #a78bfa;
+  --ai-accent-soft: rgba(129, 140, 248, 0.16);
+
+}
+
+.xb-ai-workspace.lg-sidebar-wrapper {
+  --lg-fill: var(--ai-accent);
+  --lg-sidebar-width: 16rem;
+  min-height: 0;
+}
+
+.xb-ai-composer-glass.lg-glass {
+  position: absolute;
+  inset: 0;
+  border-radius: 1.5rem;
+  pointer-events: none;
+}
+
+.xb-ai-markdown {
+  color: var(--ai-fg);
+  font-size: 0.96875rem;
+  line-height: 1.75;
+  max-width: 65ch;
+}
+
+.xb-ai-markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.xb-ai-markdown h1,
+.xb-ai-markdown h2,
+.xb-ai-markdown h3 {
+  font-family: var(--font-display);
+  font-weight: 600;
+  margin-top: 1.4em;
+  margin-bottom: 0.55em;
+  line-height: 1.35;
+  color: var(--ai-fg);
+}
+
+.xb-ai-markdown h1 {
+  font-size: 1.25rem;
+}
+
+.xb-ai-markdown h2 {
+  font-size: 1.1rem;
+}
+
+.xb-ai-markdown p,
+.xb-ai-markdown ul,
+.xb-ai-markdown ol,
+.xb-ai-markdown pre,
+.xb-ai-markdown table,
+.xb-ai-markdown blockquote {
+  margin-bottom: 0.95em;
+}
+
+.xb-ai-markdown ul {
+  list-style-type: disc;
+  padding-inline-start: 1.35rem;
+}
+
+.xb-ai-markdown ol {
+  list-style-type: decimal;
+  padding-inline-start: 1.35rem;
+}
+
+.xb-ai-markdown li + li {
+  margin-top: 0.3rem;
+}
+
+.xb-ai-markdown a {
+  color: var(--ai-accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.xb-ai-markdown code {
+  background-color: var(--ai-glass-soft);
+  border: 1px solid var(--ai-border);
+  padding: 0.1rem 0.38rem;
+  border-radius: 0.4rem;
+  font-size: 0.875em;
+}
+
+.xb-ai-markdown pre {
+  background-color: var(--ai-rail);
+  border: 1px solid var(--ai-border);
+  border-radius: 0.85rem;
+  padding: 0.95rem 1.1rem;
+  overflow-x: auto;
+}
+
+.xb-ai-markdown pre code {
+  background: transparent;
+  border: 0;
+  padding: 0;
+}
+
+.xb-ai-markdown blockquote {
+  border-inline-start: 2.5px solid var(--ai-accent);
+  padding-inline-start: 0.95rem;
+  color: var(--ai-secondary);
+}
+
+.xb-ai-markdown table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.xb-ai-markdown th,
+.xb-ai-markdown td {
+  border: 1px solid var(--ai-border);
+  padding: 0.55rem 0.8rem;
+  text-align: start;
 }

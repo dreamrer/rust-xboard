@@ -539,10 +539,10 @@ EOF
     ok "已生成安全配置文件 ${env_file} (权限 0600)。"
   else
     info "检测到已有 ${env_file}，保留现有数据库与 JWT 密钥..."
-    if ! grep -q '^AI_CONFIG_ENCRYPTION_KEY=' "$env_file"; then
+    if ! grep -Eq '^AI_CONFIG_ENCRYPTION_KEY=.+' "$env_file"; then
       upsert_env_var "AI_CONFIG_ENCRYPTION_KEY" "$(rand_hex 32)" "$env_file"
     fi
-    if ! grep -q '^AI_MAX_CONCURRENT_STREAMS=' "$env_file"; then
+    if ! grep -Eq '^AI_MAX_CONCURRENT_STREAMS=.+' "$env_file"; then
       upsert_env_var "AI_MAX_CONCURRENT_STREAMS" "4" "$env_file"
     fi
     [ -n "$APP_PORT" ] && upsert_env_var "APP_PORT" "$APP_PORT" "$env_file"

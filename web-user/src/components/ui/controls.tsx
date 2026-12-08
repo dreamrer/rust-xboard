@@ -1,134 +1,172 @@
-import * as ProgressPrimitive from '@radix-ui/react-progress';
-import * as SwitchPrimitive from '@radix-ui/react-switch';
-import * as TabsPrimitive from '@radix-ui/react-tabs';
-import type { ComponentPropsWithoutRef } from 'react';
+import {
+  Glass,
+  Progress as GlassProgress,
+  SegmentedControl as GlassSegmentedControl,
+  Switch as GlassSwitch,
+} from 'glisse';
+import {
+  forwardRef,
+  useEffect,
+  useState,
+  type ComponentPropsWithoutRef,
+  type CSSProperties,
+  type ReactNode,
+} from 'react';
 import { cn } from '@/lib/utils';
 
+/** iOS-style Liquid Glass switch: `checked` / `onCheckedChange(checked)`. Needs a label. */
+export const Switch = GlassSwitch;
+
+export type ProgressTone = 'brand' | 'warning' | 'danger' | 'success';
+
+const TONE_FILL: Record<ProgressTone, string> = {
+  brand: 'var(--brand)',
+  warning: 'var(--warning)',
+  danger: 'var(--danger)',
+  success: 'var(--success)',
+};
+
+/**
+ * Glisse progress bar, fed a 0–100 percentage (Glisse's own `max` defaults to 1).
+ * `tone` recolours the fill through Glisse's `--lg-fill` property.
+ */
 export function Progress({
-  className,
-  indicatorClassName,
   value = 0,
+  tone = 'brand',
+  className,
+  style,
   ...props
-}: ComponentPropsWithoutRef<typeof ProgressPrimitive.Root> & {
+}: Omit<ComponentPropsWithoutRef<typeof GlassProgress>, 'value' | 'max'> & {
   value?: number;
-  indicatorClassName?: string;
+  tone?: ProgressTone;
 }) {
   const clamped = Math.max(0, Math.min(100, value));
   return (
-    <ProgressPrimitive.Root
-      className={cn('relative h-2.5 w-full overflow-hidden rounded-full bg-subtle', className)}
-      {...props}
-    >
-      <ProgressPrimitive.Indicator
-        className={cn(
-          'h-full rounded-full bg-brand transition-[width] duration-240 ease-[cubic-bezier(0.22,1,0.36,1)]',
-          indicatorClassName,
-        )}
-        style={{ width: `${clamped}%` }}
-      />
-    </ProgressPrimitive.Root>
-  );
-}
-
-export function Switch({
-  className,
-  ...props
-}: ComponentPropsWithoutRef<typeof SwitchPrimitive.Root>) {
-  return (
-    <SwitchPrimitive.Root
-      className={cn(
-        'peer inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors duration-180 ease-[cubic-bezier(0.22,1,0.36,1)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/40 disabled:cursor-not-allowed disabled:opacity-50 data-[state=checked]:bg-brand data-[state=unchecked]:bg-border',
-        className,
-      )}
-      {...props}
-    >
-      <SwitchPrimitive.Thumb
-        className={cn(
-          'pointer-events-none block h-5 w-5 rounded-full bg-white shadow-sm transition-transform duration-180 ease-[cubic-bezier(0.22,1,0.36,1)] data-[state=checked]:translate-x-5 rtl:data-[state=checked]:-translate-x-5 data-[state=unchecked]:translate-x-0',
-        )}
-      />
-    </SwitchPrimitive.Root>
-  );
-}
-
-export const Tabs = TabsPrimitive.Root;
-
-export function TabsList({
-  className,
-  ...props
-}: ComponentPropsWithoutRef<typeof TabsPrimitive.List>) {
-  return (
-    <TabsPrimitive.List
-      className={cn(
-        'inline-flex h-10.5 items-center justify-center rounded-xl border border-border/70 bg-subtle/80 p-1 text-secondary',
-        className,
-      )}
+    <GlassProgress
+      className={cn('xb-field', className)}
+      value={clamped}
+      max={100}
+      style={{ ...style, '--lg-fill': TONE_FILL[tone] } as CSSProperties}
       {...props}
     />
   );
 }
 
-export function TabsTrigger({
-  className,
-  ...props
-}: ComponentPropsWithoutRef<typeof TabsPrimitive.Trigger>) {
-  return (
-    <TabsPrimitive.Trigger
-      className={cn(
-        'inline-flex items-center justify-center whitespace-nowrap rounded-lg px-3.5 py-1.5 text-sm font-medium transition-[background-color,color,box-shadow] duration-180 ease-[cubic-bezier(0.22,1,0.36,1)] focus-visible:outline-none data-[state=active]:bg-surface data-[state=active]:text-foreground data-[state=active]:shadow-xs cursor-pointer',
-        className,
-      )}
-      {...props}
-    />
-  );
-}
-
-export const TabsContent = TabsPrimitive.Content;
-
-export interface SegmentedOption<T extends string> {
+export interface SegmentedItem<T extends string> {
   value: T;
-  label: string;
+  label: ReactNode;
 }
 
+/**
+ * Glisse segmented control with the selected value typed to the page's own union.
+ * Always give it an `aria-label`.
+ */
 export function SegmentedControl<T extends string>({
-  options,
+  items,
   value,
-  onChange,
+  onValueChange,
   className,
-}: {
-  options: readonly SegmentedOption<T>[];
+  style,
+  ...props
+}: Omit<
+  ComponentPropsWithoutRef<typeof GlassSegmentedControl>,
+  'items' | 'value' | 'defaultValue' | 'onValueChange'
+> & {
+  items: readonly SegmentedItem<T>[];
   value: T;
-  onChange: (next: T) => void;
-  className?: string;
+  onValueChange: (next: T) => void;
 }) {
+  const [hostEl, setHostEl] = useState<HTMLDivElement | null>(null);
+  const isFullWidth = Boolean(className && /\b(xb-field|w-full)\b/.test(className));
+  const hasExplicitTabWidth = Boolean(
+    style && '--lg-tab-width' in (style as Record<string, unknown>),
+  );
+  const itemsSignature = items
+    .map((item) => `${item.value}:${typeof item.label === 'string' ? item.label : ''}`)
+    .join('\0');
+  const [tabWidth, setTabWidth] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (hasExplicitTabWidth || !hostEl || items.length === 0) {
+      setTabWidth(null);
+      return;
+    }
+
+    const measure = () => {
+      if (isFullWidth) {
+        const cs = getComputedStyle(hostEl);
+        const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+        const innerWidth = hostEl.clientWidth - padX;
+        if (innerWidth > 0) {
+          setTabWidth(innerWidth / items.length);
+        }
+        return;
+      }
+
+      const labelNodes = hostEl.querySelectorAll<HTMLElement>('.lg-tab-labels .lg-tab-text');
+      let maxLabelWidth = 0;
+      labelNodes.forEach((node) => {
+        maxLabelWidth = Math.max(maxLabelWidth, node.scrollWidth);
+      });
+      if (maxLabelWidth > 0) {
+        setTabWidth(Math.max(84, Math.ceil(maxLabelWidth) + 28));
+      }
+    };
+
+    measure();
+    const rafId = requestAnimationFrame(measure);
+
+    const resizeObserver = new ResizeObserver(measure);
+    resizeObserver.observe(hostEl);
+    if (isFullWidth && hostEl.parentElement) {
+      resizeObserver.observe(hostEl.parentElement);
+    }
+
+    const dialog = hostEl.closest('dialog');
+    let dialogObserver: MutationObserver | null = null;
+    if (dialog) {
+      dialogObserver = new MutationObserver(() => {
+        measure();
+        requestAnimationFrame(measure);
+      });
+      dialogObserver.observe(dialog, { attributes: true, attributeFilter: ['open'] });
+    }
+
+    return () => {
+      cancelAnimationFrame(rafId);
+      resizeObserver.disconnect();
+      dialogObserver?.disconnect();
+    };
+  }, [hasExplicitTabWidth, hostEl, isFullWidth, items.length, itemsSignature]);
+
+  const mergedStyle =
+    tabWidth !== null
+      ? ({ ...style, '--lg-tab-width': `${tabWidth}px` } as CSSProperties)
+      : style;
+
   return (
-    <div
-      role="tablist"
-      className={cn(
-        'inline-flex flex-wrap items-center gap-0.5 rounded-xl border border-border/80 bg-subtle/85 p-1',
-        className,
-      )}
-    >
-      {options.map((opt) => {
-        const active = opt.value === value;
-        return (
-          <button
-            key={opt.value}
-            type="button"
-            role="tab"
-            aria-selected={active}
-            onClick={() => onChange(opt.value)}
-            className={cn(
-              'rounded-lg px-3 py-1.5 text-xs font-medium transition-[background-color,color,box-shadow] duration-180 ease-[cubic-bezier(0.22,1,0.36,1)] cursor-pointer select-none',
-              active
-                ? 'bg-surface text-foreground shadow-xs'
-                : 'text-secondary hover:text-foreground',
-            )}
-          >
-            {opt.label}
-          </button>
-        );
-      })}
-    </div>
+    <GlassSegmentedControl
+      ref={setHostEl}
+      {...props}
+      className={className}
+      style={mergedStyle}
+      items={items.map((item) => ({ value: item.value, label: item.label }))}
+      value={value}
+      onValueChange={(next) => {
+        const hit = items.find((item) => item.value === next);
+        if (hit) onValueChange(hit.value);
+      }}
+    />
   );
 }
+
+/**
+ * A content card made of regular Liquid Glass (frosted so its text reads over anything).
+ * Replaces the old opaque `.xb-surface` panels; radius comes from `.xb-card` or a `rounded-*` class.
+ */
+export const Card = forwardRef<HTMLDivElement, ComponentPropsWithoutRef<typeof Glass>>(function Card(
+  { className, variant = 'regular', ...props },
+  ref,
+) {
+  return <Glass ref={ref} variant={variant} className={cn('xb-card', className)} {...props} />;
+});

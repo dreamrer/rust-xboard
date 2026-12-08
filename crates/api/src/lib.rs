@@ -38,7 +38,9 @@ use xboard_core::security::redact_uri_query;
 
 use crate::rate_limit::api_rate_limit_middleware;
 use crate::response::ApiEnvelope;
-use crate::routes::admin::{admin_openapi_router, admin_secure_path_and_audit_middleware};
+use crate::routes::admin::{
+    admin_long_running_openapi_router, admin_openapi_router, admin_secure_path_and_audit_middleware,
+};
 use crate::routes::client::{client_v1_openapi_router, client_v2_router};
 use crate::routes::guest::guest_openapi_router;
 use crate::routes::passport::{passport_v1_openapi_router, passport_v2_router};
@@ -117,6 +119,8 @@ pub fn build_openapi_doc() -> utoipa::openapi::OpenApi {
         .split_for_parts();
     let (_admin_router, admin_api) = admin_openapi_router().split_for_parts();
     api.merge(admin_api);
+    let (_admin_long_router, admin_long_api) = admin_long_running_openapi_router().split_for_parts();
+    api.merge(admin_long_api);
     api
 }
 
@@ -378,6 +382,10 @@ pub fn build_router_with_openapi(state: AppState) -> (Router, utoipa::openapi::O
     let (admin_raw_router, admin_api) = admin_openapi_router().split_for_parts();
     api.merge(admin_api);
 
+    let (admin_long_raw_router, admin_long_api) =
+        admin_long_running_openapi_router().split_for_parts();
+    api.merge(admin_long_api);
+
     let node_report_limit =
         GlobalConcurrencyLimitLayer::new(state.node_report_max_concurrency.max(2));
     let heavy_query_limit =
@@ -389,6 +397,17 @@ pub fn build_router_with_openapi(state: AppState) -> (Router, utoipa::openapi::O
             admin_secure_path_and_audit_middleware,
         ))
         .layer(heavy_query_limit.clone());
+
+    let admin_long_running_router = admin_long_raw_router
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            admin_secure_path_and_audit_middleware,
+        ))
+        .layer(heavy_query_limit.clone())
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(610),
+        ));
 
     let client_subscribe_router = client_v1_router
         .merge(client_v2_router())
@@ -404,7 +423,7 @@ pub fn build_router_with_openapi(state: AppState) -> (Router, utoipa::openapi::O
     let max_concurrency = state.max_concurrent_requests.max(16);
     let rate_limit_state = state.clone();
 
-    let combined = openapi_router
+    let standard_routes = openapi_router
         .merge(passport_v2_router())
         .merge(client_subscribe_router)
         .merge(user_v2_router())
@@ -412,6 +431,13 @@ pub fn build_router_with_openapi(state: AppState) -> (Router, utoipa::openapi::O
         .merge(ws_router)
         .merge(admin_router)
         .fallback(spa_fallback_handler)
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(30),
+        ));
+
+    let combined = standard_routes
+        .merge(admin_long_running_router)
         .with_state(state)
         .layer(middleware::from_fn_with_state(
             rate_limit_state,
@@ -420,10 +446,6 @@ pub fn build_router_with_openapi(state: AppState) -> (Router, utoipa::openapi::O
         .layer(CompressionLayer::new())
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024)) // 16 MiB extractor cap
         .layer(RequestBodyLimitLayer::new(16 * 1024 * 1024)) // 16 MiB stream cap (`H1`)
-        .layer(TimeoutLayer::with_status_code(
-            StatusCode::REQUEST_TIMEOUT,
-            Duration::from_secs(30),
-        ))
         .layer(GlobalConcurrencyLimitLayer::new(max_concurrency))
         .layer(cors_layer)
         .layer(SetResponseHeaderLayer::if_not_present(

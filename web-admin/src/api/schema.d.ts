@@ -3714,6 +3714,7 @@ export interface components {
             model?: string | null;
             /** Format: int64 */
             prompt_tokens?: number | null;
+            reasoning_content?: string | null;
             /** Format: int64 */
             reply_to_message_id?: number | null;
             role: string;
@@ -3800,19 +3801,28 @@ export interface components {
         AiPublicConfig: {
             /** Format: int32 */
             context_window?: number | null;
+            /** Format: int32 */
+            daily_request_quota: number;
             /** Format: int64 */
             daily_token_quota: number;
             enabled: boolean;
             model?: string | null;
             /** Format: int64 */
+            remaining_requests: number;
+            /** Format: int64 */
             remaining_tokens: number;
+            /** Format: int64 */
+            used_requests: number;
             /** Format: int64 */
             used_tokens: number;
         };
+        /** @enum {string} */
+        AiReasoningEffort: "low" | "medium" | "high";
         AiSendRequest: {
             /** Format: uuid */
             client_request_id: string;
             content: string;
+            reasoning_effort?: components["schemas"]["AiReasoningEffort"] | null;
             /** Format: uuid */
             session_id: string;
         };
@@ -3841,12 +3851,20 @@ export interface components {
             global_daily_token_quota: number;
             /** Format: int32 */
             retention_days: number;
+            /** Format: int32 */
+            user_daily_request_quota?: number;
             /** Format: int64 */
             user_daily_token_quota: number;
             /** Format: int32 */
             user_rate_per_minute: number;
         };
         AiStreamEvent: {
+            content: string;
+            /** Format: int64 */
+            message_id: number;
+            /** @enum {string} */
+            type: "thinking";
+        } | {
             content: string;
             /** Format: int64 */
             message_id: number;
@@ -4009,12 +4027,18 @@ export interface components {
             data?: {
                 /** Format: int32 */
                 context_window?: number | null;
+                /** Format: int32 */
+                daily_request_quota: number;
                 /** Format: int64 */
                 daily_token_quota: number;
                 enabled: boolean;
                 model?: string | null;
                 /** Format: int64 */
+                remaining_requests: number;
+                /** Format: int64 */
                 remaining_tokens: number;
+                /** Format: int64 */
+                used_requests: number;
                 /** Format: int64 */
                 used_tokens: number;
             };
@@ -4048,6 +4072,8 @@ export interface components {
                 global_daily_token_quota: number;
                 /** Format: int32 */
                 retention_days: number;
+                /** Format: int32 */
+                user_daily_request_quota?: number;
                 /** Format: int64 */
                 user_daily_token_quota: number;
                 /** Format: int32 */
@@ -5271,6 +5297,7 @@ export interface components {
                 model?: string | null;
                 /** Format: int64 */
                 prompt_tokens?: number | null;
+                reasoning_content?: string | null;
                 /** Format: int64 */
                 reply_to_message_id?: number | null;
                 role: string;
@@ -7898,7 +7925,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Server-sent events: delta, done, error */
+            /** @description Server-sent events: thinking, delta, done, error */
             200: {
                 headers: {
                     [name: string]: unknown;

@@ -143,9 +143,15 @@ pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(ai_provider_fetch))
         .routes(routes!(ai_provider_save))
-        .routes(routes!(ai_provider_test))
         .routes(routes!(ai_provider_delete))
         .routes(routes!(ai_provider_clear_key))
         .routes(routes!(ai_settings_fetch))
         .routes(routes!(ai_settings_save))
+}
+
+/// Long-running AI provider connection test route (up to `provider.timeout_secs <= 600s`),
+/// mounted outside the default 30s HTTP request timeout layer while retaining full admin auth,
+/// secure_path verification, audit logging, and concurrency limits.
+pub fn long_running_router() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new().routes(routes!(ai_provider_test))
 }

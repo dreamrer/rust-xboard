@@ -106,7 +106,7 @@ pub async fn ai_session_delete(
     tag = "AiAssistant",
     request_body = AiSendRequest,
     responses(
-        (status = 200, description = "Server-sent events: delta, done, error", body = AiStreamEvent, content_type = "text/event-stream"),
+        (status = 200, description = "Server-sent events: thinking, delta, done, error", body = AiStreamEvent, content_type = "text/event-stream"),
         (status = 429, description = "AI rate, concurrency, or token quota exceeded")
     )
 )]
@@ -119,6 +119,7 @@ pub async fn ai_message_send(
     let event_stream = stream::unfold(receiver, |mut receiver| async move {
         receiver.recv().await.map(|event| {
             let name = match event {
+                AiStreamEvent::Thinking { .. } => "thinking",
                 AiStreamEvent::Delta { .. } => "delta",
                 AiStreamEvent::Done { .. } => "done",
                 AiStreamEvent::Error { .. } => "error",

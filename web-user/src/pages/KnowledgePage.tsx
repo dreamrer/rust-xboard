@@ -1,11 +1,10 @@
 import { useQuery } from '@tanstack/react-query';
-import { Search } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { ApiRequestError, apiClient, type Schemas, unwrapEnvelope } from '@/api/client';
-import { SegmentedControl } from '@/components/ui/controls';
-import { Input } from '@/components/ui/input';
+import { Card, SegmentedControl } from '@/components/ui/controls';
+import { SearchField, Select } from '@/components/ui/input';
 import { formatDate } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { useI18n } from '@/providers/i18n';
@@ -96,16 +95,29 @@ export function KnowledgePage() {
   });
 
   const categoryOptions = useMemo(() => {
+    const localeCats = Object.keys(listQuery.data ?? {});
     const cats =
-      categoriesQuery.data && categoriesQuery.data.length > 0
-        ? categoriesQuery.data
-        : Object.keys(listQuery.data ?? {});
+      localeCats.length > 0
+        ? localeCats
+        : categoriesQuery.data && categoriesQuery.data.length > 0
+          ? categoriesQuery.data
+          : [];
     if (cats.length === 0) return [];
     return [
       { value: 'ALL', label: t('common.all') },
       ...cats.map((cat) => ({ value: cat, label: cat })),
     ];
   }, [categoriesQuery.data, listQuery.data, t]);
+
+  useEffect(() => {
+    if (
+      selectedCategory !== 'ALL' &&
+      categoryOptions.length > 0 &&
+      !categoryOptions.some((opt) => opt.value === selectedCategory)
+    ) {
+      setSelectedCategory('ALL');
+    }
+  }, [categoryOptions, selectedCategory]);
 
   return (
     <div className="space-y-6">
@@ -115,84 +127,99 @@ export function KnowledgePage() {
           <p className="mt-1 text-sm text-secondary">{t('docs.subtitle')}</p>
         </div>
 
-        <div className="relative w-full sm:w-68">
-          <Search className="pointer-events-none absolute top-1/2 start-3.5 h-4 w-4 -translate-y-1/2 text-muted" />
-          <Input
+        <search className="w-full sm:w-68">
+          <SearchField
+            name="keyword"
+            enterKeyHint="search"
             value={keyword}
-            onChange={(e) => setKeyword(e.target.value)}
+            onValueChange={setKeyword}
             placeholder={t('common.search')}
-            className="ps-9.5"
+            aria-label={t('common.search')}
           />
-        </div>
+        </search>
       </div>
 
-      {categoryOptions.length > 0 && (
-        <SegmentedControl
-          options={categoryOptions}
-          value={selectedCategory}
-          onChange={setSelectedCategory}
-        />
-      )}
+      {categoryOptions.length > 0 &&
+        (categoryOptions.length <= 5 ? (
+          <div className="xb-segmented-scroll">
+            <SegmentedControl
+              aria-label={t('docs.title')}
+              items={categoryOptions}
+              value={selectedCategory}
+              onValueChange={setSelectedCategory}
+            />
+          </div>
+        ) : (
+          <Select
+            aria-label={t('docs.title')}
+            className="w-full sm:w-72"
+            items={categoryOptions}
+            value={selectedCategory}
+            onValueChange={(next) => setSelectedCategory(next ?? 'ALL')}
+          />
+        ))}
 
       {listQuery.isLoading ? (
-        <div className="xb-surface rounded-2xl p-8 text-sm text-secondary">
-          {t('common.loading')}
-        </div>
+        <Card className="rounded-2xl p-8 text-sm text-secondary">{t('common.loading')}</Card>
       ) : flatArticles.length === 0 ? (
-        <div className="xb-surface rounded-2xl p-10 text-center text-sm text-secondary">
+        <Card className="rounded-2xl p-10 text-center text-sm text-secondary">
           {t('common.empty')}
-        </div>
+        </Card>
       ) : (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
           {/* Article Sidebar */}
-          <aside className="xb-surface rounded-2xl p-2.5 lg:col-span-4 h-fit space-y-1">
-            {flatArticles.map((doc) => {
-              const selected = doc.id === activeId;
-              return (
-                <button
-                  key={doc.id}
-                  type="button"
-                  onClick={() => setActiveId(doc.id)}
-                  className={cn(
-                    'flex w-full flex-col gap-1 rounded-xl px-3.5 py-3 text-start transition-[background-color,color] duration-150 cursor-pointer',
-                    selected
-                      ? 'bg-brand-soft text-brand'
-                      : 'text-foreground hover:bg-subtle/75',
-                  )}
-                >
-                  <span className="text-sm font-semibold leading-snug">{doc.title}</span>
-                  <span className="text-xs opacity-75 tabular-nums">
-                    {doc.category} · {formatDate(doc.updated_at)}
-                  </span>
-                </button>
-              );
-            })}
+          <aside className="lg:col-span-4 h-fit">
+            <Card className="rounded-2xl p-2.5 space-y-1">
+              {flatArticles.map((doc) => {
+                const selected = doc.id === activeId;
+                return (
+                  <button
+                    key={doc.id}
+                    type="button"
+                    onClick={() => setActiveId(doc.id)}
+                    className={cn(
+                      'flex w-full flex-col gap-1 rounded-xl px-3.5 py-3 text-start transition-[background-color,color] duration-150 cursor-pointer',
+                      selected
+                        ? 'bg-brand-soft text-brand'
+                        : 'text-foreground hover:bg-subtle/75',
+                    )}
+                  >
+                    <span className="text-sm font-semibold leading-snug">{doc.title}</span>
+                    <span className="text-xs opacity-75 tabular-nums">
+                      {doc.category} · {formatDate(doc.updated_at)}
+                    </span>
+                  </button>
+                );
+              })}
+            </Card>
           </aside>
 
           {/* Markdown Article Reader */}
-          <article className="xb-surface rounded-2xl p-6 sm:p-8 lg:col-span-8 min-h-96">
-            {articleQuery.isLoading ? (
-              <p className="text-sm text-secondary">{t('common.loading')}</p>
-            ) : articleQuery.data ? (
-              <div>
-                <div className="mb-6 border-b border-border/80 pb-5">
-                  <h2 className="text-xl sm:text-2xl font-bold text-foreground">
-                    {articleQuery.data.title}
-                  </h2>
-                  <p className="mt-1.5 text-xs text-secondary tabular-nums">
-                    {articleQuery.data.category} · {formatDate(articleQuery.data.updated_at)}
-                  </p>
-                </div>
+          <article className="lg:col-span-8">
+            <Card className="rounded-2xl p-6 sm:p-8 min-h-96">
+              {articleQuery.isLoading ? (
+                <p className="text-sm text-secondary">{t('common.loading')}</p>
+              ) : articleQuery.data ? (
+                <div>
+                  <div className="mb-6 border-b border-border/80 pb-5">
+                    <h2 className="text-xl sm:text-2xl font-bold text-foreground">
+                      {articleQuery.data.title}
+                    </h2>
+                    <p className="mt-1.5 text-xs text-secondary tabular-nums">
+                      {articleQuery.data.category} · {formatDate(articleQuery.data.updated_at)}
+                    </p>
+                  </div>
 
-                <div className="xb-markdown">
-                  <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                    {articleQuery.data.body ?? ''}
-                  </ReactMarkdown>
+                  <div className="xb-markdown">
+                    <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                      {articleQuery.data.body ?? ''}
+                    </ReactMarkdown>
+                  </div>
                 </div>
-              </div>
-            ) : (
-              <p className="text-sm text-secondary">{t('common.empty')}</p>
-            )}
+              ) : (
+                <p className="text-sm text-secondary">{t('common.empty')}</p>
+              )}
+            </Card>
           </article>
         </div>
       )}

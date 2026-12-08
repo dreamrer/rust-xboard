@@ -3,6 +3,8 @@
   background: radial-gradient(ellipse at 90% 80%, #08416e 0%, transparent 39%),
     radial-gradient(ellipse at 32% 65%, #10385b, transparent 58%), #041322;
   color: var(--fg-primary); display: flex; flex-direction: column;
+  /* Liquid Glass accent follows the login stage's own brand colour. */
+  --lg-fill: var(--brand); --lg-on: var(--brand);
 }
 
 .login-stage::before {
@@ -28,7 +30,6 @@
 .login-brand { display: flex; gap: .55em; align-items: center; font-size: clamp(22px,2.1vw,36px); font-weight: 720; }
 .login-brand img,.login-brand i { width: 1.5em; height: 1.4em; object-fit: contain; }
 .login-brand i { background-size: 2985.7% auto; background-position: 6.55% 7.9%; mask-image: radial-gradient(ellipse, black 60%, transparent 80%); }
-.login-header button { background: #0c2034; color: #e8f4ff; border-color: #426888; }
 .login-layout { flex: 1; display: grid; grid-template-columns: minmax(0,1.37fr) minmax(0,1fr); gap: 5vw; align-items: center; padding: 3vh 3.3% 3vh 6.4%; }
 .login-story { align-self: start; padding-top: clamp(42px,7vh,92px); text-shadow: 0 2px 15px #031323; }
 .login-story h2 { font-size: clamp(2rem,3.35vw,4.3rem); font-weight: 780; line-height: 1.2; overflow-wrap: break-word; }
@@ -38,20 +39,9 @@
 .login-story li { display: flex; align-items: center; gap: .55em; font-weight: 650; padding-inline: 1.15em; border-inline-start: 1px solid #38617c; }
 .login-story li:first-child { padding-inline-start: 0; border: 0; }
 .login-story li svg { width: 2.55em; height: 2.55em; padding: .55em; border: 1px solid #44728d; border-radius: 42%; color: #5defff; background: #102d44; }
-.login-card { width: 100%; border-radius: clamp(20px,2vw,34px); border: 1px solid #5795ba;
-  padding: clamp(26px,3.35vw,64px); background: radial-gradient(ellipse at top left,#22638b80,transparent 25%),radial-gradient(ellipse at bottom right,#15588770,transparent 30%),linear-gradient(120deg,var(--bg-surface),#07192cf5 65%);
-  box-shadow: inset 0 1px 2px #a1e6ff70, 0 18px 70px #00102275; }
+/* The card is Liquid Glass (Glisse draws its material): only its size and shape are set here. */
+.login-card { width: 100%; border-radius: clamp(20px,2vw,34px); padding: clamp(26px,3.35vw,64px); }
 .login-card h1 { font-size: clamp(1.75rem,2.5vw,2.9rem); line-height: 1.25; }
-.login-card [role=tablist] { padding: 0; height: 3rem; }
-.login-card [role=tab] { height: 100%; white-space: normal; }
-.login-card [role=tab][data-state=active] { color: white; background: linear-gradient(145deg,#167bb8,#07356c); box-shadow: inset 0 0 0 1px #52cfff,inset 0 0 12px #18aaff80,0 0 12px #18aaff33; }
-.login-field { position: relative; display: flex; align-items: center; }
-.login-field > svg { position: absolute; pointer-events: none; inset-inline-start: .9rem; width: 1.15rem; color: #b4cde1; }
-.login-field input { padding-inline: 2.7rem; width: 100%; height: 3rem; background: #0b2035; color-scheme: inherit; }
-.login-reveal { position: absolute; inset-inline-end: 0; height: 100%; width: 2.7rem; display: grid; place-items: center; color: #bbd7e8; cursor: pointer; }
-.login-reveal svg { width: 1.1rem; }
-.login-card button[type=submit] { margin-top: 1.6rem; height: 3.5rem; gap: .9rem; font-size: 1.1rem; color: white; border: 1px solid #64deff; background: linear-gradient(118deg,#038dbf,#0869e4 48%,#054fbb); box-shadow: inset 0 1px 6px #6be9ffad,0 3px 18px #008dff50; }
-.login-card button[type=submit]:hover { filter: brightness(1.12); }
 .login-footer { margin-inline-start: 59%; text-align: center; color: #b8cede; padding: 0 3% 3vh; font-size: .85rem; }
 /* ThemeProvider sets .dark on <html>; native controls inherit its color-scheme. */
 .dark .login-stage {
@@ -70,30 +60,13 @@
   background: radial-gradient(ellipse at 25% 64%, #c2e8fa, transparent 63%),
     linear-gradient(120deg, #f6fbff, #e4f3fc 62%, #d1e8fa);
 }
-:root:not(.dark) .login-header button,
-:root:not(.dark) .login-field input { background: #fff; color: var(--fg-primary); border-color: var(--border-hairline); }
 :root:not(.dark) .login-story { text-shadow: none; }
 :root:not(.dark) .login-story em,
 :root:not(.dark) .login-story li svg { color: var(--brand); }
 :root:not(.dark) .login-story li { border-color: #a9c8d8; }
 :root:not(.dark) .login-story li svg { background: #edf9ff; border-color: #8dbbd1; }
 :root:not(.dark) .login-story p,
-:root:not(.dark) .login-field > svg,
-:root:not(.dark) .login-reveal,
 :root:not(.dark) .login-footer { color: var(--fg-secondary); }
-:root:not(.dark) .login-card {
-  background: linear-gradient(135deg, #fff, #f9fdff 65%, #e9f6ff);
-  border-color: #accbdf;
-  box-shadow: inset 0 1px 0 white, 0 18px 64px #315d7c23;
-}
-:root:not(.dark) .login-card [role=tab][data-state=active] {
-  background: #fff; color: #005b8b;
-  box-shadow: inset 0 0 0 1px #72a8c5, 0 2px 6px #23455c16;
-}
-:root:not(.dark) .login-card button[type=submit] {
-  background: linear-gradient(110deg,#006c9c,#0757bd);
-  border-color: #075faf; box-shadow: 0 4px 12px #1a66ad2a;
-}
 :root:not(.dark) .login-landscape {
   background: url('../../assets/login-day.webp') left bottom / cover no-repeat;
   mask-image: linear-gradient(to right, black 74%, transparent),

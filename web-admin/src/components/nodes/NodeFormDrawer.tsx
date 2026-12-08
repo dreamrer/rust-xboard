@@ -12,7 +12,7 @@ import {
   unwrapEnvelope,
 } from '@/api/client';
 import { Button } from '@/components/ui/button';
-import { Switch } from '@/components/ui/controls';
+import { Checkbox, Switch } from '@/components/ui/controls';
 import {
   Dialog,
   DialogDescription,
@@ -20,10 +20,12 @@ import {
   DialogTitle,
   DrawerContent,
 } from '@/components/ui/dialog';
-import { Input, Select, Textarea } from '@/components/ui/input';
+import { FormSelect, Input, Textarea } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { generateRandomHex, generateRealityKeyPair } from '@/lib/x25519';
 import { useToast } from '@/providers/toast';
+import { Glass } from "glisse";
+
 
 const DEFAULT_ANYTLS_PADDING = [
   'stop=8',
@@ -981,11 +983,11 @@ export function NodeFormDrawer({
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div className="space-y-1.5">
               <Label>节点协议类型</Label>
-              <Select
-                value={serverType}
-                onChange={(e) => {
-                  const next = e.target.value as NodeFormValues['serverType'];
-                  form.setValue('serverType', next);
+              <FormSelect
+                control={form.control}
+                name="serverType"
+                onValueChange={(value) => {
+                  const next = value as NodeFormValues['serverType'];
                   if (next === 'trojan' && form.getValues('tlsMode') === 0) {
                     form.setValue('tlsMode', 1);
                   }
@@ -996,7 +998,7 @@ export function NodeFormDrawer({
                     {proto.label}
                   </option>
                 ))}
-              </Select>
+              </FormSelect>
             </div>
 
             <div className="space-y-1.5">
@@ -1046,7 +1048,7 @@ export function NodeFormDrawer({
 
             <div className="space-y-1.5">
               <Label>父节点继承 (选填)</Label>
-              <Select {...form.register('parentId')}>
+              <FormSelect control={form.control} name="parentId">
                 <option value="">无父节点（独立节点）</option>
                 {allNodes
                   .filter((n) => n.id !== editingNode?.id && n.type === serverType)
@@ -1055,19 +1057,19 @@ export function NodeFormDrawer({
                       #{n.id} {n.name}
                     </option>
                   ))}
-              </Select>
+              </FormSelect>
             </div>
 
             <div className="space-y-1.5">
               <Label>归属托管机器 (选填)</Label>
-              <Select {...form.register('machineId')}>
+              <FormSelect control={form.control} name="machineId">
                 <option value="">未绑定机器</option>
                 {machines.map((m) => (
                   <option key={m.id} value={String(m.id)}>
                     #{m.id} {m.name}
                   </option>
                 ))}
-              </Select>
+              </FormSelect>
             </div>
           </div>
 
@@ -1075,56 +1077,60 @@ export function NodeFormDrawer({
           <div className="grid grid-cols-1 gap-4 border-t border-border pt-4 sm:grid-cols-2">
             <div className="space-y-2">
               <Label>绑定权限组 (决定哪些套餐用户可见)</Label>
-              <div className="flex flex-wrap gap-1.5 rounded-lg border border-border bg-subtle/30 p-2.5 min-h-11">
+              <Glass variant="regular" className="flex flex-wrap gap-1.5 rounded-lg p-2.5 min-h-11">
                 {groups.length === 0 ? (
                   <span className="text-xs text-muted">请先在权限组管理中创建分组</span>
                 ) : (
                   groups.map((g) => {
                     const active = selectedGroups.includes(g.id);
                     return (
-                      <button
+                      <label
                         key={g.id}
-                        type="button"
-                        onClick={() => toggleGroup(g.id)}
-                        className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors duration-150 cursor-pointer ${
-                          active
-                            ? 'bg-brand text-brand-fg'
-                            : 'border border-border bg-surface text-secondary hover:text-foreground'
+                        className={`flex items-center gap-2 rounded-md px-2.5 py-1 text-xs font-medium transition-colors duration-150 cursor-pointer ${
+                          active ? 'bg-brand-soft text-brand' : 'text-secondary hover:text-foreground'
                         }`}
                       >
-                        {g.name}
-                      </button>
+                        <Checkbox
+                          name="groupIds"
+                          value={String(g.id)}
+                          checked={active}
+                          onCheckedChange={() => toggleGroup(g.id)}
+                        />
+                        <span>{g.name}</span>
+                      </label>
                     );
                   })
                 )}
-              </div>
+              </Glass>
             </div>
 
             <div className="space-y-2">
               <Label>绑定路由审计规则 (选填)</Label>
-              <div className="flex flex-wrap gap-1.5 rounded-lg border border-border bg-subtle/30 p-2.5 min-h-11">
+              <Glass variant="regular" className="flex flex-wrap gap-1.5 rounded-lg p-2.5 min-h-11">
                 {routes.length === 0 ? (
                   <span className="text-xs text-muted">暂无路由规则</span>
                 ) : (
                   routes.map((r) => {
                     const active = selectedRoutes.includes(r.id);
                     return (
-                      <button
+                      <label
                         key={r.id}
-                        type="button"
-                        onClick={() => toggleRoute(r.id)}
-                        className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors duration-150 cursor-pointer ${
-                          active
-                            ? 'bg-brand text-brand-fg'
-                            : 'border border-border bg-surface text-secondary hover:text-foreground'
+                        className={`flex items-center gap-2 rounded-md px-2.5 py-1 text-xs font-medium transition-colors duration-150 cursor-pointer ${
+                          active ? 'bg-brand-soft text-brand' : 'text-secondary hover:text-foreground'
                         }`}
                       >
-                        {r.remarks}
-                      </button>
+                        <Checkbox
+                          name="routeIds"
+                          value={String(r.id)}
+                          checked={active}
+                          onCheckedChange={() => toggleRoute(r.id)}
+                        />
+                        <span>{r.remarks}</span>
+                      </label>
                     );
                   })
                 )}
-              </div>
+              </Glass>
             </div>
           </div>
 
@@ -1139,7 +1145,7 @@ export function NodeFormDrawer({
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div className="space-y-1.5">
                   <Label>加密算法 (Cipher，含 SS2022)</Label>
-                  <Select {...form.register('ssCipher')}>
+                  <FormSelect control={form.control} name="ssCipher">
                     <option value="2022-blake3-aes-128-gcm">2022-blake3-aes-128-gcm</option>
                     <option value="2022-blake3-aes-256-gcm">2022-blake3-aes-256-gcm</option>
                     <option value="2022-blake3-chacha20-poly1305">
@@ -1148,18 +1154,18 @@ export function NodeFormDrawer({
                     <option value="aes-128-gcm">aes-128-gcm</option>
                     <option value="aes-256-gcm">aes-256-gcm</option>
                     <option value="chacha20-ietf-poly1305">chacha20-ietf-poly1305</option>
-                  </Select>
+                  </FormSelect>
                 </div>
 
                 <div className="space-y-1.5">
                   <Label>混淆插件 (Plugin)</Label>
-                  <Select {...form.register('ssPlugin')}>
+                  <FormSelect control={form.control} name="ssPlugin">
                     <option value="">不启用插件</option>
                     <option value="obfs">simple-obfs</option>
                     <option value="v2ray-plugin">v2ray-plugin</option>
                     <option value="shadow-tls">shadow-tls</option>
                     <option value="restls">restls</option>
-                  </Select>
+                  </FormSelect>
                 </div>
 
                 {form.watch('ssPlugin') && (
@@ -1181,13 +1187,13 @@ export function NodeFormDrawer({
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                   <div className="space-y-1.5">
                     <Label>流控算法 (Flow)</Label>
-                    <Select {...form.register('vlessFlow')}>
+                    <FormSelect control={form.control} name="vlessFlow">
                       <option value="">无流控 (XHTTP / WS / gRPC 推荐)</option>
                       <option value="xtls-rprx-vision">xtls-rprx-vision (TCP + Reality/TLS)</option>
                       <option value="xtls-rprx-vision-udp443">
                         xtls-rprx-vision-udp443 (仅客户端放行 UDP 443，服务端自动规范为 vision)
                       </option>
-                    </Select>
+                    </FormSelect>
                   </div>
 
                   <div className="flex items-end pb-1">
@@ -1202,7 +1208,7 @@ export function NodeFormDrawer({
                 </div>
 
                 {vlessEncryptionEnabled && (
-                  <div className="space-y-3 rounded-xl border border-border bg-subtle/25 p-4">
+                  <Glass variant="regular" className="space-y-3 rounded-xl p-4">
                     <p className="text-xs text-secondary">
                       使用 <code className="font-mono">xray vlessenc</code> 生成服务端解密串与客户端加密串；服务端串通过 UniProxy <code className="font-mono">decryption</code> 下发给节点，客户端串自动编码至订阅。
                     </p>
@@ -1222,7 +1228,7 @@ export function NodeFormDrawer({
                         {...form.register('vlessDecryption')}
                       />
                     </div>
-                  </div>
+                  </Glass>
                 )}
               </div>
             )}
@@ -1233,7 +1239,7 @@ export function NodeFormDrawer({
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
                   <div className="space-y-1.5">
                     <Label>传输层协议 (Network)</Label>
-                    <Select {...form.register('network')}>
+                    <FormSelect control={form.control} name="network">
                       <option value="tcp">TCP</option>
                       <option value="ws">WebSocket (WS)</option>
                       <option value="grpc">gRPC</option>
@@ -1242,7 +1248,7 @@ export function NodeFormDrawer({
                       {(serverType === 'vless' || serverType === 'trojan') && (
                         <option value="xhttp">XHTTP (SplitHTTP / Xray v26)</option>
                       )}
-                    </Select>
+                    </FormSelect>
                   </div>
 
                   {(network === 'ws' ||
@@ -1278,15 +1284,15 @@ export function NodeFormDrawer({
                 </div>
 
                 {network === 'xhttp' && (
-                  <div className="grid grid-cols-1 gap-3 rounded-xl border border-border bg-subtle/25 p-4 sm:grid-cols-3">
+                  <Glass variant="regular" className="grid grid-cols-1 gap-3 rounded-xl p-4 sm:grid-cols-3">
                     <div className="space-y-1.5">
                       <Label>XHTTP 模式 (mode)</Label>
-                      <Select {...form.register('xhttpMode')}>
+                      <FormSelect control={form.control} name="xhttpMode">
                         <option value="auto">auto (自动协商)</option>
                         <option value="packet-up">packet-up (CDN 友好)</option>
                         <option value="stream-up">stream-up (流式上行)</option>
                         <option value="stream-one">stream-one (单连接全双工)</option>
-                      </Select>
+                      </FormSelect>
                     </div>
                     <div className="space-y-1.5 sm:col-span-2">
                       <Label>XHTTP 扩展参数 extra (选填 JSON 对象)</Label>
@@ -1300,7 +1306,7 @@ export function NodeFormDrawer({
                         必须为 JSON 对象（不可填数组）。注意：sing-box 官方不支持 XHTTP，会跳过此类节点，若需兼容 sing-box 请同时保留 TCP/WS/gRPC 节点。
                       </p>
                     </div>
-                  </div>
+                  </Glass>
                 )}
               </div>
             )}
@@ -1310,18 +1316,18 @@ export function NodeFormDrawer({
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div className="space-y-1.5">
                   <Label>传输层加密模式</Label>
-                  <Select {...form.register('tlsMode')}>
+                  <FormSelect control={form.control} name="tlsMode">
                     {serverType !== 'trojan' && <option value={0}>不启用 TLS</option>}
                     <option value={1}>标准 TLS</option>
                     {(serverType === 'vless' || serverType === 'trojan') && (
                       <option value={2}>Reality (X25519 免证书抗审查)</option>
                     )}
-                  </Select>
+                  </FormSelect>
                 </div>
 
                 <div className="space-y-1.5">
                   <Label>uTLS 客户端指纹伪装</Label>
-                  <Select {...form.register('utlsFingerprint')}>
+                  <FormSelect control={form.control} name="utlsFingerprint">
                     <option value="chrome">Chrome (Xray v26.11.9 含 Chrome 155+)</option>
                     <option value="firefox">Firefox</option>
                     <option value="safari">Safari</option>
@@ -1332,7 +1338,7 @@ export function NodeFormDrawer({
                     <option value="qq">QQ</option>
                     <option value="random">Random</option>
                     <option value="randomized">Randomized</option>
-                  </Select>
+                  </FormSelect>
                 </div>
               </div>
             )}
@@ -1443,14 +1449,14 @@ export function NodeFormDrawer({
 
             {/* 6. Hysteria2 Bandwidth & Salamander Obfs */}
             {serverType === 'hysteria' && (
-              <div className="space-y-4 rounded-xl border border-border bg-subtle/30 p-4">
+              <Glass variant="regular" className="space-y-4 rounded-xl p-4">
                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                   <div className="space-y-1.5">
                     <Label>协议版本</Label>
-                    <Select {...form.register('hyVersion')}>
+                    <FormSelect control={form.control} name="hyVersion">
                       <option value={2}>Hysteria 2</option>
                       <option value={1}>Hysteria 1</option>
-                    </Select>
+                    </FormSelect>
                   </div>
                   <div className="space-y-1.5">
                     <Label>上行带宽 (Mbps)</Label>
@@ -1494,7 +1500,7 @@ export function NodeFormDrawer({
                     </Button>
                   </div>
                 )}
-              </div>
+              </Glass>
             )}
 
             {/* 7. TUIC Specific */}
@@ -1502,25 +1508,25 @@ export function NodeFormDrawer({
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
                 <div className="space-y-1.5">
                   <Label>TUIC 版本</Label>
-                  <Select {...form.register('tuicVersion')}>
+                  <FormSelect control={form.control} name="tuicVersion">
                     <option value={5}>TUIC v5</option>
                     <option value={4}>TUIC v4</option>
-                  </Select>
+                  </FormSelect>
                 </div>
                 <div className="space-y-1.5">
                   <Label>拥塞控制算法</Label>
-                  <Select {...form.register('tuicCongestion')}>
+                  <FormSelect control={form.control} name="tuicCongestion">
                     <option value="bbr">BBR</option>
                     <option value="cubic">Cubic</option>
                     <option value="new_reno">New Reno</option>
-                  </Select>
+                  </FormSelect>
                 </div>
                 <div className="space-y-1.5">
                   <Label>UDP 中继模式</Label>
-                  <Select {...form.register('tuicUdpRelayMode')}>
+                  <FormSelect control={form.control} name="tuicUdpRelayMode">
                     <option value="native">Native</option>
                     <option value="quic">QUIC</option>
-                  </Select>
+                  </FormSelect>
                 </div>
               </div>
             )}
@@ -1530,13 +1536,14 @@ export function NodeFormDrawer({
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
                   <Label>AnyTLS 长度填充策略 (padding_scheme，每行一条)</Label>
-                  <button
+                  <Button
                     type="button"
+                    variant="ghost"
+                    size="sm"
                     onClick={() => form.setValue('anytlsPaddingText', DEFAULT_ANYTLS_PADDING)}
-                    className="text-xs font-medium text-brand hover:underline cursor-pointer"
                   >
                     恢复官方默认策略
-                  </button>
+                  </Button>
                 </div>
                 <Textarea
                   rows={5}
@@ -1548,7 +1555,7 @@ export function NodeFormDrawer({
 
             {/* 9. Standard TLS + Optional ECH Generator */}
             {supportsStandardTls && (
-              <div className="space-y-4 rounded-xl border border-border bg-subtle/25 p-4">
+              <Glass variant="regular" className="space-y-4 rounded-xl p-4">
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <div className="space-y-1.5">
                     <Label>TLS SNI (server_name)</Label>
@@ -1610,11 +1617,11 @@ export function NodeFormDrawer({
                     </div>
                   </div>
                 )}
-              </div>
+              </Glass>
             )}
 
             {/* 10. Xray v26 Finalmask & Custom Outbounds / Routes (JSON) */}
-            <div className="space-y-4 rounded-xl border border-border bg-subtle/20 p-4">
+            <Glass variant="regular" className="space-y-4 rounded-xl p-4">
               <div>
                 <h4 className="text-xs font-semibold text-foreground">
                   Xray v26 高级遮蔽与自定义出站/路由 (选填 JSON)
@@ -1655,7 +1662,7 @@ export function NodeFormDrawer({
                   />
                 </div>
               </div>
-            </div>
+            </Glass>
           </div>
 
           {/* Footer Switches & Submit */}

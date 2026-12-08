@@ -1,47 +1,36 @@
-import { Check, Globe, Moon, Sun } from 'lucide-react';
+import { Combobox as Select } from 'glisse';
+import { Moon, Sun } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from '@/components/ui/dropdown-menu';
 import { SUPPORTED_LOCALES } from '@/locales/ui';
 import { useI18n } from '@/providers/i18n';
 import { useTheme } from '@/providers/theme';
+import { cn } from '@/lib/utils';
 
-export function TopControls() {
+export function TopControls({ className }: { className?: string }) {
   const { locale, setLocale, locales, t } = useI18n();
   const { theme, toggleTheme } = useTheme();
+  const themeLabel = theme === 'dark' ? t('theme.light') : t('theme.dark');
 
   return (
-    <div className="flex items-center gap-1.5">
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button variant="outline" size="sm" className="gap-1.5 px-3">
-            <Globe className="h-3.5 w-3.5 text-secondary" />
-            <span className="hidden sm:inline">{locales[locale]}</span>
-          </Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="end" className="min-w-44 max-h-80 overflow-y-auto">
-          {SUPPORTED_LOCALES.map((code) => (
-            <DropdownMenuItem key={code} onClick={() => setLocale(code)}>
-              <span className="flex-1">{locales[code]}</span>
-              {locale === code && <Check className="h-3.5 w-3.5 text-brand" />}
-            </DropdownMenuItem>
-          ))}
-        </DropdownMenuContent>
-      </DropdownMenu>
-
+    <div className={cn('flex items-center gap-2', className)}>
+      <Select
+        aria-label="Language / 语言"
+        size="md"
+        items={SUPPORTED_LOCALES.map((code) => ({ value: code, label: locales[code] }))}
+        value={locale}
+        onValueChange={(next) => {
+          const code = SUPPORTED_LOCALES.find((candidate) => candidate === next);
+          if (code) setLocale(code);
+        }}
+      />
       <Button
         variant="outline"
         size="icon"
         onClick={toggleTheme}
-        aria-label={theme === 'dark' ? t('theme.light') : t('theme.dark')}
-        title={theme === 'dark' ? t('theme.light') : t('theme.dark')}
-      >
-        {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-      </Button>
+        aria-label={themeLabel}
+        title={themeLabel}
+        icon={theme === 'dark' ? <Sun /> : <Moon />}
+      />
     </div>
   );
 }

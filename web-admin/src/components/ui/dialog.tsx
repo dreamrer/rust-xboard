@@ -1,111 +1,90 @@
-import * as DialogPrimitive from '@radix-ui/react-dialog';
-import { X } from 'lucide-react';
-import type { ComponentPropsWithoutRef, HTMLAttributes } from 'react';
+import {
+  Modal as GlassModal,
+  ModalClose,
+  Sheet as GlassSheet,
+} from 'glisse';
+import {
+  Children,
+  isValidElement,
+  type ComponentPropsWithoutRef,
+  type CSSProperties,
+  type HTMLAttributes,
+  type ReactElement,
+  type ReactNode,
+} from 'react';
 import { cn } from '@/lib/utils';
 
-export const Dialog = DialogPrimitive.Root;
-export const DialogTrigger = DialogPrimitive.Trigger;
-export const DialogClose = DialogPrimitive.Close;
-
-export function DialogOverlay({
-  className,
-  ...props
-}: ComponentPropsWithoutRef<typeof DialogPrimitive.Overlay>) {
-  return (
-    <DialogPrimitive.Overlay
-      className={cn(
-        'fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-xs transition-opacity duration-180',
-        className,
-      )}
-      {...props}
-    />
-  );
+export interface DialogProps extends ComponentPropsWithoutRef<typeof GlassModal> {
+  children: ReactNode;
 }
 
-export function DialogContent({
-  className,
-  children,
-  ...props
-}: ComponentPropsWithoutRef<typeof DialogPrimitive.Content>) {
-  return (
-    <DialogPrimitive.Portal>
-      <DialogOverlay />
-      <DialogPrimitive.Content
-        className={cn(
-          'fixed top-1/2 left-1/2 z-50 grid w-[calc(100%-2rem)] max-w-xl max-h-[90dvh] overflow-y-auto -translate-x-1/2 -translate-y-1/2 gap-4 rounded-2xl border border-border bg-surface p-6 text-foreground shadow-[var(--shadow-elevated)] transition-[opacity,transform] duration-180 ease-[cubic-bezier(0.22,1,0.36,1)]',
-          className,
-        )}
+function textFromNode(node: ReactNode): string {
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(textFromNode).join('');
+  if (!isValidElement(node)) return '';
+  const element = node as ReactElement<{ children?: ReactNode }>;
+  return textFromNode(element.props.children);
+}
+
+function widthFromClass(className = ''): string {
+  if (className.includes('max-w-4xl')) return '56rem';
+  if (className.includes('max-w-3xl')) return '48rem';
+  if (className.includes('max-w-2xl')) return '42rem';
+  if (className.includes('max-w-xl')) return '36rem';
+  if (className.includes('max-w-lg')) return '32rem';
+  if (className.includes('max-w-md')) return '28rem';
+  return '32rem';
+}
+
+export function Dialog({ children, ...props }: DialogProps) {
+  const content = Children.toArray(children)[0] as ReactElement<{ className?: string }> | undefined;
+  const drawer = content?.type === DrawerContent;
+  const title = textFromNode(content) || '对话框';
+  if (drawer) {
+    return (
+      <GlassSheet
         {...props}
+        title={title}
+        closeButton
+        snapPoints={[0.9]}
       >
-        {children}
-        <DialogPrimitive.Close
-          className="absolute top-4 right-4 rounded-lg p-1.5 text-muted hover:bg-subtle hover:text-foreground transition-colors duration-150 cursor-pointer"
-          aria-label="关闭"
-        >
-          <X className="h-4 w-4" />
-        </DialogPrimitive.Close>
-      </DialogPrimitive.Content>
-    </DialogPrimitive.Portal>
-  );
-}
-
-/**
- * Right-side slide-over drawer built on Radix Dialog for complex editors & advanced filter sheets.
- */
-export function DrawerContent({
-  className,
-  children,
-  ...props
-}: ComponentPropsWithoutRef<typeof DialogPrimitive.Content>) {
+        {content}
+      </GlassSheet>
+    );
+  }
   return (
-    <DialogPrimitive.Portal>
-      <DialogOverlay />
-      <DialogPrimitive.Content
-        className={cn(
-          'fixed inset-y-0 right-0 z-50 flex w-full max-w-2xl flex-col border-l border-border bg-surface p-6 text-foreground shadow-2xl overflow-y-auto transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]',
-          className,
-        )}
-        {...props}
-      >
-        {children}
-        <DialogPrimitive.Close
-          className="absolute top-4 right-4 rounded-lg p-1.5 text-muted hover:bg-subtle hover:text-foreground transition-colors duration-150 cursor-pointer"
-          aria-label="关闭抽屉"
-        >
-          <X className="h-4 w-4" />
-        </DialogPrimitive.Close>
-      </DialogPrimitive.Content>
-    </DialogPrimitive.Portal>
-  );
-}
-
-export function DialogHeader({
-  className,
-  ...props
-}: HTMLAttributes<HTMLDivElement>) {
-  return <div className={cn('flex flex-col gap-1 pr-8 text-left', className)} {...props} />;
-}
-
-export function DialogTitle({
-  className,
-  ...props
-}: ComponentPropsWithoutRef<typeof DialogPrimitive.Title>) {
-  return (
-    <DialogPrimitive.Title
-      className={cn('text-base font-bold leading-snug text-foreground', className)}
+    <GlassModal
       {...props}
-    />
+      title={title}
+      style={{
+        ...(props.style as CSSProperties | undefined),
+        '--lg-modal-width': widthFromClass(content?.props.className),
+      } as CSSProperties}
+    >
+      {content}
+    </GlassModal>
   );
 }
 
-export function DialogDescription({
-  className,
-  ...props
-}: ComponentPropsWithoutRef<typeof DialogPrimitive.Description>) {
-  return (
-    <DialogPrimitive.Description
-      className={cn('text-xs text-secondary', className)}
-      {...props}
-    />
-  );
+export const DialogClose = ModalClose;
+export const DialogTrigger = ({ children }: { children: ReactNode }) => children;
+
+export function DialogContent({ children, className: _className }: { children: ReactNode; className?: string }) {
+  return children;
+}
+
+export function DrawerContent({ children, className: _className }: { children: ReactNode; className?: string }) {
+  return children;
+}
+
+export function DialogHeader({ className, ...props }: HTMLAttributes<HTMLDivElement>) {
+  return <div className={cn('mb-4 flex flex-col gap-1 text-left', className)} {...props} />;
+}
+
+export function DialogTitle(_props: HTMLAttributes<HTMLHeadingElement>) {
+  return null;
+}
+
+export function DialogDescription({ className, ...props }: HTMLAttributes<HTMLParagraphElement>) {
+  return <p className={cn('text-sm text-secondary', className)} {...props} />;
 }

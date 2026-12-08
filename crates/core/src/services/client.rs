@@ -734,7 +734,7 @@ impl ClientService {
         cfg.insert(
             "business_rules".to_string(),
             json!({
-                "min_password_length": self.settings.get_i64("app_min_password_length", 8).await?,
+                "min_password_length": 1,
                 "max_login_attempts": self.settings.get_i64("app_max_login_attempts", 5).await?,
                 "session_timeout_minutes": self.settings.get_i64("app_session_timeout_minutes", 30).await?,
                 "auto_disconnect_after_minutes": self.settings.get_i64("app_auto_disconnect_after_minutes", 60).await?,

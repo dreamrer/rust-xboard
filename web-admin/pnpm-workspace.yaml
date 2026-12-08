@@ -1,2 +1,4 @@
 allowBuilds:
   esbuild: true
+patchedDependencies:
+  glisse@1.0.2: ../docs/patches/glisse-1.0.2-renderer-selection.patch

@@ -16,7 +16,7 @@ use crate::models::{Server, User, normalize_email};
 use crate::redis_pool::RuntimeRedisCache;
 use crate::services::guest::plan_transfer_to_bytes;
 use crate::services::telegram::TelegramService;
-use crate::services::{cache_keys, random_hex_32, validate_and_normalize_email};
+use crate::services::{cache_keys, normalize_provisioned_email, random_hex_32};
 use crate::settings::SettingService;
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -910,18 +910,13 @@ impl OpsCliService {
             .or_else(|| std::env::var("ADMIN_ACCOUNT").ok())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "admin@demo.com".to_string());
-        let admin_email = validate_and_normalize_email(&raw_email)
-            .ok_or_else(|| AppError::validation("请输入有效的管理员邮箱地址"))?;
+        let admin_email = normalize_provisioned_email(&raw_email)
+            .ok_or_else(|| AppError::validation("管理员邮箱需要包含本地部分和域名"))?;
 
-        let admin_password = match opts.password.filter(|s| !s.is_empty()) {
-            Some(pw) => {
-                if pw.chars().count() < 8 {
-                    return Err(AppError::validation("管理员密码长度最小为8位字符"));
-                }
-                pw
-            }
-            None => random_hex_32(),
-        };
+        let admin_password = opts
+            .password
+            .filter(|password| !password.is_empty())
+            .unwrap_or_else(random_hex_32);
 
         let existing_secure_path = self
             .settings
@@ -996,15 +991,10 @@ impl OpsCliService {
             .await?
             .ok_or_else(|| AppError::NotFound("邮箱不存在".to_string()))?;
 
-        let new_password = match password.filter(|s| !s.is_empty()) {
-            Some(pw) => {
-                if pw.chars().count() < 8 {
-                    return Err(AppError::validation("密码长度最小为8位字符"));
-                }
-                pw.to_string()
-            }
-            None => random_hex_32(),
-        };
+        let new_password = password
+            .filter(|password| !password.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(random_hex_32);
 
         let hash = hash_password_argon2(&new_password)?;
         self.store.reset_user_password(user.id, &hash).await?;

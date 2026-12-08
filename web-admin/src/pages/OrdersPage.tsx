@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { CheckCircle2, Eye, Plus, Search, XCircle } from 'lucide-react';
+import { CheckCircle2, Eye, Plus, XCircle } from 'lucide-react';
 import { type FormEvent, useMemo, useState } from 'react';
 import {
   ApiRequestError,
@@ -8,6 +8,7 @@ import {
   type Schemas,
   unwrapEnvelope,
 } from '@/api/client';
+import { ActionToolbar } from '@/components/ui/action-toolbar';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/controls';
 import { type ColumnDef, DataTable } from '@/components/ui/data-table';
@@ -19,7 +20,7 @@ import {
   DialogTitle,
   DrawerContent,
 } from '@/components/ui/dialog';
-import { Input, Select } from '@/components/ui/input';
+import { Input, SearchField, Select } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import {
   formatCents,
@@ -30,6 +31,8 @@ import {
 } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { useToast } from '@/providers/toast';
+import { Glass } from "glisse";
+
 
 const ORDER_STATUS_LABELS: Record<number, string> = {
   0: '待支付',
@@ -240,18 +243,19 @@ export function OrdersPage() {
                 {formatCents(row.original.commission_balance)}
               </span>
               {row.original.status === 3 && row.original.commission_status === 0 && (
-                <button
+                <Button
                   type="button"
+                  variant="outline"
+                  size="sm"
                   onClick={() =>
                     updateCommissionMutation.mutate({
                       tradeNo: row.original.trade_no,
                       status: 1,
                     })
                   }
-                  className="rounded bg-brand-soft px-1.5 py-0.5 text-[10px] text-brand hover:underline cursor-pointer"
                 >
                   批准发放
-                </button>
+                </Button>
               )}
             </div>
           ) : (
@@ -287,39 +291,24 @@ export function OrdersPage() {
         id: 'actions',
         header: '操作',
         cell: ({ row }) => (
-          <div className="inline-flex items-center gap-1">
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              onClick={() => setDetailId(row.original.id)}
-              title="查看详情"
-            >
-              <Eye className="h-3.5 w-3.5" />
-            </Button>
-            {row.original.status === 0 && (
-              <>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon"
-                  onClick={() => markPaidMutation.mutate(row.original.trade_no)}
-                  title="手动确认已支付"
-                >
-                  <CheckCircle2 className="h-3.5 w-3.5 text-success" />
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon"
-                  onClick={() => cancelMutation.mutate(row.original.trade_no)}
-                  title="取消订单"
-                >
-                  <XCircle className="h-3.5 w-3.5 text-danger" />
-                </Button>
-              </>
-            )}
-          </div>
+          <ActionToolbar
+            label={`订单 ${row.original.trade_no} 操作`}
+            items={[
+              { label: '查看详情', icon: <Eye />, onSelect: () => setDetailId(row.original.id) },
+              ...(row.original.status === 0 ? [
+                {
+                  label: '手动确认已支付',
+                  icon: <CheckCircle2 className="text-success" />,
+                  onSelect: () => markPaidMutation.mutate(row.original.trade_no),
+                },
+                {
+                  label: '取消订单',
+                  icon: <XCircle className="text-danger" />,
+                  onSelect: () => cancelMutation.mutate(row.original.trade_no),
+                },
+              ] : []),
+            ]}
+          />
         ),
       },
     ],
@@ -344,17 +333,19 @@ export function OrdersPage() {
 
       {/* Filters */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative w-64">
-            <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-muted" />
-            <Input
+        <search className="flex flex-wrap items-center gap-2">
+          <div className="w-64">
+            <SearchField
+              aria-label="搜索订单号"
+              name="trade_no"
+              enterKeyHint="search"
               placeholder="搜索订单号 trade_no..."
               value={tradeNoSearch}
-              onChange={(e) => {
-                setTradeNoSearch(e.target.value);
+              onValueChange={(next) => {
+                setTradeNoSearch(next);
                 setPage(1);
               }}
-              className="pl-9 font-mono text-xs"
+              className="font-mono text-xs"
             />
           </div>
 
@@ -372,7 +363,7 @@ export function OrdersPage() {
             <option value="3">已完成</option>
             <option value="2">已取消</option>
           </Select>
-        </div>
+        </search>
 
         <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
           <Switch
@@ -417,7 +408,7 @@ export function OrdersPage() {
             <p className="py-6 text-sm text-secondary">正在加载详情...</p>
           ) : (
             <div className="mt-5 space-y-4 text-sm tabular-nums">
-              <div className="grid grid-cols-2 gap-3 rounded-xl border border-border bg-subtle/30 p-4">
+              <Glass variant="regular" className="grid grid-cols-2 gap-3 rounded-xl p-4">
                 <div>
                   <span className="text-xs text-secondary">应付总额</span>
                   <p className="mt-0.5 text-lg font-semibold text-foreground">
@@ -454,7 +445,7 @@ export function OrdersPage() {
                     {detailQuery.data.callback_no ?? '—'}
                   </p>
                 </div>
-              </div>
+              </Glass>
             </div>
           )}
         </DrawerContent>

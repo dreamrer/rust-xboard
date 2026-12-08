@@ -1,10 +1,13 @@
 use xboard_core::services::ai::{
-    AiCrypto, AiPromptMessage, AiProvider, AiProviderDto, AiProviderSaveRequest, AiSettings,
-    AiUpstreamEvent, SseDecoder, build_prompt, estimate_tokens, normalize_provider_base_url,
-    validate_ai_settings, validate_provider_request,
+    AiCrypto, AiPromptMessage, AiProvider, AiProviderDto, AiProviderSaveRequest, AiReasoningEffort,
+    AiSettings, AiUpstreamEvent, MAX_SSE_BUFFER_BYTES, MAX_TEST_RESPONSE_BYTES, SseDecoder,
+    build_prompt, ensure_saved_key_reuse_allowed, estimate_tokens, normalize_provider_base_url,
+    stream_chat, test_connection, validate_ai_settings, validate_provider_request,
 };
 
 const AI_MIGRATION: &str = include_str!("../../../migrations/20261204000002_ai_assistant.sql");
+const AI_HARDENING_MIGRATION: &str =
+    include_str!("../../../migrations/20261204000003_ai_hardening_and_indexes.sql");
 const TEST_KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 fn provider_with_key() -> AiProvider {
@@ -39,6 +42,64 @@ fn migration_contains_ai_constraints_without_rag() {
     assert!(AI_MIGRATION.contains("PRIMARY KEY(scope, usage_date)"));
     assert!(!AI_MIGRATION.contains("embedding"));
     assert!(!AI_MIGRATION.contains("knowledge_chunk"));
+}
+
+#[test]
+fn migration_000003_adds_message_heartbeat_and_cleanup_indexes() {
+    assert!(AI_HARDENING_MIGRATION.contains("ADD COLUMN IF NOT EXISTS updated_at"));
+    assert!(AI_HARDENING_MIGRATION.contains("ADD COLUMN IF NOT EXISTS reasoning_content"));
+    assert!(AI_HARDENING_MIGRATION.contains("idx_v2_ai_message_streaming_updated"));
+    assert!(AI_HARDENING_MIGRATION.contains("idx_v2_ai_session_last_message"));
+    assert!(AI_HARDENING_MIGRATION.contains("idx_v2_ai_rate_window_start"));
+    assert!(AI_HARDENING_MIGRATION.contains("idx_v2_ai_usage_daily_date"));
+}
+
+#[test]
+fn saved_key_reuse_is_rejected_when_base_url_changes() {
+    // Same URL (ignoring trailing slashes) may reuse the saved key.
+    ensure_saved_key_reuse_allowed(
+        "https://api.openai.com/v1",
+        "https://api.openai.com/v1/",
+        true,
+        false,
+    )
+    .unwrap();
+
+    // Changing host or path while keeping a saved key without re-entering api_key must fail.
+    assert!(
+        ensure_saved_key_reuse_allowed(
+            "https://api.openai.com/v1",
+            "https://attacker.example.com/v1",
+            true,
+            false,
+        )
+        .is_err()
+    );
+    assert!(
+        ensure_saved_key_reuse_allowed(
+            "https://api.openai.com/v1",
+            "https://api.openai.com/v2",
+            true,
+            false,
+        )
+        .is_err()
+    );
+
+    // Changing URL is allowed when a fresh API key is explicitly provided or when no key was saved.
+    ensure_saved_key_reuse_allowed(
+        "https://api.openai.com/v1",
+        "https://api.deepseek.com/v1",
+        true,
+        true,
+    )
+    .unwrap();
+    ensure_saved_key_reuse_allowed(
+        "https://api.openai.com/v1",
+        "https://api.deepseek.com/v1",
+        false,
+        false,
+    )
+    .unwrap();
 }
 
 #[test]
@@ -96,6 +157,11 @@ fn provider_and_quota_validation_bounds_context_and_output() {
     settings.user_rate_per_minute = 0;
     assert!(validate_ai_settings(&settings).is_err());
     settings.user_rate_per_minute = 6;
+    settings.user_daily_request_quota = 0;
+    assert!(validate_ai_settings(&settings).is_err());
+    settings.user_daily_request_quota = 100_001;
+    assert!(validate_ai_settings(&settings).is_err());
+    settings.user_daily_request_quota = 50;
     settings.retention_days = 366;
     assert!(validate_ai_settings(&settings).is_err());
 }
@@ -194,6 +260,344 @@ fn openai_sse_decoder_rejects_malformed_data_without_exposing_payload() {
     assert!(!error.to_string().contains("not-json"));
 }
 
+#[test]
+fn openai_sse_decoder_enforces_buffer_size_cap() {
+    let mut decoder = SseDecoder::default();
+    let oversized = vec![b'a'; MAX_SSE_BUFFER_BYTES + 1];
+    let events = decoder.push(&oversized);
+    assert_eq!(events.len(), 1);
+    let err = events.into_iter().next().unwrap().unwrap_err();
+    assert!(!err.to_string().contains("aaaa"));
+    // Decoder should stop processing once terminated.
+    assert!(decoder.push(b"data: [DONE]\n\n").is_empty());
+}
+
+#[test]
+fn openai_sse_decoder_decodes_reasoning_content_and_reasoning_deltas() {
+    let mut decoder = SseDecoder::default();
+    let payload = concat!(
+        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Step 1. \"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"reasoning\":\"Step 2.\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Final answer\"}}]}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .as_bytes();
+    let events: Vec<_> = decoder
+        .push(payload)
+        .into_iter()
+        .map(|item| item.unwrap())
+        .collect();
+    assert_eq!(
+        events,
+        vec![
+            AiUpstreamEvent::Thinking("Step 1. ".into()),
+            AiUpstreamEvent::Thinking("Step 2.".into()),
+            AiUpstreamEvent::Delta("Final answer".into()),
+            AiUpstreamEvent::Done,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn openai_stream_chat_sends_reasoning_effort_and_falls_back_on_400() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let recorded_efforts = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let fallback_calls = Arc::new(AtomicUsize::new(0));
+
+    let efforts_srv = Arc::clone(&recorded_efforts);
+    let fallback_srv = Arc::clone(&fallback_calls);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let efforts = Arc::clone(&efforts_srv);
+            let calls = Arc::clone(&fallback_srv);
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut buf = [0_u8; 4096];
+                let expected = loop {
+                    let read = socket.read(&mut buf).await.unwrap_or(0);
+                    if read == 0 {
+                        break None;
+                    }
+                    request.extend_from_slice(&buf[..read]);
+                    if let Some(header_end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&request[..header_end]);
+                        let content_len = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        let total = header_end + 4 + content_len;
+                        if request.len() >= total {
+                            break Some((header_end, total));
+                        }
+                    }
+                };
+                let Some((header_end, total)) = expected else {
+                    return;
+                };
+                let header_text = String::from_utf8_lossy(&request[..header_end]);
+                let path = header_text
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let body_val: serde_json::Value =
+                    serde_json::from_slice(&request[header_end + 4..total]).unwrap();
+                let effort = body_val
+                    .get("reasoning_effort")
+                    .and_then(serde_json::Value::as_str)
+                    .map(String::from);
+
+                let response = if path == "/supports-effort/chat/completions" {
+                    efforts.lock().unwrap().push(effort);
+                    let sse = concat!(
+                        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Deep thought\"}}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Answer\"}}]}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    )
+                } else if path == "/no-effort/chat/completions" {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    if effort.is_some() {
+                        let err = r#"{"error":{"message":"Unsupported parameter: reasoning_effort"}}"#;
+                        format!(
+                            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            err.len(),
+                            err
+                        )
+                    } else {
+                        let sse = concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"Fallback OK\"}}]}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            sse.len(),
+                            sse
+                        )
+                    }
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    let mut provider = provider_with_key();
+    provider.allow_private_base_url = true;
+    provider.timeout_secs = 10;
+    provider.base_url = format!("http://{address}/supports-effort");
+
+    let mut rx = stream_chat(
+        &http,
+        provider.clone(),
+        "sk-test".into(),
+        vec![AiPromptMessage::new("user", "hi")],
+        Some(AiReasoningEffort::High),
+    )
+    .await
+    .unwrap();
+    let mut got = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        got.push(ev.unwrap());
+    }
+    assert_eq!(
+        got,
+        vec![
+            AiUpstreamEvent::Thinking("Deep thought".into()),
+            AiUpstreamEvent::Delta("Answer".into()),
+            AiUpstreamEvent::Done,
+        ]
+    );
+    assert_eq!(recorded_efforts.lock().unwrap().as_slice(), &[Some("high".into())]);
+
+    // Provider rejecting reasoning_effort with HTTP 400 must automatically fall back once.
+    provider.base_url = format!("http://{address}/no-effort");
+    let mut rx_fallback = stream_chat(
+        &http,
+        provider,
+        "sk-test".into(),
+        vec![AiPromptMessage::new("user", "hi")],
+        Some(AiReasoningEffort::Medium),
+    )
+    .await
+    .unwrap();
+    let mut fallback_events = Vec::new();
+    while let Some(ev) = rx_fallback.recv().await {
+        fallback_events.push(ev.unwrap());
+    }
+    assert_eq!(
+        fallback_events,
+        vec![
+            AiUpstreamEvent::Delta("Fallback OK".into()),
+            AiUpstreamEvent::Done,
+        ]
+    );
+    assert_eq!(fallback_calls.load(Ordering::SeqCst), 2);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn openai_test_connection_blocks_redirects_null_content_and_oversized_bodies() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let redirect_target_hits = Arc::new(AtomicUsize::new(0));
+    let last_reasoning_body = Arc::new(Mutex::new(String::new()));
+
+    let hits_server = Arc::clone(&redirect_target_hits);
+    let body_server = Arc::clone(&last_reasoning_body);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let hits = Arc::clone(&hits_server);
+            let captured_body = Arc::clone(&body_server);
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut buf = [0_u8; 4096];
+                let expected = loop {
+                    let read = socket.read(&mut buf).await.unwrap_or(0);
+                    if read == 0 {
+                        break None;
+                    }
+                    request.extend_from_slice(&buf[..read]);
+                    if let Some(header_end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&request[..header_end]);
+                        let content_len = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        let total = header_end + 4 + content_len;
+                        if request.len() >= total {
+                            break Some((header_end, total));
+                        }
+                    }
+                };
+                let Some((header_end, total)) = expected else {
+                    return;
+                };
+                let header_text = String::from_utf8_lossy(&request[..header_end]);
+                let first_line = header_text.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                let req_body = String::from_utf8_lossy(&request[header_end + 4..total]).to_string();
+
+                let response = if path == "/redirect/chat/completions" {
+                    format!(
+                        "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{address}/secret-target/chat/completions\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                } else if path == "/secret-target/chat/completions" {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"choices":[{"message":{"content":"leaked"}}]}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else if path == "/null-content/chat/completions" {
+                    let body = r#"{"choices":[{"message":{"content":null}}]}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else if path == "/oversized/chat/completions" {
+                    let filler = "x".repeat(MAX_TEST_RESPONSE_BYTES + 1024);
+                    let body = format!(
+                        r#"{{"choices":[{{"message":{{"content":"{filler}"}}}}]}}"#
+                    );
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else if path == "/reasoning/chat/completions" {
+                    *captured_body.lock().unwrap() = req_body;
+                    let body = r#"{"choices":[{"message":{"content":"","reasoning_content":"OK"}}]}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    let mut provider = provider_with_key();
+    provider.allow_private_base_url = true;
+    provider.timeout_secs = 10;
+
+    // 1. 307 redirect must fail and must NOT forward Authorization header to redirect target.
+    provider.base_url = format!("http://{address}/redirect");
+    assert!(test_connection(&http, &provider, "sk-secret").await.is_err());
+    assert_eq!(redirect_target_hits.load(Ordering::SeqCst), 0);
+
+    // 2. JSON null content must be rejected.
+    provider.base_url = format!("http://{address}/null-content");
+    assert!(test_connection(&http, &provider, "sk-secret").await.is_err());
+
+    // 3. Oversized response body must be rejected.
+    provider.base_url = format!("http://{address}/oversized");
+    assert!(test_connection(&http, &provider, "sk-secret").await.is_err());
+
+    // 4. Reasoning model returning reasoning_content succeeds and receives 256 max_completion_tokens.
+    provider.base_url = format!("http://{address}/reasoning");
+    provider.max_tokens_field = "max_completion_tokens".into();
+    provider.max_output_tokens = 2_048;
+    let res = test_connection(&http, &provider, "sk-secret").await.unwrap();
+    assert_eq!(res.model, "gpt-test");
+    let captured = last_reasoning_body.lock().unwrap().clone();
+    let sent_json: serde_json::Value = serde_json::from_str(&captured).unwrap();
+    assert_eq!(sent_json["max_completion_tokens"], 256);
+
+    server.abort();
+}
+
 #[tokio::test]
 async fn pg_ai_chat_end_to_end_with_mock_openai() {
     use sqlx::AssertSqlSafe;
@@ -247,6 +651,10 @@ async fn pg_ai_chat_end_to_end_with_mock_openai() {
     .await
     .unwrap();
     sqlx::raw_sql(AI_MIGRATION).execute(&pool).await.unwrap();
+    sqlx::raw_sql(AI_HARDENING_MIGRATION)
+        .execute(&pool)
+        .await
+        .unwrap();
     for (id, email) in [(1_i64, "ai-one@example.com"), (2, "ai-two@example.com")] {
         sqlx::query(
             "INSERT INTO v2_user (id, email, password, uuid, token) VALUES ($1, $2, 'x', $3, $4)",
@@ -350,6 +758,7 @@ async fn pg_ai_chat_end_to_end_with_mock_openai() {
         enabled: true,
         user_daily_token_quota: 100_000,
         global_daily_token_quota: 100_000,
+        user_daily_request_quota: 50,
         user_rate_per_minute: 6,
         retention_days: 30,
     };
@@ -365,6 +774,7 @@ async fn pg_ai_chat_end_to_end_with_mock_openai() {
         session_id: session.id,
         content: "Hello".into(),
         client_request_id: uuid::Uuid::new_v4(),
+        reasoning_effort: Some(AiReasoningEffort::High),
     };
     let mut stream = service.start_chat(1, request.clone()).await.unwrap();
     let mut answer = String::new();
@@ -374,6 +784,7 @@ async fn pg_ai_chat_end_to_end_with_mock_openai() {
             .unwrap()
             .expect("stream should end after done");
         match event {
+            AiStreamEvent::Thinking { .. } => {}
             AiStreamEvent::Delta { content, .. } => answer.push_str(&content),
             AiStreamEvent::Done { usage, .. } => break usage,
             AiStreamEvent::Error { message, .. } => panic!("unexpected AI error: {message}"),
@@ -386,6 +797,10 @@ async fn pg_ai_chat_end_to_end_with_mock_openai() {
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[1].status, "completed");
     assert!(service.list_messages(2, session.id).await.is_err());
+    let pub_cfg = service.public_config(1).await.unwrap();
+    assert_eq!(pub_cfg.daily_request_quota, 50);
+    assert_eq!(pub_cfg.used_requests, 1);
+    assert_eq!(pub_cfg.remaining_requests, 49);
 
     let mut replay = service.start_chat(1, request).await.unwrap();
     let mut replay_done = false;
@@ -407,6 +822,80 @@ async fn pg_ai_chat_end_to_end_with_mock_openai() {
     let preserved = service.save_provider(&provider_req).await.unwrap();
     assert!(preserved.has_key);
 
+    // Changing base_url without providing a new api_key must fail for both save and test
+    // so an existing encrypted key cannot be sent to a different endpoint.
+    let mut changed_url_req = provider_req.clone();
+    changed_url_req.base_url = format!("http://{address}/other");
+    assert!(service.save_provider(&changed_url_req).await.is_err());
+    assert!(service.test_provider(&changed_url_req).await.is_err());
+
+    // Simulate an abandoned streaming message (e.g., process killed mid-stream) and verify
+    // reap_stale_streaming marks it failed, releases reserved_tokens, and unblocks session delete.
+    let stale_session = service
+        .create_session(
+            1,
+            &xboard_core::services::ai::AiSessionCreateRequest::default(),
+        )
+        .await
+        .unwrap();
+    let stale_user_msg_id: i64 = sqlx::query_scalar(
+        "INSERT INTO v2_ai_message \
+         (session_id, user_id, role, content, status, client_request_id, created_at, updated_at) \
+         VALUES ($1, 1, 'user', 'stale prompt', 'completed', $2, NOW() - INTERVAL '15 minutes', NOW() - INTERVAL '15 minutes') \
+         RETURNING id",
+    )
+    .bind(stale_session.id)
+    .bind(uuid::Uuid::new_v4())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let stale_assistant_id: i64 = sqlx::query_scalar(
+        "INSERT INTO v2_ai_message \
+         (session_id, user_id, role, content, status, reply_to_message_id, reserved_tokens, created_at, updated_at) \
+         VALUES ($1, 1, 'assistant', '', 'streaming', $2, 500, NOW() - INTERVAL '15 minutes', NOW() - INTERVAL '15 minutes') \
+         RETURNING id",
+    )
+    .bind(stale_session.id)
+    .bind(stale_user_msg_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO v2_ai_usage_daily (scope, usage_date, reserved_tokens, used_tokens) \
+         VALUES ('user:1', (NOW() AT TIME ZONE 'UTC')::date, 500, 0), \
+                ('global', (NOW() AT TIME ZONE 'UTC')::date, 500, 0) \
+         ON CONFLICT (scope, usage_date) DO UPDATE \
+         SET reserved_tokens = v2_ai_usage_daily.reserved_tokens + 500",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(service.reap_stale_streaming(120).await.unwrap(), 1);
+    let (stale_status, stale_err): (String, Option<String>) =
+        sqlx::query_as("SELECT status, error_code FROM v2_ai_message WHERE id = $1")
+            .bind(stale_assistant_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stale_status, "failed");
+    assert_eq!(stale_err.as_deref(), Some("stream_abandoned"));
+    let remaining_reserved: i64 = sqlx::query_scalar(
+        "SELECT reserved_tokens FROM v2_ai_usage_daily WHERE scope = 'user:1' AND usage_date = (NOW() AT TIME ZONE 'UTC')::date",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(remaining_reserved, 0);
+    service
+        .delete_session(
+            1,
+            &xboard_core::services::ai::AiSessionDeleteRequest {
+                session_id: stale_session.id,
+            },
+        )
+        .await
+        .unwrap();
+
     ai_settings.user_daily_token_quota = 1;
     service.save_settings(&ai_settings).await.unwrap();
     let blocked_session = service
@@ -424,6 +913,7 @@ async fn pg_ai_chat_end_to_end_with_mock_openai() {
                     session_id: blocked_session.id,
                     content: "This must be blocked".into(),
                     client_request_id: uuid::Uuid::new_v4(),
+                    reasoning_effort: None,
                 }
             )
             .await

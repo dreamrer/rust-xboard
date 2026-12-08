@@ -4,19 +4,17 @@ import { ArrowRight, Plus } from 'lucide-react';
 import { type FormEvent, useState } from 'react';
 import { ApiRequestError, apiClient, unwrapEnvelope } from '@/api/client';
 import { Button } from '@/components/ui/button';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
+import { Card, SegmentedControl } from '@/components/ui/controls';
+import { Modal } from '@/components/ui/dialog';
 import { Input, Textarea } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { formatDateTime } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { useI18n } from '@/providers/i18n';
 import { useToast } from '@/providers/toast';
+
+const LEVELS = ['0', '1', '2'] as const;
+type LevelValue = (typeof LEVELS)[number];
 
 export function TicketsPage() {
   const { t } = useI18n();
@@ -79,23 +77,20 @@ export function TicketsPage() {
           <p className="mt-1 text-sm text-secondary">{t('ticket.subtitle')}</p>
         </div>
 
-        <Button type="button" onClick={() => setCreateOpen(true)}>
-          <Plus className="h-4 w-4" />
+        <Button type="button" icon={<Plus />} onClick={() => setCreateOpen(true)}>
           <span>{t('ticket.newTicket')}</span>
         </Button>
       </div>
 
       {ticketsQuery.isLoading ? (
-        <div className="xb-surface rounded-2xl p-8 text-sm text-secondary">
-          {t('common.loading')}
-        </div>
+        <Card className="rounded-2xl p-8 text-sm text-secondary">{t('common.loading')}</Card>
       ) : tickets.length === 0 ? (
-        <div className="xb-surface rounded-2xl p-10 text-center text-sm text-secondary">
+        <Card className="rounded-2xl p-10 text-center text-sm text-secondary">
           {t('common.empty')}
-        </div>
+        </Card>
       ) : (
-        <div className="xb-surface overflow-hidden rounded-2xl">
-          <div className="overflow-x-auto">
+        <Card className="rounded-2xl">
+          <div className="overflow-x-auto rounded-[inherit]">
             <table className="w-full text-start text-sm">
               <thead>
                 <tr className="border-b border-border bg-subtle/40 text-xs font-medium text-secondary">
@@ -155,7 +150,7 @@ export function TicketsPage() {
                           params={{ ticketId: String(ticket.id) }}
                         >
                           <span>{t('dash.viewNotice')}</span>
-                          <ArrowRight className="h-3.5 w-3.5 rtl:rotate-180" />
+                          <ArrowRight className="rtl:rotate-180" />
                         </Link>
                       </Button>
                     </td>
@@ -164,72 +159,64 @@ export function TicketsPage() {
               </tbody>
             </table>
           </div>
-        </div>
+        </Card>
       )}
 
       {/* Create Ticket Modal */}
-      <Dialog open={createOpen} onOpenChange={setCreateOpen}>
-        <DialogContent className="max-w-lg">
-          <DialogHeader>
-            <DialogTitle>{t('ticket.newTicket')}</DialogTitle>
-            <DialogDescription>{t('ticket.subtitle')}</DialogDescription>
-          </DialogHeader>
-
-          <form onSubmit={handleSubmit} className="space-y-4">
-            <div className="space-y-1.5">
-              <Label htmlFor="ticket-subject">{t('ticket.subject')}</Label>
-              <Input
-                id="ticket-subject"
-                required
-                value={subject}
-                onChange={(e) => setSubject(e.target.value)}
-                placeholder={t('ticket.subject')}
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <Label>{t('ticket.level')}</Label>
-              <div className="grid grid-cols-3 gap-2">
-                {([0, 1, 2] as const).map((lvl) => (
-                  <button
-                    key={lvl}
-                    type="button"
-                    onClick={() => setLevel(lvl)}
-                    className={cn(
-                      'rounded-lg border py-2 text-xs font-medium transition-colors duration-150 cursor-pointer',
-                      level === lvl
-                        ? 'border-brand bg-brand-soft text-brand'
-                        : 'border-border bg-surface text-secondary hover:text-foreground',
-                    )}
-                  >
-                    {t(`ticket.level.${lvl}`)}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="space-y-1.5">
-              <Label htmlFor="ticket-msg">{t('common.submit')}</Label>
-              <Textarea
-                id="ticket-msg"
-                rows={4}
-                required
-                value={message}
-                onChange={(e) => setMessage(e.target.value)}
-                placeholder={t('ticket.messagePlaceholder')}
-              />
-            </div>
-
-            <Button
-              type="submit"
-              className="w-full"
-              disabled={createMutation.isPending}
-            >
+      <Modal
+        open={createOpen}
+        onOpenChange={setCreateOpen}
+        width="lg"
+        title={t('ticket.newTicket')}
+        footer={
+          <>
+            <Button type="button" variant="outline" onClick={() => setCreateOpen(false)}>
+              {t('common.cancel')}
+            </Button>
+            <Button type="submit" form="ticket-create-form" loading={createMutation.isPending}>
               {t('common.submit')}
             </Button>
-          </form>
-        </DialogContent>
-      </Dialog>
+          </>
+        }
+      >
+        <p className="text-sm text-secondary">{t('ticket.subtitle')}</p>
+
+        <form id="ticket-create-form" onSubmit={handleSubmit} className="mt-4 space-y-4">
+          <div className="space-y-1.5">
+            <Label htmlFor="ticket-subject">{t('ticket.subject')}</Label>
+            <Input
+              id="ticket-subject"
+              required
+              value={subject}
+              onValueChange={setSubject}
+              placeholder={t('ticket.subject')}
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <Label id="ticket-level-label">{t('ticket.level')}</Label>
+            <SegmentedControl<LevelValue>
+              aria-labelledby="ticket-level-label"
+              className="xb-field"
+              items={LEVELS.map((lvl) => ({ value: lvl, label: t(`ticket.level.${lvl}`) }))}
+              value={String(level) as LevelValue}
+              onValueChange={(next) => setLevel(Number(next))}
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <Label htmlFor="ticket-msg">{t('common.submit')}</Label>
+            <Textarea
+              id="ticket-msg"
+              rows={4}
+              required
+              value={message}
+              onChange={(e) => setMessage(e.target.value)}
+              placeholder={t('ticket.messagePlaceholder')}
+            />
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 }

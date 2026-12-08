@@ -1,30 +1,26 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Link } from '@tanstack/react-router';
+import { Link, useParams } from '@tanstack/react-router';
 import {
   ArrowLeft,
   CheckCircle2,
   CreditCard,
   ExternalLink,
-  Loader2,
   XCircle,
 } from 'lucide-react';
+import { RadioGroup, Spinner } from 'glisse';
 import { QRCodeSVG } from 'qrcode.react';
 import { useEffect, useMemo, useState } from 'react';
 import { ApiRequestError, apiClient, unwrapEnvelope, unwrapRaw } from '@/api/client';
 import { Button } from '@/components/ui/button';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
+import { Card } from '@/components/ui/controls';
+import { Modal } from '@/components/ui/dialog';
 import { formatCents, formatDateTime } from '@/lib/format';
-import { cn } from '@/lib/utils';
 import { useI18n } from '@/providers/i18n';
 import { useToast } from '@/providers/toast';
 
-export function OrderDetailPage({ tradeNo }: { tradeNo: string }) {
+export function OrderDetailPage({ tradeNo: tradeNoProp }: { tradeNo?: string } = {}) {
+  const params = useParams({ strict: false });
+  const tradeNo = tradeNoProp ?? params.tradeNo ?? '';
   const { t } = useI18n();
   const toast = useToast();
   const queryClient = useQueryClient();
@@ -175,9 +171,13 @@ export function OrderDetailPage({ tradeNo }: { tradeNo: string }) {
     <div className="space-y-6">
       <div className="flex items-center justify-between gap-4">
         <div className="flex items-center gap-3">
-          <Button asChild variant="outline" size="sm">
+          <Button
+            asChild
+            variant="outline"
+            size="sm"
+            icon={<ArrowLeft className="rtl:rotate-180" />}
+          >
             <Link to="/orders">
-              <ArrowLeft className="h-4 w-4 rtl:rotate-180" />
               <span>{t('common.back')}</span>
             </Link>
           </Button>
@@ -188,13 +188,14 @@ export function OrderDetailPage({ tradeNo }: { tradeNo: string }) {
       </div>
 
       {orderQuery.isLoading || !order ? (
-        <div className="xb-surface rounded-2xl p-8 text-sm text-secondary">
+        <Card className="rounded-2xl p-8 text-sm text-secondary">
           {t('common.loading')}
-        </div>
+        </Card>
       ) : (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
           {/* Left: Order Breakdown */}
-          <section className="xb-surface rounded-2xl p-6 sm:p-7 lg:col-span-7 space-y-5">
+          <section className="lg:col-span-7">
+          <Card className="h-full rounded-2xl p-6 sm:p-7 space-y-5">
             <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border/80 pb-4">
               <div>
                 <p className="text-xs text-secondary">{t('order.tradeNo')}</p>
@@ -278,10 +279,12 @@ export function OrderDetailPage({ tradeNo }: { tradeNo: string }) {
                 <span>{formatCents(payableCents, currencySymbol)}</span>
               </div>
             </div>
+          </Card>
           </section>
 
           {/* Right: Payment Gateway Selection & Polling */}
-          <section className="xb-surface rounded-2xl p-6 sm:p-7 lg:col-span-5 flex flex-col justify-between gap-5">
+          <section className="lg:col-span-5">
+          <Card className="h-full rounded-2xl p-6 sm:p-7 flex flex-col justify-between gap-5">
             {order.status === 0 ? (
               <>
                 <div className="space-y-4">
@@ -290,54 +293,46 @@ export function OrderDetailPage({ tradeNo }: { tradeNo: string }) {
                   </h2>
 
                   {order.total_amount > 0 && (
-                    <div className="space-y-2.5">
-                      {paymentMethods.map((method) => {
-                        const selected = method.id === selectedMethodId;
-                        return (
-                          <button
-                            key={method.id}
-                            type="button"
-                            onClick={() => setSelectedMethodId(method.id)}
-                            className={cn(
-                              'flex w-full items-center justify-between rounded-xl border px-4 py-3 text-start text-sm transition-[border-color,background-color,color] duration-180 cursor-pointer',
-                              selected
-                                ? 'border-brand bg-brand-soft text-brand font-semibold'
-                                : 'border-border bg-surface text-foreground hover:bg-subtle/60',
-                            )}
-                          >
+                    <RadioGroup
+                      aria-label={t('order.paymentMethod')}
+                      name="payment_method"
+                      className="gap-2.5"
+                      items={paymentMethods.map((method) => ({
+                        value: String(method.id),
+                        label: (
+                          <span className="flex flex-1 items-center justify-between gap-3">
                             <span className="flex items-center gap-2.5">
                               {method.icon ? (
                                 <img
                                   src={method.icon}
-                                  alt={method.name}
+                                  alt=""
                                   className="h-5 w-5 rounded object-contain"
                                 />
                               ) : (
-                                <CreditCard className="h-4 w-4 shrink-0" />
+                                <CreditCard className="h-4 w-4 shrink-0" aria-hidden="true" />
                               )}
                               <span>{method.name}</span>
                             </span>
                             <span className="text-xs opacity-75">{method.payment}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
+                          </span>
+                        ),
+                      }))}
+                      value={selectedMethodId === null ? null : String(selectedMethodId)}
+                      onValueChange={(next) => setSelectedMethodId(Number(next))}
+                    />
                   )}
 
                   {redirectPayUrl && (
-                    <a
-                      href={redirectPayUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-brand/40 bg-brand-soft px-4 py-2.5 text-xs font-medium text-brand hover:underline"
-                    >
-                      <span>{t('order.openPayPage')}</span>
-                      <ExternalLink className="h-3.5 w-3.5" />
-                    </a>
+                    <Button asChild variant="outline" className="w-full">
+                      <a href={redirectPayUrl} target="_blank" rel="noreferrer">
+                        <span>{t('order.openPayPage')}</span>
+                        <ExternalLink />
+                      </a>
+                    </Button>
                   )}
 
                   <div className="flex items-center gap-2 text-xs text-secondary">
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-brand shrink-0" />
+                    <Spinner size="sm" aria-label={t('common.loading')} />
                     <span>{t('order.pollingHint')}</span>
                   </div>
                 </div>
@@ -346,10 +341,8 @@ export function OrderDetailPage({ tradeNo }: { tradeNo: string }) {
                   <Button
                     type="button"
                     className="w-full"
-                    disabled={
-                      checkoutMutation.isPending ||
-                      (order.total_amount > 0 && selectedMethodId === null)
-                    }
+                    loading={checkoutMutation.isPending}
+                    disabled={order.total_amount > 0 && selectedMethodId === null}
                     onClick={() => checkoutMutation.mutate()}
                   >
                     {order.total_amount <= 0 ? t('order.settleFree') : t('order.payNow')}
@@ -358,11 +351,11 @@ export function OrderDetailPage({ tradeNo }: { tradeNo: string }) {
                     type="button"
                     variant="outline"
                     className="w-full"
-                    disabled={cancelMutation.isPending}
+                    icon={<XCircle />}
+                    loading={cancelMutation.isPending}
                     onClick={() => cancelMutation.mutate()}
                   >
-                    <XCircle className="h-4 w-4" />
-                    <span>{t('order.cancelOrder')}</span>
+                    {t('order.cancelOrder')}
                   </Button>
                 </div>
               </>
@@ -384,35 +377,33 @@ export function OrderDetailPage({ tradeNo }: { tradeNo: string }) {
                 </Button>
               </div>
             )}
+          </Card>
           </section>
         </div>
       )}
 
       {/* QR Code Payment Dialog */}
-      <Dialog
+      <Modal
         open={qrPayload !== null}
         onOpenChange={(open) => {
           if (!open) setQrPayload(null);
         }}
+        width="sm"
+        title={t('order.payNow')}
       >
-        <DialogContent className="max-w-sm">
-          <DialogHeader>
-            <DialogTitle>{t('order.payNow')}</DialogTitle>
-            <DialogDescription>{t('order.scanQrToPay')}</DialogDescription>
-          </DialogHeader>
-          {qrPayload && (
-            <div className="flex flex-col items-center gap-4 py-2">
-              <div className="rounded-xl border border-border bg-white p-3">
-                <QRCodeSVG value={qrPayload} size={216} level="M" />
-              </div>
-              <div className="flex items-center gap-2 text-xs text-secondary">
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-brand" />
-                <span>{t('order.pollingHint')}</span>
-              </div>
+        <p className="text-sm text-secondary">{t('order.scanQrToPay')}</p>
+        {qrPayload && (
+          <div className="mt-4 flex flex-col items-center gap-4 py-2">
+            <div className="rounded-xl border border-border bg-white p-3">
+              <QRCodeSVG value={qrPayload} size={216} level="M" />
             </div>
-          )}
-        </DialogContent>
-      </Dialog>
+            <div className="flex items-center gap-2 text-xs text-secondary">
+              <Spinner size="sm" aria-label={t('common.loading')} />
+              <span>{t('order.pollingHint')}</span>
+            </div>
+          </div>
+        )}
+      </Modal>
     </div>
   );
 }

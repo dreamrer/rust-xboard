@@ -1,3 +1,4 @@
+import { Button, Glass } from 'glisse';
 import { CheckCircle2, Info, X, XCircle } from 'lucide-react';
 import {
   createContext,
@@ -60,29 +61,29 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         className="pointer-events-none fixed end-4 bottom-4 z-50 flex max-w-sm flex-col gap-2.5"
       >
         {items.map((item) => (
-          <div
+          <Glass
             key={item.id}
-            className="pointer-events-auto flex items-start gap-3 rounded-xl border border-border bg-surface/95 backdrop-blur-md px-4 py-3 text-sm text-foreground shadow-[var(--shadow-elevated)] transition-opacity duration-180"
+            variant="regular"
+            role={item.variant === 'error' ? 'alert' : 'status'}
+            className="xb-toast pointer-events-auto flex items-start gap-3 px-4 py-3 text-sm text-foreground"
           >
             {item.variant === 'success' && (
-              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-success" />
+              <CheckCircle2 aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-success" />
             )}
             {item.variant === 'error' && (
-              <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-danger" />
+              <XCircle aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-danger" />
             )}
             {item.variant === 'info' && (
-              <Info className="mt-0.5 h-4 w-4 shrink-0 text-brand" />
+              <Info aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-brand" />
             )}
             <span className="flex-1 leading-snug">{item.message}</span>
-            <button
-              type="button"
+            <Button
+              size="sm"
+              icon={<X />}
               onClick={() => dismiss(item.id)}
-              className="rounded-md p-0.5 text-muted hover:bg-subtle hover:text-foreground transition-colors duration-150 cursor-pointer"
               aria-label="Close notification"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
+            />
+          </Glass>
         ))}
       </div>
     </ToastContext.Provider>

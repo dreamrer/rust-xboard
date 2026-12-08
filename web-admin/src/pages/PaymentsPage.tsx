@@ -23,6 +23,7 @@ import {
   type Schemas,
   unwrapEnvelope,
 } from '@/api/client';
+import { ActionToolbar } from '@/components/ui/action-toolbar';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/controls';
 import {
@@ -36,6 +37,8 @@ import { Input, Select } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { centsToYuanString, formatCents, parseYuanToCents } from '@/lib/format';
 import { useToast } from '@/providers/toast';
+import { Glass } from "glisse";
+
 
 function SortablePaymentRow({
   item,
@@ -61,14 +64,16 @@ function SortablePaymentRow({
       className="hover:bg-subtle/35 transition-colors duration-150"
     >
       <td className="px-3 py-3 w-10">
-        <button
+        <Button
           type="button"
-          className="text-muted hover:text-foreground cursor-grab active:cursor-grabbing"
+          variant="ghost"
+          size="icon"
+          icon={<GripVertical />}
+          aria-label="拖拽排序"
+          className="cursor-grab active:cursor-grabbing"
           {...attributes}
           {...listeners}
-        >
-          <GripVertical className="h-4 w-4" />
-        </button>
+        />
       </td>
       <td className="px-3 py-3 font-mono text-xs text-secondary">#{item.id}</td>
       <td className="px-3 py-3 font-medium text-foreground">{item.name}</td>
@@ -82,27 +87,28 @@ function SortablePaymentRow({
         {item.handling_fee_percent ?? 0}%
       </td>
       <td className="px-3 py-3">
-        <button
+        <Button
           type="button"
+          variant="ghost"
+          size="sm"
+          icon={<Copy />}
           onClick={() => onCopyUrl(item.notify_url)}
-          className="inline-flex items-center gap-1.5 font-mono text-xs text-brand hover:underline cursor-pointer"
+          className="font-mono text-xs"
         >
-          <Copy className="h-3 w-3" />
-          <span>复制异步回调 URL</span>
-        </button>
+          复制异步回调 URL
+        </Button>
       </td>
       <td className="px-3 py-3">
         <Switch checked={item.enable} onCheckedChange={() => onToggle(item.id)} />
       </td>
       <td className="px-3 py-3 text-right">
-        <div className="inline-flex items-center gap-1">
-          <Button type="button" variant="ghost" size="icon" onClick={() => onEdit(item)}>
-            <Edit3 className="h-3.5 w-3.5" />
-          </Button>
-          <Button type="button" variant="ghost" size="icon" onClick={() => onDelete(item.id)}>
-            <Trash2 className="h-3.5 w-3.5 text-danger" />
-          </Button>
-        </div>
+        <ActionToolbar
+          label={`支付网关 ${item.name} 操作`}
+          items={[
+            { label: '编辑支付网关', icon: <Edit3 />, onSelect: () => onEdit(item) },
+            { label: '删除支付网关', icon: <Trash2 className="text-danger" />, onSelect: () => onDelete(item.id) },
+          ]}
+        />
       </td>
     </tr>
   );
@@ -303,7 +309,7 @@ export function PaymentsPage() {
         </Button>
       </div>
 
-      <div className="overflow-hidden rounded-xl border border-border bg-surface">
+      <Glass variant="regular" className="overflow-hidden rounded-xl">
         <div className="overflow-x-auto">
           <DndContext
             sensors={sensors}
@@ -354,7 +360,7 @@ export function PaymentsPage() {
             </table>
           </DndContext>
         </div>
-      </div>
+      </Glass>
 
       <Dialog open={drawerOpen} onOpenChange={setDrawerOpen}>
         <DrawerContent className="max-w-xl">

@@ -9,6 +9,7 @@ import {
   type Schemas,
   unwrapEnvelope,
 } from '@/api/client';
+import { ActionToolbar } from '@/components/ui/action-toolbar';
 import { Button } from '@/components/ui/button';
 import { Switch, Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/controls';
 import { type ColumnDef, DataTable } from '@/components/ui/data-table';
@@ -32,6 +33,8 @@ import {
 } from '@/lib/format';
 import { downloadTextFile } from '@/lib/utils';
 import { useToast } from '@/providers/toast';
+import { Glass } from "glisse";
+
 
 export function MarketingPage() {
   const toast = useToast();
@@ -372,24 +375,13 @@ export function MarketingPage() {
         id: 'actions',
         header: '操作',
         cell: ({ row }) => (
-          <div className="inline-flex items-center gap-1">
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              onClick={() => openCouponModal(row.original)}
-            >
-              <Edit3 className="h-3.5 w-3.5" />
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              onClick={() => dropCouponMutation.mutate(row.original.id)}
-            >
-              <Trash2 className="h-3.5 w-3.5 text-danger" />
-            </Button>
-          </div>
+          <ActionToolbar
+            label={`优惠券 ${row.original.name} 操作`}
+            items={[
+              { label: '编辑优惠券', icon: <Edit3 />, onSelect: () => openCouponModal(row.original) },
+              { label: '删除优惠券', icon: <Trash2 className="text-danger" />, onSelect: () => dropCouponMutation.mutate(row.original.id) },
+            ]}
+          />
         ),
       },
     ],
@@ -421,14 +413,16 @@ export function MarketingPage() {
         header: '批次号',
         cell: ({ row }) =>
           row.original.batch_id ? (
-            <button
+            <Button
               type="button"
+              variant="ghost"
+              size="sm"
+              icon={<Download />}
               onClick={() => void handleExportBatchTxt(row.original.batch_id ?? '')}
-              className="inline-flex items-center gap-1 font-mono text-xs text-brand hover:underline cursor-pointer"
+              className="font-mono text-xs"
             >
-              <Download className="h-3 w-3" />
-              <span>{row.original.batch_id}</span>
-            </button>
+              {row.original.batch_id}
+            </Button>
           ) : (
             <span className="text-xs text-muted">—</span>
           ),
@@ -498,34 +492,34 @@ export function MarketingPage() {
         {/* Gift Cards Tab */}
         <TabsContent value="giftcards" className="space-y-5">
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-            <div className="rounded-xl border border-border bg-surface p-4">
+            <Glass variant="regular" className="rounded-xl p-4">
               <span className="text-xs text-secondary">礼品卡模板总数</span>
               <p className="mt-1 text-xl font-semibold tabular-nums">
                 {giftStatsQuery.data?.total_stats.templates_count ?? 0}
               </p>
-            </div>
-            <div className="rounded-xl border border-border bg-surface p-4">
+            </Glass>
+            <Glass variant="regular" className="rounded-xl p-4">
               <span className="text-xs text-secondary">启用中模板</span>
               <p className="mt-1 text-xl font-semibold tabular-nums">
                 {giftStatsQuery.data?.total_stats.active_templates_count ?? 0}
               </p>
-            </div>
-            <div className="rounded-xl border border-border bg-surface p-4">
+            </Glass>
+            <Glass variant="regular" className="rounded-xl p-4">
               <span className="text-xs text-secondary">已发卡总量</span>
               <p className="mt-1 text-xl font-semibold tabular-nums">
                 {giftStatsQuery.data?.total_stats.codes_count ?? 0}
               </p>
-            </div>
-            <div className="rounded-xl border border-border bg-surface p-4">
+            </Glass>
+            <Glass variant="regular" className="rounded-xl p-4">
               <span className="text-xs text-secondary">累计核销次数</span>
               <p className="mt-1 text-xl font-semibold text-brand tabular-nums">
                 {giftStatsQuery.data?.total_stats.usages_count ?? 0}
               </p>
-            </div>
+            </Glass>
           </div>
 
           {/* Templates Strip */}
-          <div className="rounded-xl border border-border bg-surface p-5 space-y-4">
+          <Glass variant="regular" className="rounded-xl p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-sm font-semibold text-foreground">礼品卡权益模板</h2>
               <div className="flex items-center gap-2">
@@ -550,9 +544,9 @@ export function MarketingPage() {
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
               {(templatesQuery.data?.data ?? []).map((tpl) => (
-                <div
+                <Glass variant="regular"
                   key={tpl.id}
-                  className="flex items-center justify-between rounded-lg border border-border bg-subtle/25 p-3.5 text-sm"
+                  className="flex items-center justify-between rounded-lg p-3.5 text-sm"
                 >
                   <div>
                     <div className="font-medium text-foreground">{tpl.name}</div>
@@ -568,10 +562,10 @@ export function MarketingPage() {
                   >
                     <Trash2 className="h-3.5 w-3.5 text-danger" />
                   </Button>
-                </div>
+                </Glass>
               ))}
             </div>
-          </div>
+          </Glass>
 
           {/* Codes Table */}
           <DataTable

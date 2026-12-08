@@ -1,54 +1,91 @@
-import { Slot } from '@radix-ui/react-slot';
-import { cva, type VariantProps } from 'class-variance-authority';
-import type { ButtonHTMLAttributes } from 'react';
+import { Button as GlassButton, Glass } from 'glisse';
+import {
+  cloneElement,
+  forwardRef,
+  isValidElement,
+  type ButtonHTMLAttributes,
+  type ReactElement,
+  type ReactNode,
+} from 'react';
 import { cn } from '@/lib/utils';
 
-const buttonVariants = cva(
-  'inline-flex items-center justify-center gap-2 rounded-xl text-sm font-medium whitespace-nowrap transition-[background-color,border-color,color,box-shadow,transform,opacity] duration-180 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-[0.985] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/35 disabled:pointer-events-none disabled:opacity-50 cursor-pointer select-none',
-  {
-    variants: {
-      variant: {
-        default:
-          'bg-brand text-brand-fg shadow-[0_1px_2px_rgba(2,132,199,0.28),0_6px_16px_-6px_rgba(2,132,199,0.45)] hover:bg-brand-hover',
-        secondary: 'bg-subtle text-foreground hover:bg-border/65',
-        outline:
-          'border border-border bg-surface text-foreground shadow-[0_1px_2px_rgba(10,18,34,0.03)] hover:border-brand/40 hover:bg-subtle/70',
-        ghost: 'text-secondary hover:bg-subtle hover:text-foreground',
-        danger:
-          'bg-danger text-white shadow-[0_1px_2px_rgba(220,38,38,0.28)] hover:opacity-92',
-      },
-      size: {
-        default: 'h-10 px-4 py-2',
-        sm: 'h-8.5 rounded-lg px-3 text-xs',
-        lg: 'h-11 px-5',
-        icon: 'h-9 w-9 rounded-lg',
-      },
-    },
-    defaultVariants: {
-      variant: 'default',
-      size: 'default',
-    },
-  },
-);
+/**
+ * The project's button, drawn by Glisse (Liquid Glass).
+ *
+ * The legacy variant/size names are kept so existing call sites read the same, and are mapped to
+ * Glisse's own vocabulary:
+ * - `default` is the one primary action → `variant="filled"`.
+ * - `danger` → `destructive` (Glisse's red glass; never tint it by hand).
+ * - `secondary` / `outline` / `ghost` → plain glass.
+ * - `sm` → 32px, `default` / `lg` → 40px, `icon` → a 32px circle whose child is the icon.
+ *
+ * `asChild` renders the single child (a router `Link` or `<a>`) as the element, with interactive
+ * glass inside it, so navigation keeps real link semantics.
+ */
+export type ButtonVariant = 'default' | 'secondary' | 'outline' | 'ghost' | 'danger';
+export type ButtonSize = 'default' | 'sm' | 'lg' | 'icon';
 
-export interface ButtonProps
-  extends ButtonHTMLAttributes<HTMLButtonElement>,
-    VariantProps<typeof buttonVariants> {
+export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
+  variant?: ButtonVariant;
+  size?: ButtonSize;
+  /** Shown before the label. With no label, the button is a circle; give it an `aria-label`. */
+  icon?: ReactNode;
+  /** Busy: Glisse swaps the icon for a spinner and ignores presses. */
+  loading?: boolean;
   asChild?: boolean;
 }
 
-export function Button({
-  className,
-  variant,
-  size,
-  asChild = false,
-  ...props
-}: ButtonProps) {
-  const Comp = asChild ? Slot : 'button';
-  return (
-    <Comp
-      className={cn(buttonVariants({ variant, size, className }))}
-      {...props}
-    />
-  );
+const GLASS_SIZE: Record<ButtonSize, 'sm' | 'md' | 'lg'> = {
+  sm: 'md',
+  default: 'lg',
+  lg: 'lg',
+  icon: 'md',
+};
+
+interface LinkLikeProps {
+  className?: string;
+  children?: ReactNode;
 }
+
+export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button(
+  { variant = 'default', size = 'default', icon, loading, asChild = false, className, children, ...props },
+  ref,
+) {
+  const glassSize = GLASS_SIZE[size];
+  const filled = variant === 'default';
+  const destructive = variant === 'danger';
+
+  if (asChild && isValidElement(children)) {
+    const child = children as ReactElement<LinkLikeProps>;
+    return cloneElement(child, {
+      className: cn('xb-glass-link', child.props.className, className),
+      'data-size': glassSize,
+      'data-variant': filled ? 'filled' : destructive ? 'destructive' : 'glass',
+      children: (
+        <Glass
+          interactive
+          tint={filled ? 'var(--lg-fill)' : destructive ? 'var(--lg-destructive)' : undefined}
+        >
+          {icon}
+          {child.props.children}
+        </Glass>
+      ),
+    } as LinkLikeProps);
+  }
+
+  const iconOnly = size === 'icon';
+  return (
+    <GlassButton
+      ref={ref}
+      variant={filled ? 'filled' : 'glass'}
+      destructive={destructive}
+      size={glassSize}
+      loading={loading}
+      icon={iconOnly ? (icon ?? children) : icon}
+      className={className}
+      {...props}
+    >
+      {iconOnly ? undefined : children}
+    </GlassButton>
+  );
+});

@@ -1,10 +1,10 @@
 import { useQuery } from '@tanstack/react-query';
-import { RefreshCw, Search } from 'lucide-react';
+import { RefreshCw } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { apiClient, unwrapRaw } from '@/api/client';
 import { Button } from '@/components/ui/button';
-import { SegmentedControl } from '@/components/ui/controls';
-import { Input } from '@/components/ui/input';
+import { Card, SegmentedControl } from '@/components/ui/controls';
+import { SearchField, Select } from '@/components/ui/input';
 import { formatDateTime } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { useI18n } from '@/providers/i18n';
@@ -70,49 +70,61 @@ export function NodesPage() {
             type="button"
             variant="outline"
             size="sm"
-            disabled={nodesQuery.isFetching}
+            icon={<RefreshCw />}
+            loading={nodesQuery.isFetching}
             onClick={() => void nodesQuery.refetch()}
           >
-            <RefreshCw className={cn('h-3.5 w-3.5', nodesQuery.isFetching && 'animate-spin')} />
             <span>{t('common.refresh')}</span>
           </Button>
         </div>
       </div>
 
       {/* Filters */}
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+      <search className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         {protocolOptions.length > 0 ? (
-          <SegmentedControl
-            options={protocolOptions}
-            value={protocolFilter}
-            onChange={setProtocolFilter}
-          />
+          protocolOptions.length <= 5 ? (
+            <div className="min-w-0 xb-segmented-scroll">
+              <SegmentedControl
+                aria-label={t('node.protocol')}
+                items={protocolOptions}
+                value={protocolFilter}
+                onValueChange={setProtocolFilter}
+              />
+            </div>
+          ) : (
+            <Select
+              aria-label={t('node.protocol')}
+              className="w-full sm:w-64"
+              items={protocolOptions}
+              value={protocolFilter}
+              onValueChange={(next) => setProtocolFilter(next ?? 'ALL')}
+            />
+          )
         ) : (
           <div />
         )}
 
-        <div className="relative w-full sm:w-68">
-          <Search className="pointer-events-none absolute top-1/2 start-3.5 h-4 w-4 -translate-y-1/2 text-muted" />
-          <Input
+        <div className="w-full sm:w-68 sm:shrink-0">
+          <SearchField
+            name="keyword"
+            enterKeyHint="search"
             value={keyword}
-            onChange={(e) => setKeyword(e.target.value)}
+            onValueChange={setKeyword}
             placeholder={t('common.search')}
-            className="ps-9.5"
+            aria-label={t('common.search')}
           />
         </div>
-      </div>
+      </search>
 
       {nodesQuery.isLoading ? (
-        <div className="xb-surface rounded-2xl p-8 text-sm text-secondary">
-          {t('common.loading')}
-        </div>
+        <Card className="rounded-2xl p-8 text-sm text-secondary">{t('common.loading')}</Card>
       ) : filteredNodes.length === 0 ? (
-        <div className="xb-surface rounded-2xl p-10 text-center text-sm text-secondary">
+        <Card className="rounded-2xl p-10 text-center text-sm text-secondary">
           {t('common.empty')}
-        </div>
+        </Card>
       ) : (
-        <div className="xb-surface overflow-hidden rounded-2xl">
-          <div className="overflow-x-auto">
+        <Card className="rounded-2xl">
+          <div className="overflow-x-auto rounded-[inherit]">
             <table className="w-full text-start text-sm">
               <thead>
                 <tr className="border-b border-border bg-subtle/45 text-xs font-medium text-secondary">
@@ -166,7 +178,7 @@ export function NodesPage() {
               </tbody>
             </table>
           </div>
-        </div>
+        </Card>
       )}
     </div>
   );

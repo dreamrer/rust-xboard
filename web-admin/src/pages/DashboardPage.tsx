@@ -25,8 +25,11 @@ import {
 } from 'recharts';
 import { adminPathParams, apiClient, unwrapEnvelope } from '@/api/client';
 import { Button } from '@/components/ui/button';
+import { SegmentedControl } from '@/components/ui/controls';
 import { bytesToGiBNumber, formatBytes, formatCents } from '@/lib/format';
 import { cn } from '@/lib/utils';
+import { Glass } from "glisse";
+
 
 interface DailyChartPoint {
   date: string;
@@ -197,7 +200,7 @@ export function DashboardPage() {
 
       {/* Primary KPI Grid */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <div className="xb-surface rounded-2xl p-5">
+        <Glass variant="regular" className="rounded-2xl p-5">
           <div className="flex items-center justify-between text-xs font-medium text-secondary">
             <span>今日实收金额</span>
             <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-brand-soft text-brand">
@@ -213,9 +216,9 @@ export function DashboardPage() {
           <p className="mt-2.5 text-xs text-muted tabular-nums">
             今日消耗流量: {formatBytes(s?.todayTraffic.total)}
           </p>
-        </div>
+        </Glass>
 
-        <div className="xb-surface rounded-2xl p-5">
+        <Glass variant="regular" className="rounded-2xl p-5">
           <div className="flex items-center justify-between text-xs font-medium text-secondary">
             <span>本月累计收入</span>
             <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-success/12 text-success">
@@ -232,9 +235,9 @@ export function DashboardPage() {
             上月实收: {formatCents(s?.lastMonthIncome)} · 待审佣金:{' '}
             {formatCents(s?.commissionPendingTotal)}
           </p>
-        </div>
+        </Glass>
 
-        <div className="xb-surface rounded-2xl p-5">
+        <Glass variant="regular" className="rounded-2xl p-5">
           <div className="flex items-center justify-between text-xs font-medium text-secondary">
             <span>本月新增用户</span>
             <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-brand-soft text-brand">
@@ -250,9 +253,9 @@ export function DashboardPage() {
           <p className="mt-2.5 text-xs text-muted tabular-nums">
             总用户: {s?.totalUsers ?? 0} · 有效订阅: {s?.activeUsers ?? 0}
           </p>
-        </div>
+        </Glass>
 
-        <div className="xb-surface rounded-2xl p-5">
+        <Glass variant="regular" className="rounded-2xl p-5">
           <div className="flex items-center justify-between text-xs font-medium text-secondary">
             <span>实时在线与待办</span>
             <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-brand-soft text-brand">
@@ -273,13 +276,13 @@ export function DashboardPage() {
               <span>待办工单: {s?.ticketPendingTotal ?? 0}</span>
             </Link>
           </div>
-        </div>
+        </Glass>
       </div>
 
       {/* Charts Row: Revenue Trend + Node Traffic Ranking */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         {/* Daily Revenue & Commission Trend */}
-        <section className="xb-surface min-w-0 overflow-hidden rounded-2xl p-6 lg:col-span-7">
+        <Glass variant="regular" className="min-w-0 overflow-hidden rounded-2xl p-6 lg:col-span-7">
           <div className="mb-5 flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-base font-bold text-foreground">近期收入与返佣趋势</h2>
@@ -341,40 +344,25 @@ export function DashboardPage() {
               </ResponsiveContainer>
             </div>
           )}
-        </section>
+        </Glass>
 
         {/* Node Traffic Ranking Bar Chart */}
-        <section className="xb-surface min-w-0 overflow-hidden rounded-2xl p-6 lg:col-span-5">
+        <Glass variant="regular" className="min-w-0 overflow-hidden rounded-2xl p-6 lg:col-span-5">
           <div className="mb-5 flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Server className="h-4 w-4 text-brand" />
               <h2 className="text-base font-bold text-foreground">节点流量排行 (GB)</h2>
             </div>
 
-            <div className="inline-flex rounded-xl border border-border/80 bg-subtle/85 p-1 text-xs">
-              <button
-                type="button"
-                onClick={() => setRankDay('today')}
-                className={cn(
-                  'rounded-lg px-2.5 py-1 font-medium transition-[background-color,color,box-shadow] duration-150 cursor-pointer',
-                  rankDay === 'today' ? 'bg-surface text-foreground shadow-xs' : 'text-secondary hover:text-foreground',
-                )}
-              >
-                今日
-              </button>
-              <button
-                type="button"
-                onClick={() => setRankDay('yesterday')}
-                className={cn(
-                  'rounded-lg px-2.5 py-1 font-medium transition-[background-color,color,box-shadow] duration-150 cursor-pointer',
-                  rankDay === 'yesterday'
-                    ? 'bg-surface text-foreground shadow-xs'
-                    : 'text-secondary hover:text-foreground',
-                )}
-              >
-                昨日
-              </button>
-            </div>
+            <SegmentedControl
+              aria-label="节点流量排行时间"
+              items={[
+                { value: 'today', label: '今日' },
+                { value: 'yesterday', label: '昨日' },
+              ]}
+              value={rankDay}
+              onValueChange={setRankDay}
+            />
           </div>
 
           {nodeRankChartData.length === 0 ? (
@@ -426,12 +414,12 @@ export function DashboardPage() {
               </ResponsiveContainer>
             </div>
           )}
-        </section>
+        </Glass>
       </div>
 
       {/* Traffic Totals Footer Strip */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-        <div className="xb-surface rounded-2xl p-5 tabular-nums">
+        <Glass variant="regular" className="rounded-2xl p-5 tabular-nums">
           <span className="text-xs font-medium text-secondary">今日全站流量 (↑ / ↓)</span>
           <p className="mt-1.5 font-[var(--font-display)] text-lg font-bold text-foreground">
             {formatBytes(s?.todayTraffic.total)}
@@ -439,9 +427,9 @@ export function DashboardPage() {
           <p className="mt-1 text-xs text-muted">
             ↑ {formatBytes(s?.todayTraffic.upload)} · ↓ {formatBytes(s?.todayTraffic.download)}
           </p>
-        </div>
+        </Glass>
 
-        <div className="xb-surface rounded-2xl p-5 tabular-nums">
+        <Glass variant="regular" className="rounded-2xl p-5 tabular-nums">
           <span className="text-xs font-medium text-secondary">本月全站流量 (↑ / ↓)</span>
           <p className="mt-1.5 font-[var(--font-display)] text-lg font-bold text-foreground">
             {formatBytes(s?.monthTraffic.total)}
@@ -449,9 +437,9 @@ export function DashboardPage() {
           <p className="mt-1 text-xs text-muted">
             ↑ {formatBytes(s?.monthTraffic.upload)} · ↓ {formatBytes(s?.monthTraffic.download)}
           </p>
-        </div>
+        </Glass>
 
-        <div className="xb-surface rounded-2xl p-5 tabular-nums">
+        <Glass variant="regular" className="rounded-2xl p-5 tabular-nums">
           <span className="text-xs font-medium text-secondary">历史累计总流量</span>
           <p className="mt-1.5 font-[var(--font-display)] text-lg font-bold text-foreground">
             {formatBytes(s?.totalTraffic.total)}
@@ -459,7 +447,7 @@ export function DashboardPage() {
           <p className="mt-1 text-xs text-muted">
             本月已结佣金: {formatCents(s?.currentMonthCommissionPayout)}
           </p>
-        </div>
+        </Glass>
       </div>
     </div>
   );

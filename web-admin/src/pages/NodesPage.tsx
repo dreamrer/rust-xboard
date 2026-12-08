@@ -22,7 +22,6 @@ import {
   GripVertical,
   Plus,
   RotateCcw,
-  Search,
   Trash2,
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
@@ -34,12 +33,15 @@ import {
   unwrapEnvelope,
 } from '@/api/client';
 import { NodeFormDrawer } from '@/components/nodes/NodeFormDrawer';
+import { ActionToolbar } from '@/components/ui/action-toolbar';
 import { Button } from '@/components/ui/button';
-import { Switch } from '@/components/ui/controls';
-import { Input } from '@/components/ui/input';
+import { Checkbox, Switch } from '@/components/ui/controls';
+import { SearchField, Select } from '@/components/ui/input';
 import { formatBytes } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { useToast } from '@/providers/toast';
+import { Glass } from "glisse";
+
 
 interface SortableNodeRowProps {
   node: Schemas['AdminServerDto'];
@@ -84,26 +86,23 @@ function SortableNodeRow({
         isDragging && 'bg-subtle opacity-80',
       )}
     >
-      <td className="px-3 py-3 w-16">
+      <td className="px-3 py-3 w-24">
         <div className="flex items-center gap-2">
-          <button
+          <Button
             type="button"
+            variant="ghost"
+            size="icon"
+            icon={<GripVertical />}
             disabled={dragDisabled}
-            className={cn(
-              'text-muted hover:text-foreground cursor-grab active:cursor-grabbing',
-              dragDisabled && 'opacity-30 cursor-not-allowed',
-            )}
+            className="cursor-grab active:cursor-grabbing"
             aria-label="拖拽排序"
             {...attributes}
             {...listeners}
-          >
-            <GripVertical className="h-4 w-4" />
-          </button>
-          <input
-            type="checkbox"
+          />
+          <Checkbox
+            aria-label={`选择节点 ${node.name}`}
             checked={selected}
-            onChange={() => onToggleSelect(node.id)}
-            className="h-4 w-4 rounded border-border accent-brand cursor-pointer"
+            onCheckedChange={() => onToggleSelect(node.id)}
           />
         </div>
       </td>
@@ -163,44 +162,15 @@ function SortableNodeRow({
       </td>
 
       <td className="px-3 py-3 text-right whitespace-nowrap">
-        <div className="inline-flex items-center gap-1">
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            onClick={() => onEdit(node)}
-            title="编辑节点"
-          >
-            <Edit3 className="h-3.5 w-3.5" />
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            onClick={() => onCopy(node.id)}
-            title="复制节点"
-          >
-            <Copy className="h-3.5 w-3.5" />
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            onClick={() => onResetTraffic(node.id)}
-            title="清零节点统计流量"
-          >
-            <RotateCcw className="h-3.5 w-3.5" />
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            onClick={() => onDelete(node.id)}
-            title="删除节点"
-          >
-            <Trash2 className="h-3.5 w-3.5 text-danger" />
-          </Button>
-        </div>
+        <ActionToolbar
+          label={`节点 ${node.name} 操作`}
+          items={[
+            { label: '编辑节点', icon: <Edit3 />, onSelect: () => onEdit(node) },
+            { label: '复制节点', icon: <Copy />, onSelect: () => onCopy(node.id) },
+            { label: '清零节点统计流量', icon: <RotateCcw />, onSelect: () => onResetTraffic(node.id) },
+            { label: '删除节点', icon: <Trash2 className="text-danger" />, onSelect: () => onDelete(node.id) },
+          ]}
+        />
       </td>
     </tr>
   );
@@ -445,35 +415,16 @@ export function NodesPage() {
 
       {/* Filter & Batch Bar */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => setProtocolFilter('ALL')}
-            className={cn(
-              'rounded-lg px-3 py-1.5 text-xs font-medium transition-colors duration-150 cursor-pointer',
-              protocolFilter === 'ALL'
-                ? 'bg-brand text-brand-fg'
-                : 'border border-border bg-surface text-secondary hover:text-foreground',
-            )}
-          >
-            全部 ({orderedNodes.length})
-          </button>
-          {protocols.map((proto) => (
-            <button
-              key={proto}
-              type="button"
-              onClick={() => setProtocolFilter(proto)}
-              className={cn(
-                'rounded-lg px-3 py-1.5 text-xs font-medium transition-colors duration-150 cursor-pointer',
-                protocolFilter === proto
-                  ? 'bg-brand text-brand-fg'
-                  : 'border border-border bg-surface text-secondary hover:text-foreground',
-              )}
-            >
-              {proto.toUpperCase()}
-            </button>
-          ))}
-        </div>
+        <Select
+          aria-label="按协议筛选节点"
+          className="w-full sm:w-60"
+          items={[
+            { value: 'ALL', label: `全部 (${orderedNodes.length})` },
+            ...protocols.map((proto) => ({ value: proto, label: proto.toUpperCase() })),
+          ]}
+          value={protocolFilter}
+          onValueChange={(next) => setProtocolFilter(next ?? 'ALL')}
+        />
 
         <div className="flex items-center gap-2">
           {selectedIds.length > 0 && (
@@ -496,20 +447,21 @@ export function NodesPage() {
               </Button>
             </>
           )}
-          <div className="relative w-full sm:w-60">
-            <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-muted" />
-            <Input
+          <search className="w-full sm:w-60">
+            <SearchField
+              aria-label="搜索节点"
+              name="keyword"
+              enterKeyHint="search"
               value={keyword}
-              onChange={(e) => setKeyword(e.target.value)}
+              onValueChange={setKeyword}
               placeholder="搜索名称、域名或标签..."
-              className="pl-9"
             />
-          </div>
+          </search>
         </div>
       </div>
 
       {/* Drag-Sortable Nodes Table */}
-      <div className="overflow-hidden rounded-xl border border-border bg-surface">
+      <Glass variant="regular" className="overflow-hidden rounded-xl">
         <div className="overflow-x-auto">
           <DndContext
             sensors={sensors}
@@ -519,19 +471,20 @@ export function NodesPage() {
             <table className="w-full text-left text-sm">
               <thead>
                 <tr className="border-b border-border bg-subtle/45 text-xs font-medium text-secondary">
-                  <th className="px-3 py-3 w-16">
-                    <input
-                      type="checkbox"
+                  <th className="px-3 py-3 w-24">
+                    <Checkbox
+                      aria-label="选择当前筛选结果的全部节点"
                       checked={
                         visibleNodes.length > 0 &&
                         visibleNodes.every((n) => selectedIds.includes(n.id))
                       }
-                      onChange={(e) =>
-                        setSelectedIds(
-                          e.target.checked ? visibleNodes.map((n) => n.id) : [],
-                        )
+                      indeterminate={
+                        visibleNodes.some((n) => selectedIds.includes(n.id)) &&
+                        !visibleNodes.every((n) => selectedIds.includes(n.id))
                       }
-                      className="ml-6 h-4 w-4 rounded border-border accent-brand cursor-pointer"
+                      onCheckedChange={(checked) =>
+                        setSelectedIds(checked ? visibleNodes.map((n) => n.id) : [])
+                      }
                     />
                   </th>
                   <th className="px-3 py-3">ID</th>
@@ -587,7 +540,7 @@ export function NodesPage() {
             </table>
           </DndContext>
         </div>
-      </div>
+      </Glass>
 
       <NodeFormDrawer
         open={drawerOpen}

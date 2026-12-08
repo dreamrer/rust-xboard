@@ -5,10 +5,33 @@ import {
   writeStoredAuth,
   type Schemas,
 } from '@/api/client';
+import {
+  isRetryableHttpStatus,
+  type AiStreamEvent,
+} from './ai-stream-state';
 
-export type AiStreamEvent = Schemas['AiStreamEvent'];
+export {
+  applyStreamDelta,
+  applyStreamDone,
+  applyStreamError,
+  applyStreamInterrupted,
+  applyStreamNetworkFailure,
+  applyStreamThinking,
+  isRetryableHttpStatus,
+  prepareRetryMessages,
+  type AiMessageItem,
+  type AiStreamEvent,
+} from './ai-stream-state';
+
+export function isRetryableAiError(error: unknown): boolean {
+  if (error instanceof ApiRequestError) {
+    return isRetryableHttpStatus(error.status);
+  }
+  return isRetryableHttpStatus(null);
+}
 
 interface StreamCallbacks {
+  onThinking?: (messageId: number, content: string) => void;
   onDelta: (messageId: number, content: string) => void;
   onDone: (event: Extract<AiStreamEvent, { type: 'done' }>) => void;
   onError: (event: Extract<AiStreamEvent, { type: 'error' }>) => void;
@@ -17,6 +40,12 @@ interface StreamCallbacks {
 function parseEvent(value: unknown): AiStreamEvent | null {
   if (typeof value !== 'object' || value === null || !('type' in value)) return null;
   const type = value.type;
+  if (type === 'thinking') {
+    return 'message_id' in value && typeof value.message_id === 'number' &&
+      'content' in value && typeof value.content === 'string'
+      ? (value as AiStreamEvent)
+      : null;
+  }
   if (type === 'delta') {
     return 'message_id' in value && typeof value.message_id === 'number' &&
       'content' in value && typeof value.content === 'string'
@@ -55,6 +84,9 @@ function dispatchBlock(block: string, callbacks: StreamCallbacks): boolean {
   const event = parseEvent(parsed);
   if (!event) throw new ApiRequestError('AI 返回了无法识别的流式事件', 502);
   switch (event.type) {
+    case 'thinking':
+      callbacks.onThinking?.(event.message_id, event.content);
+      return false;
     case 'delta':
       callbacks.onDelta(event.message_id, event.content);
       return false;

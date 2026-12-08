@@ -10,6 +10,7 @@ import {
   type Schemas,
   unwrapEnvelope,
 } from '@/api/client';
+import { ActionToolbar } from '@/components/ui/action-toolbar';
 import { Button } from '@/components/ui/button';
 import { Switch, Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/controls';
 import {
@@ -23,6 +24,8 @@ import { Input, Select, Textarea } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { formatDateTime } from '@/lib/format';
 import { useToast } from '@/providers/toast';
+import { Glass } from "glisse";
+
 
 interface AdminKnowledgeItem {
   id: number;
@@ -273,7 +276,7 @@ export function ContentPage() {
             </Button>
           </div>
 
-          <div className="overflow-hidden rounded-xl border border-border bg-surface">
+          <Glass variant="regular" className="overflow-hidden rounded-xl">
             <table className="w-full text-left text-sm">
               <thead>
                 <tr className="border-b border-border bg-subtle/45 text-xs font-medium text-secondary">
@@ -308,31 +311,20 @@ export function ContentPage() {
                         {formatDateTime(n.updated_at)}
                       </td>
                       <td className="px-4 py-3 text-right">
-                        <div className="inline-flex items-center gap-1">
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon"
-                            onClick={() => openNoticeEditor(n)}
-                          >
-                            <Edit3 className="h-3.5 w-3.5" />
-                          </Button>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon"
-                            onClick={() => dropNoticeMutation.mutate(n.id)}
-                          >
-                            <Trash2 className="h-3.5 w-3.5 text-danger" />
-                          </Button>
-                        </div>
+                        <ActionToolbar
+                          label={`公告 ${n.title} 操作`}
+                          items={[
+                            { label: '编辑公告', icon: <Edit3 />, onSelect: () => openNoticeEditor(n) },
+                            { label: '删除公告', icon: <Trash2 className="text-danger" />, onSelect: () => dropNoticeMutation.mutate(n.id) },
+                          ]}
+                        />
                       </td>
                     </tr>
                   ))
                 )}
               </tbody>
             </table>
-          </div>
+          </Glass>
         </TabsContent>
 
         {/* Knowledge Base */}
@@ -344,7 +336,7 @@ export function ContentPage() {
             </Button>
           </div>
 
-          <div className="overflow-hidden rounded-xl border border-border bg-surface">
+          <Glass variant="regular" className="overflow-hidden rounded-xl">
             <table className="w-full text-left text-sm">
               <thead>
                 <tr className="border-b border-border bg-subtle/45 text-xs font-medium text-secondary">
@@ -385,31 +377,20 @@ export function ContentPage() {
                         {formatDateTime(doc.updated_at)}
                       </td>
                       <td className="px-4 py-3 text-right">
-                        <div className="inline-flex items-center gap-1">
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon"
-                            onClick={() => void openDocEditor(doc)}
-                          >
-                            <Edit3 className="h-3.5 w-3.5" />
-                          </Button>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon"
-                            onClick={() => dropDocMutation.mutate(doc.id)}
-                          >
-                            <Trash2 className="h-3.5 w-3.5 text-danger" />
-                          </Button>
-                        </div>
+                        <ActionToolbar
+                          label={`文档 ${doc.title} 操作`}
+                          items={[
+                            { label: '编辑文档', icon: <Edit3 />, onSelect: () => void openDocEditor(doc) },
+                            { label: '删除文档', icon: <Trash2 className="text-danger" />, onSelect: () => dropDocMutation.mutate(doc.id) },
+                          ]}
+                        />
                       </td>
                     </tr>
                   ))
                 )}
               </tbody>
             </table>
-          </div>
+          </Glass>
         </TabsContent>
       </Tabs>
 
@@ -453,9 +434,9 @@ export function ContentPage() {
               </div>
               <div className="space-y-1.5">
                 <Label>实时渲染预览</Label>
-                <div className="xb-markdown h-80 overflow-y-auto rounded-lg border border-border bg-subtle/25 p-4 text-sm">
+                <Glass variant="regular" className="xb-markdown h-80 overflow-y-auto rounded-lg p-4 text-sm">
                   <ReactMarkdown remarkPlugins={[remarkGfm]}>{nContent}</ReactMarkdown>
-                </div>
+                </Glass>
               </div>
             </div>
 
@@ -518,9 +499,9 @@ export function ContentPage() {
               </div>
               <div className="space-y-1.5">
                 <Label>实时渲染预览</Label>
-                <div className="xb-markdown h-80 overflow-y-auto rounded-lg border border-border bg-subtle/25 p-4 text-sm">
+                <Glass variant="regular" className="xb-markdown h-80 overflow-y-auto rounded-lg p-4 text-sm">
                   <ReactMarkdown remarkPlugins={[remarkGfm]}>{dBody}</ReactMarkdown>
-                </div>
+                </Glass>
               </div>
             </div>
 

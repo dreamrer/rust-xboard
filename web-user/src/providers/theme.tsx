@@ -42,6 +42,8 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     } else {
       root.classList.remove('dark');
     }
+    // Glisse (Liquid Glass) reads its appearance from `data-theme`; mirror the class onto it.
+    root.setAttribute('data-theme', theme);
     try {
       window.localStorage.setItem(THEME_STORAGE_KEY, theme);
     } catch {

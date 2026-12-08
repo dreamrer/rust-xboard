@@ -19,14 +19,8 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { apiClient, type Schemas, unwrapEnvelope, unwrapRaw } from '@/api/client';
 import { Button } from '@/components/ui/button';
-import { Progress } from '@/components/ui/controls';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
+import { Card, Progress, type ProgressTone } from '@/components/ui/controls';
+import { Modal } from '@/components/ui/dialog';
 import {
   buildClientSchemeUrl,
   type ClientSchemeTarget,
@@ -35,6 +29,8 @@ import {
 } from '@/lib/format';
 import { useI18n } from '@/providers/i18n';
 import { useToast } from '@/providers/toast';
+import { Glass } from "glisse";
+
 
 const SEEN_NOTICE_STORAGE_KEY = 'xboard_seen_notice_id';
 
@@ -110,8 +106,8 @@ export function DashboardPage() {
   const remainingBytes = Math.max(0, totalBytes - usedBytes);
   const usedPercent = totalBytes > 0 ? Math.min(100, (usedBytes / totalBytes) * 100) : 0;
 
-  const progressTone =
-    usedPercent >= 92 ? 'bg-danger' : usedPercent >= 78 ? 'bg-warning' : 'bg-brand';
+  const progressTone: ProgressTone =
+    usedPercent >= 92 ? 'danger' : usedPercent >= 78 ? 'warning' : 'brand';
 
   const pendingOrders = statQuery.data?.[0] ?? 0;
   const openTickets = statQuery.data?.[1] ?? 0;
@@ -135,9 +131,8 @@ export function DashboardPage() {
           <h1 className="text-2xl font-bold tracking-tight text-foreground">{t('dash.welcome')}</h1>
           {sub?.email && <p className="mt-1 text-sm text-secondary">{sub.email}</p>}
         </div>
-        <Button asChild variant="outline" size="sm">
+        <Button asChild variant="outline" size="sm" icon={<CreditCard />}>
           <Link to="/plans">
-            <CreditCard className="h-4 w-4 text-brand" />
             <span>{t('nav.plans')}</span>
           </Link>
         </Button>
@@ -145,11 +140,11 @@ export function DashboardPage() {
 
       {/* Subscription Quota & Quick Import Stage */}
       {subQuery.isLoading ? (
-        <div className="xb-surface rounded-2xl p-8 text-sm text-secondary">
+        <Card className="rounded-2xl p-8 text-sm text-secondary">
           {t('common.loading')}
-        </div>
+        </Card>
       ) : !hasPlan || !sub ? (
-        <div className="xb-surface relative overflow-hidden rounded-2xl p-7 sm:p-9">
+        <Card className="relative overflow-hidden rounded-2xl p-7 sm:p-9">
           <div
             className="pointer-events-none absolute -top-24 -right-24 h-64 w-64 rounded-full bg-brand/10 blur-3xl"
             aria-hidden="true"
@@ -162,15 +157,19 @@ export function DashboardPage() {
             <Button asChild>
               <Link to="/plans">
                 <span>{t('dash.buyPlanCta')}</span>
-                <ArrowUpRight className="h-4 w-4" />
+                <ArrowUpRight />
               </Link>
             </Button>
           </div>
-        </div>
+        </Card>
       ) : (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
           {/* Left: Subscription Pass & Quota Meter */}
-          <section className="xb-surface relative overflow-hidden rounded-2xl p-6 sm:p-7 lg:col-span-7 flex flex-col justify-between gap-7">
+          <Card
+            role="region"
+            aria-labelledby="dash-current-plan"
+            className="relative overflow-hidden rounded-2xl p-6 sm:p-7 lg:col-span-7 flex flex-col justify-between gap-7"
+          >
             <div
               className="pointer-events-none absolute inset-x-0 top-0 h-28 bg-gradient-to-b from-brand/[0.06] to-transparent"
               aria-hidden="true"
@@ -179,7 +178,7 @@ export function DashboardPage() {
             <div className="relative flex flex-wrap items-start justify-between gap-4">
               <div>
                 <p className="text-xs font-medium text-secondary">{t('dash.currentPlan')}</p>
-                <h2 className="mt-1 text-2xl font-bold text-foreground">
+                <h2 id="dash-current-plan" className="mt-1 text-2xl font-bold text-foreground">
                   {sub.plan?.name ?? `#${sub.plan_id}`}
                 </h2>
               </div>
@@ -211,8 +210,11 @@ export function DashboardPage() {
 
               <Progress
                 value={usedPercent}
-                className="h-3"
-                indicatorClassName={progressTone}
+                tone={progressTone}
+                aria-label={t('dash.usedTraffic', {
+                  used: formatBytes(usedBytes),
+                  total: formatBytes(totalBytes),
+                })}
               />
 
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-secondary tabular-nums">
@@ -251,12 +253,18 @@ export function DashboardPage() {
                 </p>
               </div>
             </div>
-          </section>
+          </Card>
 
           {/* Right: One-Click Client Launchpad */}
-          <section className="xb-surface rounded-2xl p-6 sm:p-7 lg:col-span-5 flex flex-col justify-between gap-5">
+          <Card
+            role="region"
+            aria-labelledby="dash-quick-import"
+            className="rounded-2xl p-6 sm:p-7 lg:col-span-5 flex flex-col justify-between gap-5"
+          >
             <div>
-              <h2 className="text-lg font-bold text-foreground">{t('dash.quickImport')}</h2>
+              <h2 id="dash-quick-import" className="text-lg font-bold text-foreground">
+                {t('dash.quickImport')}
+              </h2>
               <p className="mt-1 text-sm text-secondary leading-relaxed">
                 {t('dash.quickImportDesc')}
               </p>
@@ -265,18 +273,18 @@ export function DashboardPage() {
                 <Button
                   type="button"
                   className="flex-1"
+                  icon={copiedSub ? <Check /> : <Copy />}
                   onClick={() => void handleCopySubUrl(sub.subscribe_url)}
                 >
-                  {copiedSub ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
-                  <span>{t('dash.copySubLink')}</span>
+                  {t('dash.copySubLink')}
                 </Button>
                 <Button
                   type="button"
                   variant="outline"
+                  icon={<QrCode />}
                   onClick={() => setQrOpen(true)}
                 >
-                  <QrCode className="h-4 w-4" />
-                  <span>{t('dash.showQrCode')}</span>
+                  {t('dash.showQrCode')}
                 </Button>
               </div>
             </div>
@@ -286,7 +294,7 @@ export function DashboardPage() {
                 <a
                   key={client.id}
                   href={buildClientSchemeUrl(client.id, sub.subscribe_url)}
-                  className="group flex items-center justify-between rounded-xl border border-border/85 bg-subtle/45 px-3.5 py-2.5 text-start transition-[border-color,background-color] duration-180 ease-[cubic-bezier(0.22,1,0.36,1)] hover:border-brand/50 hover:bg-brand-soft"
+                  className="group flex items-center justify-between rounded-xl bg-subtle/60 px-3.5 py-2.5 text-start transition-colors duration-180 ease-[cubic-bezier(0.22,1,0.36,1)] hover:bg-brand-soft focus-visible:outline-2 focus-visible:outline-brand"
                 >
                   <div className="min-w-0">
                     <p className="truncate text-xs font-semibold text-foreground group-hover:text-brand">
@@ -300,7 +308,7 @@ export function DashboardPage() {
                 </a>
               ))}
             </div>
-          </section>
+          </Card>
         </div>
       )}
 
@@ -308,57 +316,69 @@ export function DashboardPage() {
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
         <Link
           to="/orders"
-          className="xb-surface-interactive flex items-center justify-between rounded-2xl p-5"
+          className="block rounded-[1.25rem] focus-visible:outline-2 focus-visible:outline-brand"
         >
-          <div>
-            <p className="text-xs font-medium text-secondary">{t('dash.pendingOrders')}</p>
-            <p className="mt-1.5 font-[var(--font-display)] text-2xl font-bold text-foreground tabular-nums">
-              {pendingOrders}
-            </p>
-          </div>
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-brand-soft text-brand">
-            <Receipt className="h-4.5 w-4.5" />
-          </div>
+          <Card interactive className="flex items-center justify-between rounded-2xl p-5">
+            <div>
+              <p className="text-xs font-medium text-secondary">{t('dash.pendingOrders')}</p>
+              <p className="mt-1.5 font-[var(--font-display)] text-2xl font-bold text-foreground tabular-nums">
+                {pendingOrders}
+              </p>
+            </div>
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-brand-soft text-brand">
+              <Receipt className="h-4.5 w-4.5" />
+            </div>
+          </Card>
         </Link>
 
         <Link
           to="/tickets"
-          className="xb-surface-interactive flex items-center justify-between rounded-2xl p-5"
+          className="block rounded-[1.25rem] focus-visible:outline-2 focus-visible:outline-brand"
         >
-          <div>
-            <p className="text-xs font-medium text-secondary">{t('dash.openTickets')}</p>
-            <p className="mt-1.5 font-[var(--font-display)] text-2xl font-bold text-foreground tabular-nums">
-              {openTickets}
-            </p>
-          </div>
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-brand-soft text-brand">
-            <MessageSquare className="h-4.5 w-4.5" />
-          </div>
+          <Card interactive className="flex items-center justify-between rounded-2xl p-5">
+            <div>
+              <p className="text-xs font-medium text-secondary">{t('dash.openTickets')}</p>
+              <p className="mt-1.5 font-[var(--font-display)] text-2xl font-bold text-foreground tabular-nums">
+                {openTickets}
+              </p>
+            </div>
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-brand-soft text-brand">
+              <MessageSquare className="h-4.5 w-4.5" />
+            </div>
+          </Card>
         </Link>
 
         <Link
           to="/invites"
-          className="xb-surface-interactive flex items-center justify-between rounded-2xl p-5"
+          className="block rounded-[1.25rem] focus-visible:outline-2 focus-visible:outline-brand"
         >
-          <div>
-            <p className="text-xs font-medium text-secondary">{t('dash.invitedUsers')}</p>
-            <p className="mt-1.5 font-[var(--font-display)] text-2xl font-bold text-foreground tabular-nums">
-              {invitedUsers}
-            </p>
-          </div>
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-brand-soft text-brand">
-            <Users className="h-4.5 w-4.5" />
-          </div>
+          <Card interactive className="flex items-center justify-between rounded-2xl p-5">
+            <div>
+              <p className="text-xs font-medium text-secondary">{t('dash.invitedUsers')}</p>
+              <p className="mt-1.5 font-[var(--font-display)] text-2xl font-bold text-foreground tabular-nums">
+                {invitedUsers}
+              </p>
+            </div>
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-brand-soft text-brand">
+              <Users className="h-4.5 w-4.5" />
+            </div>
+          </Card>
         </Link>
       </div>
 
       {/* Announcements & Daily Traffic Log */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         {/* Announcements List */}
-        <section className="xb-surface rounded-2xl p-6 lg:col-span-5">
+        <Card
+          role="region"
+          aria-labelledby="dash-announcements"
+          className="rounded-2xl p-6 lg:col-span-5"
+        >
           <div className="flex items-center gap-2.5 mb-4">
             <Bell className="h-4.5 w-4.5 text-brand" />
-            <h2 className="text-base font-bold text-foreground">{t('dash.announcements')}</h2>
+            <h2 id="dash-announcements" className="text-base font-bold text-foreground">
+              {t('dash.announcements')}
+            </h2>
           </div>
 
           {notices.length === 0 ? (
@@ -386,11 +406,15 @@ export function DashboardPage() {
               ))}
             </div>
           )}
-        </section>
+        </Card>
 
         {/* Daily Traffic Log */}
-        <section className="xb-surface rounded-2xl p-6 lg:col-span-7">
-          <h2 className="mb-4 text-base font-bold text-foreground">
+        <Card
+          role="region"
+          aria-labelledby="dash-traffic-log"
+          className="rounded-2xl p-6 lg:col-span-7"
+        >
+          <h2 id="dash-traffic-log" className="mb-4 text-base font-bold text-foreground">
             {t('dash.trafficLogTitle')}
           </h2>
 
@@ -420,12 +444,12 @@ export function DashboardPage() {
                           <div className="text-foreground font-medium">
                             {formatDate(log.record_at)}
                           </div>
-                          <div className="mt-1.5 h-1 w-24 overflow-hidden rounded-full bg-subtle">
+                          <Glass variant="regular" className="mt-1.5 h-1 w-24 overflow-hidden rounded-full">
                             <div
                               className="h-full rounded-full bg-brand/70"
                               style={{ width: `${ratio}%` }}
                             />
-                          </div>
+                          </Glass>
                         </td>
                         <td className="py-3 pe-4 text-secondary">{formatBytes(log.u)}</td>
                         <td className="py-3 pe-4 text-secondary">{formatBytes(log.d)}</td>
@@ -439,62 +463,54 @@ export function DashboardPage() {
               </table>
             </div>
           )}
-        </section>
+        </Card>
       </div>
 
       {/* Subscription QR Code Modal */}
-      <Dialog open={qrOpen} onOpenChange={setQrOpen}>
-        <DialogContent className="max-w-sm">
-          <DialogHeader>
-            <DialogTitle>{t('dash.qrDialogTitle')}</DialogTitle>
-            <DialogDescription>{t('dash.qrDialogDesc')}</DialogDescription>
-          </DialogHeader>
-          {sub?.subscribe_url && (
-            <div className="flex flex-col items-center gap-4 py-2">
-              <div className="rounded-2xl border border-border bg-white p-3.5 shadow-xs">
-                <QRCodeSVG value={sub.subscribe_url} size={208} level="M" />
-              </div>
-              <p
-                dir="ltr"
-                className="w-full break-all rounded-xl bg-subtle p-3 text-left text-xs font-mono text-secondary"
-              >
-                {sub.subscribe_url}
-              </p>
+      <Modal open={qrOpen} onOpenChange={setQrOpen} width="sm" title={t('dash.qrDialogTitle')}>
+        <p className="text-sm text-secondary">{t('dash.qrDialogDesc')}</p>
+        {sub?.subscribe_url && (
+          <div className="mt-4 flex flex-col items-center gap-4 py-2">
+            <div className="rounded-2xl border border-border bg-white p-3.5 shadow-xs">
+              <QRCodeSVG value={sub.subscribe_url} size={208} level="M" />
             </div>
-          )}
-        </DialogContent>
-      </Dialog>
+            <p
+              dir="ltr"
+              className="w-full break-all rounded-xl bg-subtle/60 p-3 text-left text-xs font-mono text-secondary"
+            >
+              {sub.subscribe_url}
+            </p>
+          </div>
+        )}
+      </Modal>
 
       {/* Announcement Popup Modal */}
-      <Dialog
+      <Modal
         open={activeNotice !== null}
         onOpenChange={(open) => {
           if (!open) setActiveNotice(null);
         }}
+        width="xl"
+        title={activeNotice?.title}
       >
-        <DialogContent className="max-w-xl max-h-[85dvh] overflow-y-auto">
-          {activeNotice && (
-            <>
-              <DialogHeader>
-                <DialogTitle>{activeNotice.title}</DialogTitle>
-                <DialogDescription className="tabular-nums">
-                  {formatDate(activeNotice.created_at)}
-                </DialogDescription>
-              </DialogHeader>
-              {activeNotice.img_url && (
-                <img
-                  src={activeNotice.img_url}
-                  alt={activeNotice.title}
-                  className="max-h-56 w-full rounded-xl object-cover border border-border"
-                />
-              )}
-              <div className="xb-markdown text-sm">
-                <ReactMarkdown remarkPlugins={[remarkGfm]}>{activeNotice.content}</ReactMarkdown>
-              </div>
-            </>
-          )}
-        </DialogContent>
-      </Dialog>
+        {activeNotice && (
+          <div className="space-y-4">
+            <p className="text-sm text-secondary tabular-nums">
+              {formatDate(activeNotice.created_at)}
+            </p>
+            {activeNotice.img_url && (
+              <img
+                src={activeNotice.img_url}
+                alt={activeNotice.title}
+                className="max-h-56 w-full rounded-xl object-cover border border-border"
+              />
+            )}
+            <div className="xb-markdown text-sm">
+              <ReactMarkdown remarkPlugins={[remarkGfm]}>{activeNotice.content}</ReactMarkdown>
+            </div>
+          </div>
+        )}
+      </Modal>
     </div>
   );
 }

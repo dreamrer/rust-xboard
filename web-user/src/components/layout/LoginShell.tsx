@@ -1,3 +1,4 @@
+import { Glass } from 'glisse';
 import { ChartNoAxesColumnIncreasing, Files, Layers3 } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { useI18n } from '@/providers/i18n';
@@ -18,7 +19,7 @@ export function LoginShell({ children, logo, description }: {
 
   return (
     <div className="login-stage">
-      <div className="login-landscape" aria-hidden="true" />
+      <div className="login-landscape" data-glisse-backdrop="" aria-hidden="true" />
       <div className="login-plane" aria-hidden="true" />
       <header className="login-header">
         <div className="login-brand">
@@ -34,7 +35,7 @@ export function LoginShell({ children, logo, description }: {
             <li key={label}><Icon aria-hidden="true" />{label}</li>
           ))}</ul>
         </section>
-        <section className="login-card">{children}</section>
+        <Glass variant="regular" className="login-card">{children}</Glass>
       </main>
       <footer className="login-footer">© {new Date().getFullYear()} Xboard</footer>
     </div>
